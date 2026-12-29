@@ -144,6 +144,7 @@ git rm --cached client/src/config.ts server/src/config.ts
 ## 公開・再配布時の注意
 
 - `client/src/assets/character.glb`（3Dモデル）と `icon.webp`（アイコン）は、部屋の表示に必要なため本体に含まれています。ただし再配布の権利が未確認のため、公開・再配布時は除外し、自作のモデル（上記「3Dモデルの準備」参照）とアイコンに差し替えてください。
+- 波音BGMの `client/src/assets/waves.mp3` は CC0 素材（出典は「ライセンス」参照）のため、公開・再配布時もそのまま同梱できます。
 - チャット履歴などの実データ（`app.db` など）、監査スクリーンショット（`audits/`）、開発メモ（`DATA-PLAN.md`）はソースとは別に扱い、公開対象に含めないでください。とくに `DATA-PLAN.md` は依頼文・位置情報を含むため公開しないでください。
 - 天気は端末の現在地を Open-Meteo へ送って取得します。位置情報の固定値はコードに含まれていません。
 
@@ -162,4 +163,10 @@ git rm --cached client/src/config.ts server/src/config.ts
 
 ## ライセンス
 
-MIT License（`LICENSE`）です。著作権者は RenoGo です。
+コードは MIT License（`LICENSE`）です。著作権者は RenoGo です。
+
+波音BGM（`client/src/assets/waves.mp3`）はコードとは別に CC0 です。同梱・再配布できます。
+
+- 「Gentle ocean waves fizzing bubbles 2.WAV」by jackmichaelking
+- 出典: https://freesound.org/people/jackmichaelking/sounds/610325/
+- ライセンス: CC0（パブリックドメイン）。試聴用30秒切り出しから継ぎ目をクロスフェードした約26秒のループ素材として同梱しています

@@ -41,6 +41,7 @@ import {
 } from "./keyboardDiag";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
+import wavesUrl from "./assets/waves.mp3";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -710,17 +711,19 @@ function useWideLayout(): boolean {
 
 type TalkTurn = { role: "user" | "character"; text: string };
 
-// ---------- wave BGM: generated with Web Audio, no audio file ----------
-// Looped filtered noise whose brightness and volume swell slowly on
-// incommensurate LFOs, so it reads as waves washing in and out rather
-// than a repeating sample. Created on the first tap (autoplay rules),
-// faded in/out on toggle, and suspended while off.
+// ---------- wave BGM: real recording (assets/waves.mp3) ----------
+// "Gentle ocean waves fizzing bubbles 2.WAV" by jackmichaelking,
+// CC0 — https://freesound.org/people/jackmichaelking/sounds/610325/
+// Trimmed from the 30s preview and crossfaded at the seam into a
+// ~26s loop. Decoded once and looped as a buffer source through a
+// gain node, so the loop is seamless and toggling fades in/out.
+// Created on the first tap (autoplay rules), suspended while off.
 interface WaveBgm {
   ctx: AudioContext;
   master: GainNode;
 }
 
-function createWaveBgm(): WaveBgm | null {
+function createWavePlayer(onError: () => void): WaveBgm | null {
   const AC =
     window.AudioContext ??
     (window as unknown as { webkitAudioContext?: typeof AudioContext })
@@ -731,56 +734,30 @@ function createWaveBgm(): WaveBgm | null {
   master.gain.value = 0;
   master.connect(ctx.destination);
 
-  // 4s of white noise, ends crossfaded so the loop has no seam
-  const len = ctx.sampleRate * 4;
-  const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-  const fade = Math.floor(ctx.sampleRate * 0.5);
-  for (let i = 0; i < fade; i++) {
-    const t = i / fade;
-    const idx = len - fade + i;
-    data[idx] = (data[idx] ?? 0) * (1 - t) + (data[i] ?? 0) * t;
-  }
-  const noise = ctx.createBufferSource();
-  noise.buffer = buffer;
-  noise.loop = true;
+  // The gain stays at 0 until the toggle fades it in, so starting
+  // the source as soon as decoding finishes is inaudible either way.
+  fetch(wavesUrl)
+    .then((res) => {
+      if (!res.ok) throw new Error(`waves.mp3: HTTP ${res.status}`);
+      return res.arrayBuffer();
+    })
+    .then((data) => ctx.decodeAudioData(data))
+    .then((buffer) => {
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.loop = true;
+      source.connect(master);
+      source.start();
+    })
+    .catch(() => {
+      void ctx.close().catch(() => undefined);
+      onError();
+    });
 
-  // main wash: low-passed noise, brightness and volume swelling
-  const wash = ctx.createBiquadFilter();
-  wash.type = "lowpass";
-  wash.frequency.value = 520;
-  wash.Q.value = 0.4;
-  const swell = ctx.createGain();
-  swell.gain.value = 0.55;
-  noise.connect(wash).connect(swell).connect(master);
-
-  // foam hiss on top, swelling on its own slower cycle
-  const foam = ctx.createBiquadFilter();
-  foam.type = "bandpass";
-  foam.frequency.value = 1800;
-  foam.Q.value = 0.6;
-  const foamGain = ctx.createGain();
-  foamGain.gain.value = 0.05;
-  noise.connect(foam).connect(foamGain).connect(master);
-
-  const lfo = (hz: number, depth: number, target: AudioParam) => {
-    const osc = ctx.createOscillator();
-    osc.frequency.value = hz;
-    const amount = ctx.createGain();
-    amount.gain.value = depth;
-    osc.connect(amount).connect(target);
-    osc.start();
-  };
-  lfo(0.09, 260, wash.frequency); // ~11s brightness swell
-  lfo(0.07, 0.3, swell.gain); // ~14s volume swell
-  lfo(0.11, 0.035, foamGain.gain); // ~9s foam swell
-
-  noise.start();
   return { ctx, master };
 }
 
-const BGM_VOLUME = 0.4; // modest; the swell peaks stay gentle
+const BGM_VOLUME = 0.4; // modest; the recording stays gentle
 
 export function App() {
   const heroRef = useRef<HeroHandle>(null);
@@ -1238,7 +1215,7 @@ export function App() {
   const speechTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // recent conversation for the AI reply; page-local, never stored
   const historyRef = useRef<TalkTurn[]>([]);
-  // wave BGM (Web Audio, generated in-page; starts only on tap)
+  // wave BGM (recorded waves.mp3 loop; starts only on tap)
   const [bgmOn, setBgmOn] = useState(false);
   const bgmRef = useRef<WaveBgm | null>(null);
   const bgmSuspendTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1252,7 +1229,13 @@ export function App() {
   );
 
   const toggleBgm = () => {
-    if (!bgmRef.current) bgmRef.current = createWaveBgm();
+    if (!bgmRef.current) {
+      bgmRef.current = createWavePlayer(() => {
+        // load/decode failed: forget it so the next tap retries
+        bgmRef.current = null;
+        setBgmOn(false);
+      });
+    }
     const bgm = bgmRef.current;
     if (!bgm) return;
     const { ctx, master } = bgm;

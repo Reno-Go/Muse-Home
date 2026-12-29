@@ -144,6 +144,7 @@ The current code (`client/src/room3d.ts`) assumes a model with the following pro
 ## Notes on publishing and redistribution
 
 - `client/src/assets/character.glb` (the 3D model) and `icon.webp` (the icon) are included in the main copy because the room display needs them. However, their redistribution rights are unconfirmed, so when publishing or redistributing, exclude them and replace them with a model you made yourself (see "Preparing the 3D model" above) and your own icon.
+- The wave BGM, `client/src/assets/waves.mp3`, is a CC0 recording (see "License" for the source), so it can stay bundled when publishing or redistributing.
 - Treat real data such as chat history (`app.db`, etc.), audit screenshots (`audits/`), and development notes (`DATA-PLAN.md`) separately from the source, and do not include them in what you publish. In particular, `DATA-PLAN.md` contains request text and location information, so do not publish it.
 - Weather is fetched by sending the device's current location to Open-Meteo. No fixed location values are included in the code.
 
@@ -162,4 +163,10 @@ Real data, generated output, audits, and assets with unconfirmed rights are sepa
 
 ## License
 
-MIT License (`LICENSE`). Copyright holder: RenoGo.
+The code is under the MIT License (`LICENSE`). Copyright holder: RenoGo.
+
+The wave BGM (`client/src/assets/waves.mp3`) is CC0, separate from the code. It may be bundled and redistributed as-is.
+
+- "Gentle ocean waves fizzing bubbles 2.WAV" by jackmichaelking
+- Source: https://freesound.org/people/jackmichaelking/sounds/610325/
+- License: CC0 (public domain). Bundled as a ~26-second loop, trimmed from the 30-second preview with the seam crossfaded
