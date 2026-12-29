@@ -34,11 +34,37 @@ export interface HeroWeather {
   min: number | null;
 }
 
+/**
+ * Weather fetch state. The failure states are kept apart so the
+ * weather button can say what went wrong (and stays tappable to
+ * retry): permission denied, position unavailable, position
+ * timeout, or the weather request itself failing.
+ */
+export type WeatherState =
+  | "idle"
+  | "loading"
+  | "denied"
+  | "unavailable"
+  | "timeout"
+  | "fetch-failed";
+
 export interface HeroHandle {
   poke: () => void;
   /** room camera liftCurrent, for the keyboard diagnostic readout */
   getCameraLift: () => number;
 }
+
+// Button label per failure state (each already says "retry": the
+// button itself re-runs the fetch when tapped).
+const WEATHER_FAILURE_LABEL: Record<
+  Exclude<WeatherState, "idle" | "loading">,
+  string
+> = {
+  denied: UI.weatherDenied,
+  unavailable: UI.weatherUnavailable,
+  timeout: UI.weatherTimeout,
+  "fetch-failed": UI.weatherFetchFailed,
+};
 
 const WEATHER_ICON: Record<HeroWeather["kind"], LucideIcon> = {
   clear: Sun,
@@ -52,7 +78,7 @@ const WEATHER_ICON: Record<HeroWeather["kind"], LucideIcon> = {
 interface HeroProps {
   now: Date;
   weather: HeroWeather | null;
-  weatherState: "idle" | "loading" | "denied";
+  weatherState: WeatherState;
   onReloadWeather: () => void;
   speech: { text: string; key: number } | null;
   onSpeak: (text: string) => void;
@@ -406,16 +432,30 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
           data-chrome-interactive
           onPointerDown={(e) => e.stopPropagation()}
           onClick={onReloadWeather}
-          className="pointer-events-auto absolute left-5 flex items-center gap-1.5 rounded-full bg-white/25 px-3.5 py-2 text-xs font-light tracking-[0.12em] text-white"
+          disabled={weatherState === "loading"}
+          aria-busy={weatherState === "loading"}
+          className="pointer-events-auto absolute left-5 flex h-8 max-w-[calc(100%-2.5rem)] items-center gap-1.5 whitespace-nowrap rounded-full bg-white/25 px-3.5 text-xs font-light tracking-[0.12em] text-white disabled:opacity-70"
           style={{
             // under the clock (date + big time end ~8.2rem down), so
-            // it never collides with the top-right task card / BGM
+            // it never collides with the top-right task card / BGM;
+            // fixed 2rem height, so its bottom edge is at 10.625rem
+            // and the diagnostic chip below (11.5rem) keeps a clear gap
             top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 8.625rem)",
           }}
-          aria-label={UI.weatherShowAria}
+          aria-label={
+            weatherState === "idle" || weatherState === "loading"
+              ? UI.weatherShowAria
+              : `${WEATHER_FAILURE_LABEL[weatherState]} — ${UI.weatherRetryAria}`
+          }
         >
-          <CloudSun size={15} strokeWidth={1.5} aria-hidden />
-          {weatherState === "loading" ? UI.weatherLoading : UI.weatherHere}
+          <CloudSun size={15} strokeWidth={1.5} aria-hidden className="shrink-0" />
+          <span className="truncate">
+            {weatherState === "loading"
+              ? UI.weatherLoading
+              : weatherState === "idle"
+                ? UI.weatherHere
+                : WEATHER_FAILURE_LABEL[weatherState]}
+          </span>
         </button>
       )}
 

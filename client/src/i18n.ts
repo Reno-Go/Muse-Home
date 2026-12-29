@@ -103,6 +103,12 @@ const ja = {
   weatherShowAria: "現在地の天気を表示する",
   weatherLoading: "天気を取得中…",
   weatherHere: "現在地の天気",
+  // weather fetch failures, shown on the (retryable) weather button
+  weatherDenied: "位置情報が未許可・再試行",
+  weatherUnavailable: "位置を取得できない・再試行",
+  weatherTimeout: "位置取得タイムアウト・再試行",
+  weatherFetchFailed: "天気の取得に失敗・再試行",
+  weatherRetryAria: "タップでもう一度取得する",
   hint: "タップした場所へ歩くよ・家具タップで座る／寝る・ドラッグで回す・キャラクター長押しでなでる",
 };
 
@@ -165,6 +171,11 @@ const en: typeof ja = {
   weatherShowAria: "Show the weather where you are",
   weatherLoading: "Getting the weather…",
   weatherHere: "Local weather",
+  weatherDenied: "Location not allowed · Retry",
+  weatherUnavailable: "Location unavailable · Retry",
+  weatherTimeout: "Location timed out · Retry",
+  weatherFetchFailed: "Weather fetch failed · Retry",
+  weatherRetryAria: "Tap to try again",
   hint: "Tap a spot to walk there · tap furniture to sit or lie down · drag to look around · long-press the character to pet",
 };
 

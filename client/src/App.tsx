@@ -9,7 +9,12 @@ import {
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { History, MessageCircle, RefreshCw, Send, Waves, X } from "lucide-react";
-import { Hero, type HeroHandle, type HeroWeather } from "./Hero";
+import {
+  Hero,
+  type HeroHandle,
+  type HeroWeather,
+  type WeatherState,
+} from "./Hero";
 import { PHASE_LABEL, dominantPhase, pickLine } from "./scene";
 import { TALK_FAILURE_LINE } from "./lines";
 import { LANG, UI, formatMonthDay, formatNowLabel, formatTime } from "./i18n";
@@ -64,51 +69,125 @@ function readCache(): HeroWeather | null {
   }
 }
 
+/**
+ * One Open-Meteo request for the given coordinates. Coordinates are
+ * rounded to 3 decimals (~100 m — plenty for weather, and less
+ * precise than the device reported) and sent as latitude/longitude
+ * in that order, signs untouched. timezone=auto makes the daily
+ * max/min follow the local date at the location instead of UTC.
+ * Throws on HTTP errors, a missing/invalid current reading, or the
+ * 10 s abort, so the caller can retry once.
+ */
+async function fetchWeather(latitude: number, longitude: number): Promise<HeroWeather> {
+  const params = new URLSearchParams({
+    latitude: latitude.toFixed(3),
+    longitude: longitude.toFixed(3),
+    current: "temperature_2m,weather_code",
+    daily: "temperature_2m_max,temperature_2m_min",
+    forecast_days: "1",
+    timezone: "auto",
+  });
+  const controller = new AbortController();
+  const abortTimer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch(`https://api.open-meteo.com/v1/forecast?${params}`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`weather request failed: ${res.status}`);
+    const data = (await res.json()) as {
+      current?: { temperature_2m: number; weather_code: number };
+      daily?: { temperature_2m_max?: number[]; temperature_2m_min?: number[] };
+    };
+    if (
+      !data.current ||
+      !Number.isFinite(data.current.temperature_2m) ||
+      !Number.isFinite(data.current.weather_code)
+    ) {
+      throw new Error("no current weather in response");
+    }
+    const max = data.daily?.temperature_2m_max?.[0];
+    const min = data.daily?.temperature_2m_min?.[0];
+    return {
+      kind: kindFromCode(data.current.weather_code),
+      temp: Math.round(data.current.temperature_2m),
+      max: typeof max === "number" && Number.isFinite(max) ? Math.round(max) : null,
+      min: typeof min === "number" && Number.isFinite(min) ? Math.round(min) : null,
+    };
+  } finally {
+    clearTimeout(abortTimer);
+  }
+}
+
 function useWeather() {
   const [weather, setWeather] = useState<HeroWeather | null>(() => readCache());
-  const [state, setState] = useState<"idle" | "loading" | "denied">("idle");
+  const [state, setState] = useState<WeatherState>("idle");
+  // a load already in flight (position wait or fetch) is never doubled
+  const loadingRef = useRef(false);
 
   const load = () => {
+    if (loadingRef.current) return;
     if (!("geolocation" in navigator)) {
-      setState("denied");
+      setState("unavailable");
       return;
     }
+    loadingRef.current = true;
     setState("loading");
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         try {
           const { latitude, longitude } = pos.coords;
-          const url =
-            `https://api.open-meteo.com/v1/forecast?latitude=${latitude.toFixed(3)}` +
-            `&longitude=${longitude.toFixed(3)}&current=temperature_2m,weather_code` +
-            `&daily=temperature_2m_max,temperature_2m_min&forecast_days=1`;
-          const res = await fetch(url);
-          const data = (await res.json()) as {
-            current?: { temperature_2m: number; weather_code: number };
-            daily?: { temperature_2m_max?: number[]; temperature_2m_min?: number[] };
-          };
-          if (!data.current) throw new Error("no current");
-          const max = data.daily?.temperature_2m_max?.[0];
-          const min = data.daily?.temperature_2m_min?.[0];
-          const w: HeroWeather = {
-            kind: kindFromCode(data.current.weather_code),
-            temp: Math.round(data.current.temperature_2m),
-            max: typeof max === "number" ? Math.round(max) : null,
-            min: typeof min === "number" ? Math.round(min) : null,
-          };
+          if (
+            !Number.isFinite(latitude) ||
+            !Number.isFinite(longitude) ||
+            Math.abs(latitude) > 90 ||
+            Math.abs(longitude) > 180
+          ) {
+            setState("unavailable");
+            return;
+          }
+          let w: HeroWeather;
+          try {
+            w = await fetchWeather(latitude, longitude);
+          } catch {
+            // one retry after a short pause (transient network/API hiccup)
+            await new Promise((resolve) => setTimeout(resolve, 800));
+            w = await fetchWeather(latitude, longitude);
+          }
           setWeather(w);
           setState("idle");
           try {
+            // temp/kind/time only — the coordinates are never stored
             localStorage.setItem(CACHE_KEY, JSON.stringify({ ...w, at: Date.now() }));
           } catch {
             // cache is optional
           }
         } catch {
-          setState("denied");
+          setState("fetch-failed");
+        } finally {
+          loadingRef.current = false;
         }
       },
-      () => setState("denied"),
-      { timeout: 8000, maximumAge: 30 * 60 * 1000 },
+      (err) => {
+        loadingRef.current = false;
+        // keep the reasons apart so the button can say which one it was:
+        // 1 = permission denied, 3 = timeout, anything else unavailable
+        setState(
+          err.code === err.PERMISSION_DENIED
+            ? "denied"
+            : err.code === err.TIMEOUT
+              ? "timeout"
+              : "unavailable",
+        );
+      },
+      {
+        // On a PC the permission prompt plus Wi-Fi/IP positioning can
+        // take well over the old 8 s, so granting permission still
+        // ended in a timeout. 30 s, and no high accuracy (weather
+        // needs a rough fix; GPS-grade waits only slow PCs down).
+        enableHighAccuracy: false,
+        timeout: 30_000,
+        maximumAge: 30 * 60 * 1000,
+      },
     );
   };
 
@@ -1372,8 +1451,8 @@ export function App() {
           screenshot on the real device (see keyboardDiag.ts).
           The chip toggles it (persisted); pointerdown is
           preventDefaulted so tapping it never blurs the talk
-          input or focuses anything. The toggle chip keeps its
-          original spot at the left edge under the clock; the
+          input or focuses anything. The toggle chip sits at the
+          left edge under the clock and the weather button; the
           readout window opens to the right of the chip (never
           over it, so the chip stays tappable) and stays at the
           very top of the screen so the open keyboard can never
@@ -1392,9 +1471,14 @@ export function App() {
             }}
             className="absolute z-[60] flex h-[22px] min-h-0 w-10 items-center justify-center rounded-full border border-white/40 bg-black/35 text-[10px] font-light tracking-[0.08em] text-white backdrop-blur-md"
             style={{
-              // original position: left edge, under the clock
-              left: "0.5rem",
-              top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 10.75rem)",
+              // left edge aligned with the clock / weather button
+              // (left-5 = 1.25rem), and low enough to clear the
+              // weather button shown while no weather is loaded:
+              // that button spans 8.625rem–10.625rem, so 11.5rem
+              // leaves a 14px gap; with weather loaded the weather
+              // line ends around 8.1rem, well clear of the chip
+              left: "1.25rem",
+              top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 11.5rem)",
             }}
           >
             {diagOn ? UI.diagChipOn : UI.diagChipOff}
@@ -1410,11 +1494,11 @@ export function App() {
               }}
               className="fixed z-50 whitespace-pre-wrap break-all rounded-lg px-2 py-1.5 font-mono text-[10px] leading-[1.45] text-white"
               style={{
-                // right of the toggle chip (0.5rem offset + 2.5rem
+                // right of the toggle chip (1.25rem offset + 2.5rem
                 // chip + 0.5rem gap) and stretched to the right
                 // edge (0.5rem margin) so the readout uses the
                 // full available width instead of wrapping tall
-                left: "3.5rem",
+                left: "4.25rem",
                 right: "0.5rem",
                 top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 0.5rem)",
                 background: "rgba(0,0,0,0.55)",
