@@ -3,7 +3,13 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { LANG, UI } from "./i18n";
 import "./theme.css";
+
+// Document language/title follow the display language (i18n.ts):
+// Japanese for a Japanese device language setting, English otherwise.
+document.documentElement.lang = LANG;
+document.title = UI.docTitle;
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {

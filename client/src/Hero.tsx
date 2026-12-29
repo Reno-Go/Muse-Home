@@ -25,6 +25,7 @@ import {
   type WeatherKind,
 } from "./scene";
 import { INTERACTION_LINES } from "./lines";
+import { UI } from "./i18n";
 
 export interface HeroWeather {
   kind: Exclude<WeatherKind, null>;
@@ -38,15 +39,6 @@ export interface HeroHandle {
   /** room camera liftCurrent, for the keyboard diagnostic readout */
   getCameraLift: () => number;
 }
-
-const WEATHER_LABEL: Record<HeroWeather["kind"], string> = {
-  clear: "晴れ",
-  cloudy: "曇り",
-  rain: "雨",
-  snow: "雪",
-  fog: "霧",
-  thunder: "雷雨",
-};
 
 const WEATHER_ICON: Record<HeroWeather["kind"], LucideIcon> = {
   clear: Sun,
@@ -302,7 +294,7 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
 
   return (
     <section
-      aria-label="キャラクターの部屋"
+      aria-label={UI.roomAria}
       // The room canvas is fixed to the whole screen: inset-x-0,
       // top-0, height 100lvh (the large viewport, which the
       // keyboard never shrinks), outside any background colour or
@@ -327,10 +319,10 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
     >
       {/* Three.js diorama: room, sea window, character (3D model) */}
       <div ref={mountRef} className="absolute inset-0" role="img"
-        aria-label="海の見える大きな窓のある淡い青と白の部屋を、クリーム色のふわふわしたキャラクターが家具を避けて歩き回る3Dの部屋。床や家具をタップするとキャラクターがそこへ歩いて行く" />
+        aria-label={UI.roomCanvasAria} />
       {webglFailed && (
         <div className="absolute inset-0 flex items-center justify-center px-8 text-center text-sm font-light leading-relaxed text-[#43566a]">
-          この端末では3Dの部屋を表示できなかったよ
+          {UI.webglFailed}
         </div>
       )}
       {modelMissing && !webglFailed && (
@@ -338,11 +330,11 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
           role="status"
           className="pointer-events-none absolute left-1/2 top-[58%] w-max max-w-[86%] -translate-x-1/2 -translate-y-1/2 rounded-[20px] bg-white/85 px-4 py-2.5 text-center text-sm font-normal leading-relaxed text-[#43566a] shadow-[0_8px_28px_rgba(70,105,140,0.3)]"
         >
-          3Dモデルが見つからないよ。
+          {UI.modelMissing}
           <br />
-          自分で用意したGLBモデルを
+          {UI.modelMissingBeforePath}
           <code className="mx-1 text-[13px]">client/src/assets/character.glb</code>
-          に置いて、再ビルドしてね
+          {UI.modelMissingAfterPath}
         </div>
       )}
 
@@ -395,7 +387,7 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
         {weather && (
           <span className="mt-2 flex items-center gap-1.5 text-xs font-light tracking-[0.12em]">
             <WeatherIcon size={14} strokeWidth={1.5} aria-hidden />
-            {WEATHER_LABEL[weather.kind]} {weather.temp}°
+            {UI.weather[weather.kind]} {weather.temp}°
             {weather.max !== null && weather.min !== null && (
               <span className="text-white/75">
                 {weather.max}° / {weather.min}°
@@ -417,10 +409,10 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
             // it never collides with the top-right task card / BGM
             top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 8.625rem)",
           }}
-          aria-label="現在地の天気を表示する"
+          aria-label={UI.weatherShowAria}
         >
           <CloudSun size={15} strokeWidth={1.5} aria-hidden />
-          {weatherState === "loading" ? "天気を取得中…" : "現在地の天気"}
+          {weatherState === "loading" ? UI.weatherLoading : UI.weatherHere}
         </button>
       )}
 
@@ -448,7 +440,7 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
               "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 1rem)",
           }}
         >
-          タップした場所へ歩くよ・家具タップで座る／寝る・ドラッグで回す・キャラクター長押しでなでる
+          {UI.hint}
         </div>
       )}
       </div>

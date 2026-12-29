@@ -5,17 +5,14 @@
 // lives in room3d.ts (Three.js diorama).
 
 import { USER_NAME } from "./config";
+import { UI } from "./i18n";
 import { DANCE_LINES, PET_LINES, WEATHER_LINES, phaseLines, placeLines } from "./lines";
 
 export type WeatherKind = "clear" | "cloudy" | "rain" | "snow" | "fog" | "thunder" | null;
 export type DayPhase = "dawn" | "day" | "dusk" | "night";
 
-export const PHASE_LABEL: Record<DayPhase, string> = {
-  dawn: "夜明け前",
-  day: "昼",
-  dusk: "夕暮れ",
-  night: "夜",
-};
+// Time-of-day label in the display language (wording in i18n.ts).
+export const PHASE_LABEL: Record<DayPhase, string> = UI.phase;
 
 // Anchor hours at which one phase fully owns the scene; between anchors the
 // two neighbouring images crossfade, so the room light follows the real

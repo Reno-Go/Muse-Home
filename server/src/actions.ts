@@ -15,6 +15,11 @@
 //    is throttled server-side (one spawn per 5 minutes at most); the
 //    client asks automatically only when the snapshot is over
 //    10 minutes old, and tapping the area asks manually.
+//
+// The display language (ja/en, from the device's language setting)
+// is decided on the client (client/src/i18n.ts) and passed in as
+// `lang`; prompts and the messages shown on screen switch with it.
+// Action descriptions stay in Japanese (they are for the agent).
 
 import {
   defineAction,
@@ -29,6 +34,7 @@ import {
   buildTalkPrompt,
   characterSystemPrompt,
   taskStatusCheckPrompt,
+  type Lang,
   type TalkTurn,
 } from "./prompts";
 
@@ -52,6 +58,58 @@ function isOwnerViewer(ctx: Ctx): boolean {
 
 const TASK_CHECK_MIN_INTERVAL_MS = 5 * 60 * 1000;
 const TASK_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
+
+// Messages shown on screen (task-status note / request result),
+// worded in the display language the client passes as `lang`.
+// The note is stored in the DB as a code ("timeout" /
+// "start-failed") and localised on read, so it follows the
+// language of whoever is looking; rows saved before this held the
+// Japanese text itself, which is mapped back to its code on read.
+const langSchema = z.enum(["ja", "en"]).default("ja");
+
+const MESSAGES: Record<
+  Lang,
+  {
+    checkingNow: string;
+    justChecked: string;
+    startFailed: string;
+    checking: string;
+    timeout: string;
+    ownerOnly: string;
+  }
+> = {
+  ja: {
+    checkingNow: "今確認中だよ",
+    justChecked: "さっき確認したばかりだよ（5分に1回まで）",
+    startFailed: "確認を始められなかったよ",
+    checking: "確認中…",
+    timeout: "前回の確認が時間内に終わらなかったよ",
+    ownerOnly: "この操作は所有者だけが実行できます",
+  },
+  en: {
+    checkingNow: "I'm checking right now",
+    justChecked: "I just checked (once every 5 minutes)",
+    startFailed: "I couldn't start the check",
+    checking: "Checking…",
+    timeout: "The last check didn't finish in time",
+    ownerOnly: "Only the owner can do this",
+  },
+};
+
+type NoteCode = "timeout" | "start-failed";
+
+function localiseNote(note: string | null, lang: Lang): string | null {
+  if (!note) return null;
+  const code: NoteCode | null =
+    note === "timeout" || note === MESSAGES.ja.timeout
+      ? "timeout"
+      : note === "start-failed" || note === MESSAGES.ja.startFailed
+        ? "start-failed"
+        : null;
+  if (code === "timeout") return MESSAGES[lang].timeout;
+  if (code === "start-failed") return MESSAGES[lang].startFailed;
+  return note;
+}
 
 type TaskStatusRow = typeof schema.taskStatus.$inferSelect;
 
@@ -93,6 +151,8 @@ export const Actions = {
     description:
       `${CHARACTER_NAME}（部屋に住むふわふわのキャラクター）として、ユーザーの話しかけにAIで短く返答する。直近の会話履歴と現在時刻・天気のラベルを文脈として受け取り、吹き出し表示用の返答文だけを返す。所有者の入力と返答はチャット履歴に保存される。`,
     request: z.object({
+      // display language from the client's device language setting
+      lang: langSchema,
       message: z.string().trim().min(1).max(200),
       history: z
         .array(
@@ -135,12 +195,13 @@ export const Actions = {
         turns,
         nowLabel: args.nowLabel,
         weatherLabel: args.weatherLabel,
+        lang: args.lang,
       });
 
       const { reply } = await ctx.inference.complete(prompt, {
         schema: replySchema,
         timeout_secs: 30,
-        system: characterSystemPrompt(CHARACTER_NAME, USER_NAME),
+        system: characterSystemPrompt(CHARACTER_NAME, USER_NAME, args.lang),
       });
       const replyText = reply.trim().slice(0, 200);
       if (owner) {
@@ -202,9 +263,9 @@ export const Actions = {
   getTaskStatus: defineAction({
     description:
       "時計の隣に表示する、メインチャット／サブチャットで実行中の作業のスナップショット（最大4行・更新時刻・確認中かどうか）を返す。所有者以外には available=false を返す。",
-    request: z.object({}),
+    request: z.object({ lang: langSchema }),
     response: taskStatusOut,
-    async handler(ctx): Promise<z.infer<typeof taskStatusOut>> {
+    async handler(ctx, args): Promise<z.infer<typeof taskStatusOut>> {
       if (!isOwnerViewer(ctx)) {
         return {
           available: false,
@@ -233,7 +294,7 @@ export const Actions = {
         Date.now() - row.requestedAt.getTime() > TASK_CHECK_TIMEOUT_MS
       ) {
         state = "idle";
-        note = "前回の確認が時間内に終わらなかったよ";
+        note = "timeout";
         const db = ctx.db<typeof schema>();
         await db
           .update(schema.taskStatus)
@@ -244,7 +305,7 @@ export const Actions = {
         available: true,
         lines: parseLines(row.lines),
         state,
-        note,
+        note: localiseNote(note, args.lang),
         updatedAt: row.updatedAt ? row.updatedAt.toISOString() : null,
       };
     },
@@ -253,14 +314,14 @@ export const Actions = {
   requestTaskStatus: defineAction({
     description:
       "メインチャット／サブチャットで実行中の作業をエージェントに確認させ、結果を saveTaskStatus で保存させる。トークン消費を抑えるため最短5分間隔に制限され、間隔内は started=false で現在のスナップショットをそのまま返す。",
-    request: z.object({}),
+    request: z.object({ lang: langSchema }),
     response: z.object({
       started: z.boolean(),
       message: z.string(),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
       if (!isOwnerViewer(ctx)) {
-        throw new Error("この操作は所有者だけが実行できます");
+        throw new Error(MESSAGES[args.lang].ownerOnly);
       }
       const db = ctx.db<typeof schema>();
       const row = await loadTaskStatusRow(ctx);
@@ -273,8 +334,8 @@ export const Actions = {
           started: false,
           message:
             row.state === "checking"
-              ? "今確認中だよ"
-              : "さっき確認したばかりだよ（5分に1回まで）",
+              ? MESSAGES[args.lang].checkingNow
+              : MESSAGES[args.lang].justChecked,
         };
       }
       const nonce = crypto.randomUUID();
@@ -294,7 +355,7 @@ export const Actions = {
         await db.insert(schema.taskStatus).values({ ...values, lines: "[]" });
       }
       const spawned = await ctx.agent.spawnTask(
-        taskStatusCheckPrompt(SPACE_SLUG, nonce),
+        taskStatusCheckPrompt(SPACE_SLUG, nonce, args.lang),
         { expectsAction: "saveTaskStatus", dedupeKey: `${SPACE_SLUG}-task-${nonce}` },
       );
       ctx.invalidateQueries();
@@ -303,13 +364,13 @@ export const Actions = {
           .update(schema.taskStatus)
           .set({
             state: "idle",
-            note: "確認を始められなかったよ",
+            note: "start-failed",
             nonce: null,
           })
           .where(eq(schema.taskStatus.id, 1));
-        return { started: false, message: "確認を始められなかったよ" };
+        return { started: false, message: MESSAGES[args.lang].startFailed };
       }
-      return { started: true, message: "確認中…" };
+      return { started: true, message: MESSAGES[args.lang].checking };
     },
   }),
 

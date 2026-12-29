@@ -13,7 +13,7 @@ https://github.com/Reno-Go/Muse-Home.git をcloneして、READMEの「Museへの
 
 - cloneして ~/workspace/ts-spaces/<slug>/ に配置し、既存スペースを上書きしないこと
 - sampleから実設定ファイル（client/src/config.ts と server/src/config.ts）を作り、USER_NAMEを私の表示名に、CHARACTER_NAMEをキャラクター名に、server側のSPACE_SLUGを導入先スペースのslugに書き換えること。実名は実設定にだけ書き、sampleには書かないこと
-- プロンプト・セリフ・名前は自分の環境に合わせて変更すること（server/src/prompts.ts、client/src/lines.ts、config.ts。READMEの「カスタマイズできるファイル」参照）
+- プロンプト・セリフ・UI文言・名前は自分の環境に合わせて変更すること（server/src/prompts.ts、client/src/lines.ts、client/src/i18n.ts、config.ts。READMEの「カスタマイズできるファイル」参照）
 - 3DモデルはREADMEの条件（GLB形式・軸・頂点カラー）に合うものを client/src/assets/character.glb に配置すること。無ければ配置案内が出る状態で先に導入し、その旨を報告すること
 - @hatch/space-sdk のローカルパスを私の環境に合わせ、他の依存に絶対パスが残っていたらnpmのバージョン指定に書き換えること
 - ビルドはMuseの通常の流れ（ビルダーによるビルドと監査）で行い、手作業でビルド成果物を配置しないこと
@@ -84,12 +84,27 @@ git rm --cached client/src/config.ts server/src/config.ts
 
 | ファイル | 何が入っているか | 変更が必要な場面 |
 | --- | --- | --- |
-| `server/src/prompts.ts` | AI 返答の system プロンプト（キャラクターの性格・口調・返答の長さ）、会話プロンプトの組み立て文面、実行中作業確認のエージェント指示文 | キャラクターの性格・口調を変えたいとき |
-| `client/src/lines.ts` | 定型セリフ集（時間帯・天気・場所ごとの独り言、なでる／ダンス／タップ等の反応、返答失敗時のセリフ） | 定型セリフの文面・口調を変えたいとき |
+| `server/src/prompts.ts` | AI 返答の system プロンプト（日本語版・英語版。キャラクターの性格・口調・返答の長さ）、会話プロンプトの組み立て文面、実行中作業確認のエージェント指示文 | キャラクターの性格・口調を変えたいとき |
+| `client/src/lines.ts` | 定型セリフ集（日本語版・英語版。時間帯・天気・場所ごとの独り言、なでる／ダンス／タップ等の反応、返答失敗時のセリフ） | 定型セリフの文面・口調を変えたいとき |
+| `client/src/i18n.ts` | 表示言語の判定（端末の言語設定）と UI 文言辞書（日本語版・英語版。ボタン・履歴・天気／時間帯ラベル・案内文など）、日付／時刻の書式 | UI 文言を変えたいとき、言語判定を変えたいとき |
 | `client/src/config.ts` / `server/src/config.ts`（実設定、git 対象外） | 表示名（`USER_NAME` / `CHARACTER_NAME`、sample ではプレースホルダー）と server 側の `SPACE_SLUG` | 導入時に必ず実設定へ自分の名前・キャラクター名を書く（「名前の設定」参照） |
 | `client/src/config.sample.ts` / `server/src/config.sample.ts` | 実設定のテンプレート（プレースホルダー入り、git 対象） | 実名は書かない。項目を増減するときだけ |
 
 名前は `config.ts` から各ファイルへ引数で渡されるため、`prompts.ts` や `lines.ts` に実名を直接書く必要はありません。
+
+## 多言語対応（日本語／英語）
+
+表示言語は端末の言語設定（`navigator.languages` / `navigator.language`）で判定します。先頭の言語が `ja` で始まれば日本語、それ以外は英語で、UI 文言・定型セリフ・AI 返答（プロンプト）・実行中作業の表示文言がすべてその言語に切り替わります。
+
+国の情報は取得していません。位置情報からの国判定や逆ジオコーディングは行わず、言語判定に位置は使いません（現在地を使うのは天気の取得だけです）。
+
+文言の編集場所は次のとおりです。
+
+- `client/src/i18n.ts` — 言語判定と UI 文言辞書（日本語版・英語版）
+- `client/src/lines.ts` — 定型セリフ（日本語版・英語版）
+- `server/src/prompts.ts` — AI プロンプト（日本語版・英語版。実行中作業の表示行の言語指定もここ）
+
+表示名（`config.ts` の `USER_NAME` / `CHARACTER_NAME`）は言語で切り替わらず、設定した名前がそのまま表示されます。
 
 ## データベース（drizzle）
 

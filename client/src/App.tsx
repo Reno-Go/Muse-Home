@@ -12,6 +12,7 @@ import { History, MessageCircle, RefreshCw, Send, Waves, X } from "lucide-react"
 import { Hero, type HeroHandle, type HeroWeather } from "./Hero";
 import { PHASE_LABEL, dominantPhase, pickLine } from "./scene";
 import { TALK_FAILURE_LINE } from "./lines";
+import { LANG, UI, formatMonthDay, formatNowLabel, formatTime } from "./i18n";
 import { api } from "./api";
 import { CHARACTER_NAME, USER_NAME } from "./config";
 import {
@@ -602,15 +603,6 @@ function chatReducer(state: ChatState, action: ChatAction): ChatState {
   }
 }
 
-const WEATHER_LABEL: Record<HeroWeather["kind"], string> = {
-  clear: "晴れ",
-  cloudy: "曇り",
-  rain: "雨",
-  snow: "雪",
-  fog: "霧",
-  thunder: "雷雨",
-};
-
 type TalkTurn = { role: "user" | "character"; text: string };
 
 // ---------- wave BGM: generated with Web Audio, no audio file ----------
@@ -784,12 +776,12 @@ export function App() {
   const queryClient = useQueryClient();
   const taskStatus = useQuery({
     queryKey: ["taskStatus"],
-    queryFn: () => api.getTaskStatus({}),
+    queryFn: () => api.getTaskStatus({ lang: LANG }),
     refetchInterval: (query) =>
       query.state.data?.state === "checking" ? 4000 : false,
   });
   const requestTaskCheck = useMutation({
-    mutationFn: () => api.requestTaskStatus({}),
+    mutationFn: () => api.requestTaskStatus({ lang: LANG }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
     },
@@ -1179,7 +1171,7 @@ export function App() {
   const doSubmitTalk = async () => {
     const text = talkInput.trim();
     if (!text) {
-      setTalkError("何か入力してね");
+      setTalkError(UI.talkEmptyError);
       return;
     }
     if (talkPendingRef.current) return;
@@ -1206,17 +1198,15 @@ export function App() {
       setSpeech({ text: frames[frame] ?? "…", key: thinkKey });
     }, 400);
     const at = new Date();
-    const nowLabel =
-      `${at.getFullYear()}年${at.getMonth() + 1}月${at.getDate()}日 ` +
-      `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}` +
-      `（${PHASE_LABEL[dominantPhase(at)]}）`;
+    const nowLabel = formatNowLabel(at, PHASE_LABEL[dominantPhase(at)]);
     try {
       const { reply } = await api.talkToCharacter({
+        lang: LANG,
         message: text,
         history: historyRef.current.slice(-8),
         nowLabel,
         weatherLabel: weather
-          ? `${WEATHER_LABEL[weather.kind]} ${weather.temp}°`
+          ? `${UI.weather[weather.kind]} ${weather.temp}°`
           : null,
       });
       historyRef.current = [
@@ -1333,7 +1323,7 @@ export function App() {
             type="button"
             tabIndex={-1}
             aria-pressed={diagOn}
-            aria-label="キーボード診断表示の切り替え"
+            aria-label={UI.diagToggleAria}
             onPointerDown={(e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -1346,7 +1336,7 @@ export function App() {
               top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 10.75rem)",
             }}
           >
-            {diagOn ? "計測" : "OFF"}
+            {diagOn ? UI.diagChipOn : UI.diagChipOff}
           </button>
           {diagOn && (
             <pre
@@ -1406,11 +1396,11 @@ export function App() {
           disabled={
             taskStatus.data.state === "checking" || requestTaskCheck.isPending
           }
-          aria-label="メインチャットとサブチャットで実行中の作業を確認する"
+          aria-label={UI.taskCheckAria}
           className="pointer-events-auto w-[min(41vw,15rem,calc(100vw-13.5rem))] shrink-0 rounded-2xl border border-white/40 bg-[#2c4f73]/30 px-3.5 py-2.5 text-right text-white shadow-[0_8px_28px_rgba(40,70,100,0.25)] backdrop-blur-md [text-shadow:0_1px_8px_rgba(40,70,100,0.6)] disabled:opacity-90"
         >
           <span className="flex items-center justify-end gap-1.5 text-[10px] font-light tracking-[0.14em] text-white/85">
-            実行中の作業
+            {UI.taskTitle}
             <RefreshCw
               size={11}
               strokeWidth={1.5}
@@ -1432,18 +1422,20 @@ export function App() {
           ) : (
             <span className="mt-1 block text-[11.5px] font-light leading-snug tracking-[0.03em]">
               {taskStatus.data.state === "checking"
-                ? "確認中…"
-                : "まだ確認してないよ"}
+                ? UI.taskChecking
+                : UI.taskNotChecked}
             </span>
           )}
           <span className="mt-1.5 block text-[10px] font-light tracking-[0.06em] text-white/75">
             {taskStatus.data.state === "checking"
-              ? "確認中…"
+              ? UI.taskChecking
               : taskStatus.data.note
                 ? taskStatus.data.note
                 : taskStatus.data.updatedAt
-                  ? `${new Date(taskStatus.data.updatedAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })} 時点・タップで更新`
-                  : "タップで確認"}
+                  ? UI.taskAsOf(
+                      formatTime(new Date(taskStatus.data.updatedAt)),
+                    )
+                  : UI.taskTapToCheck}
           </span>
         </button>
       )}
@@ -1454,7 +1446,7 @@ export function App() {
         type="button"
         onClick={toggleBgm}
         aria-pressed={bgmOn}
-        aria-label={bgmOn ? "波の音を止める" : "波の音を流す"}
+        aria-label={bgmOn ? UI.bgmStopAria : UI.bgmPlayAria}
         className={`pointer-events-auto flex h-10 w-10 shrink-0 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
           bgmOn
             ? "border-white/70 bg-white/70 text-[#36536e]"
@@ -1470,7 +1462,7 @@ export function App() {
         onClick={() => setHistoryOpen((open) => !open)}
         aria-pressed={historyOpen}
         aria-expanded={historyOpen}
-        aria-label={historyOpen ? "チャット履歴を閉じる" : "チャット履歴を開く"}
+        aria-label={historyOpen ? UI.historyCloseAria : UI.historyOpenAria}
         className={`pointer-events-auto flex h-10 w-10 shrink-0 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
           historyOpen
             ? "border-white/70 bg-white/70 text-[#36536e]"
@@ -1487,17 +1479,17 @@ export function App() {
       {historyOpen && (
         <section
           role="dialog"
-          aria-label="チャット履歴"
+          aria-label={UI.historyTitle}
           className="chat-history-window pointer-events-auto flex min-h-0 w-[min(88vw,22rem)] flex-1 flex-col overflow-hidden rounded-3xl border border-white/40 bg-[#2c4f73]/30 text-white shadow-[0_8px_28px_rgba(40,70,100,0.25)] backdrop-blur-md"
         >
           <div className="flex shrink-0 items-center justify-between py-2 pl-4 pr-2">
             <h2 className="text-[11px] font-light tracking-[0.14em] text-white/85 [text-shadow:0_1px_8px_rgba(40,70,100,0.6)]">
-              チャット履歴
+              {UI.historyTitle}
             </h2>
             <button
               type="button"
               onClick={() => setHistoryOpen(false)}
-              aria-label="履歴ウィンドウを閉じる"
+              aria-label={UI.historyWindowCloseAria}
               className="flex h-8 w-8 items-center justify-center rounded-full text-white/85 transition-colors hover:bg-white/20"
             >
               <X size={16} strokeWidth={1.5} aria-hidden />
@@ -1509,30 +1501,30 @@ export function App() {
           >
             {chatHistory.isPending ? (
               <p className="pt-6 text-center text-[12px] font-light tracking-[0.06em] text-white/85">
-                読み込み中…
+                {UI.historyLoading}
               </p>
             ) : chatHistory.isError ? (
               <div className="pt-6 text-center">
                 <p className="text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/85">
-                  履歴を読み込めなかったよ
+                  {UI.historyLoadFailed}
                 </p>
                 <button
                   type="button"
                   onClick={() => void chatHistory.refetch()}
                   className="mt-3 rounded-full border border-white/50 bg-white/20 px-4 py-1.5 text-[12px] font-light tracking-[0.06em] text-white"
                 >
-                  もう一度読み込む
+                  {UI.historyRetry}
                 </button>
               </div>
             ) : !chatHistory.data?.available ? (
               <p className="pt-6 text-center text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/85">
-                チャット履歴は所有者だけが見られるよ
+                {UI.historyOwnerOnly}
               </p>
             ) : chatHistory.data.messages.length === 0 && !talkPending ? (
               <p className="pt-6 text-center text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/85">
-                まだお話の履歴はないよ。
+                {UI.historyEmpty}
                 <br />
-                下の入力欄から話しかけてみて
+                {UI.historyEmptyHint}
               </p>
             ) : (
               <div className="flex flex-col gap-2.5">
@@ -1541,11 +1533,8 @@ export function App() {
                   const sameDay =
                     at.toDateString() === new Date().toDateString();
                   const timeLabel = sameDay
-                    ? at.toLocaleTimeString("ja-JP", {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })
-                    : `${at.getMonth() + 1}月${at.getDate()}日 ${at.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}`;
+                    ? formatTime(at)
+                    : `${formatMonthDay(at)} ${formatTime(at)}`;
                   const mine = m.role === "user";
                   return (
                     <div
@@ -1555,7 +1544,7 @@ export function App() {
                       <p
                         className={`mb-0.5 text-[10px] font-light tracking-[0.06em] text-white/75 [text-shadow:0_1px_8px_rgba(40,70,100,0.6)] ${mine ? "text-right" : ""}`}
                       >
-                        {mine ? USER_NAME : CHARACTER_NAME}・{timeLabel}
+                        {mine ? USER_NAME : CHARACTER_NAME}{UI.nameTimeSeparator}{timeLabel}
                       </p>
                       <p
                         className={`whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-[13px] font-light leading-relaxed tracking-[0.03em] ${
@@ -1603,7 +1592,7 @@ export function App() {
           />
         </span>
         <span className="text-[11px] font-light tracking-[0.14em] text-white [text-shadow:0_1px_8px_rgba(40,70,100,0.7)]">
-          チャット
+          {UI.chatLabel}
         </span>
       </div>
 
@@ -1662,7 +1651,7 @@ export function App() {
               // keyboard accessory bar's prev/next stay disabled
               tabIndex={-1}
               data-talk-button
-              aria-label="チャット入力を閉じる"
+              aria-label={UI.talkCloseAria}
               className={`pointer-events-auto h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/50 bg-[var(--surface)] text-[var(--text)] shadow-[0_10px_36px_rgba(60,100,140,0.35)] backdrop-blur-md ${
                 pillVisible ? "flex" : "hidden"
               }`}
@@ -1671,7 +1660,7 @@ export function App() {
             </button>
             <form
               onSubmit={submitTalk}
-              aria-label={`${CHARACTER_NAME}に話しかける`}
+              aria-label={UI.talkFormAria(CHARACTER_NAME)}
               className={
                 pillVisible
                   ? "pointer-events-none flex min-w-0 flex-1 items-center gap-2 rounded-full border border-white/50 bg-[var(--surface)] p-1.5 shadow-[0_10px_36px_rgba(60,100,140,0.35)] backdrop-blur-md transition-colors focus-within:border-white/85"
@@ -1693,11 +1682,11 @@ export function App() {
                 required={false}
                 autoCapitalize="off"
                 spellCheck={false}
-                placeholder={`${CHARACTER_NAME}に話しかけてみて`}
+                placeholder={UI.talkPlaceholder(CHARACTER_NAME)}
                 aria-label={
                   pillVisible
-                    ? `${CHARACTER_NAME}へのメッセージ`
-                    : `チャットを開いて${CHARACTER_NAME}に話しかける`
+                    ? UI.talkMessageAria(CHARACTER_NAME)
+                    : UI.talkOpenAria(CHARACTER_NAME)
                 }
                 enterKeyHint="send"
                 autoComplete="off"
@@ -1719,7 +1708,7 @@ export function App() {
                   pillVisible ? "flex" : "hidden"
                 }`}
                 data-talk-button
-                aria-label={`${CHARACTER_NAME}に送信する`}
+                aria-label={UI.talkSendAria(CHARACTER_NAME)}
               >
                 <Send size={17} strokeWidth={1.5} aria-hidden />
               </button>

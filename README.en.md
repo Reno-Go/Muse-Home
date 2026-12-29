@@ -13,7 +13,7 @@ Clone https://github.com/Reno-Go/Muse-Home.git and, following the "Installing in
 
 - Clone it into ~/workspace/ts-spaces/<slug>/ without overwriting an existing space
 - Create the real config files (client/src/config.ts and server/src/config.ts) from the samples, replace USER_NAME with my display name, CHARACTER_NAME with the character's name, and SPACE_SLUG on the server side with the destination space's slug. Write the real name only in the real config, never in the samples
-- Adapt the prompts, lines, and names to my environment (server/src/prompts.ts, client/src/lines.ts, config.ts; see "Customizable files" in the README)
+- Adapt the prompts, lines, UI wording, and names to my environment (server/src/prompts.ts, client/src/lines.ts, client/src/i18n.ts, config.ts; see "Customizable files" in the README)
 - Place a 3D model meeting the README conditions (GLB format, axes, vertex colors) at client/src/assets/character.glb. If none is available, install first with the placement guidance shown and report that
 - Adjust the local path for @hatch/space-sdk to my environment, and rewrite any other dependency that still has an absolute path to an npm version specifier
 - Build through the normal Muse flow (builder build and audit); do not place build artifacts by hand
@@ -84,12 +84,27 @@ Wording that you may want to change is not hardcoded in the logic; it lives in t
 
 | File | What it contains | When to change it |
 | --- | --- | --- |
-| `server/src/prompts.ts` | The AI reply system prompt (the character's personality, tone, and reply length), the conversation prompt template, and the agent instruction for the running-work check | When you want to change the character's personality or tone |
-| `client/src/lines.ts` | The fixed line collection (idle monologue by time of day / weather / place, reactions to petting / dancing / taps, and the reply-failure line) | When you want to change the fixed lines or their tone |
+| `server/src/prompts.ts` | The AI reply system prompt (Japanese and English versions; the character's personality, tone, and reply length), the conversation prompt template, and the agent instruction for the running-work check | When you want to change the character's personality or tone |
+| `client/src/lines.ts` | The fixed line collection (Japanese and English versions; idle monologue by time of day / weather / place, reactions to petting / dancing / taps, and the reply-failure line) | When you want to change the fixed lines or their tone |
+| `client/src/i18n.ts` | Display-language detection (the device's language setting) and the UI wording dictionary (Japanese and English versions; buttons, history, weather / time-of-day labels, guidance text), plus date/time formatting | When you want to change the UI wording or the language detection |
 | `client/src/config.ts` / `server/src/config.ts` (real config, not tracked) | Display names (`USER_NAME` / `CHARACTER_NAME`, placeholders in the samples) and the server-side `SPACE_SLUG` | Always, when installing: write your own name and the character's name into the real config (see "Name configuration") |
 | `client/src/config.sample.ts` / `server/src/config.sample.ts` | Templates for the real config (with placeholders, tracked in git) | Never write real names here; only when adding or removing settings |
 
 Names are passed from `config.ts` into these files as arguments, so there is no need to write a real name directly in `prompts.ts` or `lines.ts`.
+
+## Languages (Japanese / English)
+
+The display language follows the device's language setting (`navigator.languages` / `navigator.language`): if the first language starts with `ja` the UI is Japanese, otherwise English. The UI wording, the fixed lines, the AI replies (prompts), and the running-work display all switch to that language.
+
+No country information is obtained. There is no country detection from location and no reverse geocoding; location is never used for the language (the current location is used only to fetch the weather).
+
+Wording is edited in these places:
+
+- `client/src/i18n.ts` — language detection and the UI wording dictionary (Japanese and English versions)
+- `client/src/lines.ts` — the fixed lines (Japanese and English versions)
+- `server/src/prompts.ts` — the AI prompts (Japanese and English versions; the language of the running-work lines is specified here too)
+
+Display names (`USER_NAME` / `CHARACTER_NAME` in `config.ts`) do not switch with the language; the configured names are shown as they are.
 
 ## Database (drizzle)
 
