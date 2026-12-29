@@ -1,24 +1,5 @@
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-// One row per day (Asia/Tokyo calendar date): the day's most-talked-about news.
-export const newsDays = sqliteTable("news_days", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  date: text("date").notNull().unique(), // YYYY-MM-DD (Asia/Tokyo)
-  headline: text("headline").notNull(),
-  summary: text("summary").notNull(),
-  sourceName: text("source_name").notNull(),
-  sourceUrl: text("source_url").notNull(),
-  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" })
-    .notNull()
-    .$defaultFn(() => new Date()),
-});
-
-// Small key/value store (e.g. last news fetch attempt, for cooldown).
-export const meta = sqliteTable("meta", {
-  key: text("key").primaryKey(),
-  value: text("value").notNull(),
-});
-
 // Talk history with the character: one row per message (the user's input and
 // the AI reply), saved only for the owner so past conversations can
 // be re-read in the history window on a later visit.

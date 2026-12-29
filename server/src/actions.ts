@@ -15,8 +15,6 @@
 //    is throttled server-side (one spawn per 5 minutes at most); the
 //    client asks automatically only when the snapshot is over
 //    10 minutes old, and tapping the area asks manually.
-// The daily-news fetch was removed together with its UI (2026-12-27);
-// the news_days/meta tables stay in the schema unused.
 
 import {
   defineAction,
