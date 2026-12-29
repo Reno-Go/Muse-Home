@@ -108,4 +108,4 @@ Real data, generated output, audits, and assets with unconfirmed rights are sepa
 
 ## License
 
-MIT License (`LICENSE`). The copyright holder name is a placeholder, so replace it before publishing.
+MIT License (`LICENSE`). Copyright holder: RenoGo.

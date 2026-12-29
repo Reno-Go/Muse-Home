@@ -108,4 +108,4 @@ git rm --cached client/src/config.ts server/src/config.ts
 
 ## ライセンス
 
-MIT License（`LICENSE`）です。著作権者名はプレースホルダーになっているため、公開前に置き換えてください。
+MIT License（`LICENSE`）です。著作権者は RenoGo です。
