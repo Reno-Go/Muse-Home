@@ -11,6 +11,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { History, MessageCircle, RefreshCw, Send, Waves, X } from "lucide-react";
 import { Hero, type HeroHandle, type HeroWeather } from "./Hero";
 import { PHASE_LABEL, dominantPhase, pickLine } from "./scene";
+import { TALK_FAILURE_LINE } from "./lines";
 import { api } from "./api";
 import { CHARACTER_NAME, USER_NAME } from "./config";
 import {
@@ -48,7 +49,7 @@ function kindFromCode(code: number): HeroWeather["kind"] {
   return "rain";
 }
 
-const CACHE_KEY = "homu-weather-cache"; // temp/kind/time only — no location
+const CACHE_KEY = "home-weather-cache"; // temp/kind/time only — no location
 
 function readCache(): HeroWeather | null {
   try {
@@ -1232,7 +1233,7 @@ export function App() {
     } catch {
       const ms = 5200;
       replyLockUntil.current = Date.now() + ms;
-      speak("ごめんね、今うまく考えられなかった…もう一度話しかけてみて", ms);
+      speak(TALK_FAILURE_LINE, ms);
     } finally {
       clearInterval(dotTimer);
       talkPendingRef.current = false;
@@ -1281,7 +1282,7 @@ export function App() {
   // chrome at the foot is the round chat button at the bottom
   // right, with the talk input laid transparently over it; tapping
   // it focuses the input directly, the keyboard opens with the
-  // input just above it, and the room slides up a little so Character
+  // input just above it, and the room slides up a little so the character
   // stays visible. This root carries no background colour and no
   // transform: a transformed or tinted ancestor is exactly what
   // broke the keyboard reveal and painted the solid top band.

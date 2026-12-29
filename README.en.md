@@ -12,7 +12,8 @@ To install this, paste the following block to your own Muse as-is.
 Clone https://github.com/Reno-Go/Muse-Home.git and, following the "Installing into Muse" steps in the README, install it as a home space in my Muse environment.
 
 - Clone it into ~/workspace/ts-spaces/<slug>/ without overwriting an existing space
-- Create the real config files (client/src/config.ts and server/src/config.ts) from the samples and replace USER_NAME with my display name. Write the real name only in the real config, never in the samples
+- Create the real config files (client/src/config.ts and server/src/config.ts) from the samples, replace USER_NAME with my display name, CHARACTER_NAME with the character's name, and SPACE_SLUG on the server side with the destination space's slug. Write the real name only in the real config, never in the samples
+- Adapt the prompts, lines, and names to my environment (server/src/prompts.ts, client/src/lines.ts, config.ts; see "Customizable files" in the README)
 - Place a 3D model meeting the README conditions (GLB format, axes, vertex colors) at client/src/assets/character.glb. If none is available, install first with the placement guidance shown and report that
 - Adjust the local path for @hatch/space-sdk to my environment, and rewrite any other dependency that still has an absolute path to an npm version specifier
 - Build through the normal Muse flow (builder build and audit); do not place build artifacts by hand
@@ -27,20 +28,20 @@ This repository is a Muse TypeScript space (`runtime: "typescript"` in `space.js
 1. **Clone and place it**
    Clone the repository and put it at `~/workspace/ts-spaces/<slug>/` in your environment. If you change the slug, update `slug` in `space.json` (and `name` / `description` if needed) to match your environment. Leave `runtime` and `entry` (`client/dist/index.html`) as they are. `platformVersion` is managed by the environment, so match it to your environment's value and do not force-edit it. Make sure the destination is empty so you do not overwrite an existing space.
 2. **Create the real config files**
-   Following the steps in "Name configuration", copy the samples to create `client/src/config.ts` and `server/src/config.ts`, and replace the `USER_NAME` placeholder with your user's display name (the same value on the client and the server). Write the real name only in the real config files, never in the samples.
+   Following the steps in "Name configuration", copy the samples to create `client/src/config.ts` and `server/src/config.ts`, and replace the `USER_NAME` and `CHARACTER_NAME` placeholders with your user's display name and the character's name (the same values on the client and the server). Also replace `SPACE_SLUG` on the server side with the destination space's slug (the `slug` in `space.json`). Write the real name only in the real config files, never in the samples. To change the character's tone or lines, see "Customizable files".
 3. **Place the 3D model**
    Put a model you made yourself, meeting the conditions in "Preparing the 3D model" (GLB format, axes, vertex colors), at `client/src/assets/character.glb`. The build succeeds even without a model — the room and placement guidance are shown — so you can add it later and rebuild. The icon (`icon.webp`) is also not included in the repository, so prepare or generate one in your own environment.
 4. **Adjust the local path for `@hatch/space-sdk` to your environment**
    `@hatch/space-sdk` in `package.json` is a Muse-only SDK that is not on npm, referenced by a local path (`file:/opt/hatch/...`). Check whether that path exists in your environment, and if not, rewrite it to your environment's SDK location. Also, if any other dependency still has an absolute path from a previous environment (such as a `file:/home/...` tarball reference), rewrite it to an npm version specifier. If `bun.lock` contains absolute paths from an old environment, delete it and regenerate it. Add or change dependency packages through Muse's dependency mechanism (`web_artifacts.add_dependencies`); do not just run `bun add` / `bun install` by hand.
 5. **Build and install**
-   Build and publish through the normal Muse web-artifact flow (builder build and audit). Do not place build artifacts by hand (`.space-build/` and the like are generated output). The database is created fresh from the migrations in `drizzle/`, so do not bring over the original `app.db`; the chat history starts empty.
+   Build and publish through the normal Muse web-artifact flow (builder build and audit). Do not place build artifacts by hand (`.space-build/` and the like are generated output). The database is created fresh from the migrations in `drizzle/`, so do not bring over the original `app.db`; the chat history starts empty (see "Database (drizzle)" for how migrations are handled).
 6. **Verify it works**
    Open the space and check the following.
    - The room is shown full-screen, with the clock and weather
    - The character is shown (or, if no model is placed, the placement guidance appears)
    - Talking to it shows an AI reply in a speech bubble
    - The chat history window opens (owner only)
-   - The display name is not left as the placeholder (`{{userName}}`)
+   - The display names are not left as the placeholders (`{{userName}}` / `{{characterName}}`)
    - The layout is not broken at phone width
 7. **Do not bring over excluded items**
    The following are not part of publishing or installation. If they are mixed into the clone source, do not import them; create them fresh in your environment or prepare your own (see ".gitignore exclusions" for details).
@@ -68,7 +69,7 @@ Display names are not written directly in code; they live in config files. The r
    cp server/src/config.sample.ts server/src/config.ts
    ```
 
-2. In both of the `config.ts` files you created, replace the `USER_NAME` placeholder (`{{userName}}`) with the name you want to display. `CHARACTER_NAME` is the character's name; change it only if you want to.
+2. In both of the `config.ts` files you created, replace the `USER_NAME` (`{{userName}}`) and `CHARACTER_NAME` (`{{characterName}}`) placeholders with your own name and the character's name. Do not leave either as a placeholder. Replace `SPACE_SLUG` (`{{spaceSlug}}`) on the server side with the destination space's slug (it identifies where the task-status check saves its snapshot back to).
 3. Keep the client and server `config.ts` values identical.
 
 Write the real name only in `config.ts`, never in the sample files. Note that `.gitignore` only applies to files that are not yet tracked by git. If you have already committed `config.ts` once, untrack it and commit again.
@@ -76,6 +77,26 @@ Write the real name only in `config.ts`, never in the sample files. Note that `.
 ```sh
 git rm --cached client/src/config.ts server/src/config.ts
 ```
+
+## Customizable files
+
+Wording that you may want to change is not hardcoded in the logic; it lives in the following files. To change it, edit only the relevant file and rebuild — no other code needs to be touched. When installing, adapt the names, tone, and lines to your own environment.
+
+| File | What it contains | When to change it |
+| --- | --- | --- |
+| `server/src/prompts.ts` | The AI reply system prompt (the character's personality, tone, and reply length), the conversation prompt template, and the agent instruction for the running-work check | When you want to change the character's personality or tone |
+| `client/src/lines.ts` | The fixed line collection (idle monologue by time of day / weather / place, reactions to petting / dancing / taps, and the reply-failure line) | When you want to change the fixed lines or their tone |
+| `client/src/config.ts` / `server/src/config.ts` (real config, not tracked) | Display names (`USER_NAME` / `CHARACTER_NAME`, placeholders in the samples) and the server-side `SPACE_SLUG` | Always, when installing: write your own name and the character's name into the real config (see "Name configuration") |
+| `client/src/config.sample.ts` / `server/src/config.sample.ts` | Templates for the real config (with placeholders, tracked in git) | Never write real names here; only when adding or removing settings |
+
+Names are passed from `config.ts` into these files as arguments, so there is no need to write a real name directly in `prompts.ts` or `lines.ts`.
+
+## Database (drizzle)
+
+The migrations in `drizzle/` are squashed for fresh installs into a single `0001_initial.sql` that creates only the current tables (`chat_messages` and `task_status`). No SQL for removed features is included. At build/publish time, the Muse platform applies the migrations to create the tables.
+
+If you bring this into an environment that already has a database (`app.db`): the SQL uses `CREATE TABLE IF NOT EXISTS`, so existing tables are left as they are and existing data such as chat history is expected to be preserved. However, behavior may differ depending on how the platform decides which migrations have been applied, so backing up `app.db` before importing is recommended.
+
 
 ## Dependencies
 

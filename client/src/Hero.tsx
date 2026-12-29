@@ -24,6 +24,7 @@ import {
   pickPetLine,
   type WeatherKind,
 } from "./scene";
+import { INTERACTION_LINES } from "./lines";
 
 export interface HeroWeather {
   kind: Exclude<WeatherKind, null>;
@@ -108,11 +109,11 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
       return;
     }
     roomRef.current = room;
-    // activity lines (work / rest / sleep) spoken when Character settles in
+    // activity lines (work / rest / sleep) spoken when the character settles in
     room.onActivityLine = (line) => onActivitySpeakRef.current(line);
     // model file absent/unreadable (e.g. fresh clone): show guidance
     room.onModelMissing = () => setModelMissing(true);
-    // speech bubble follows Character as it wanders (direct style writes, no rerender)
+    // speech bubble follows the character as it wanders (direct style writes, no rerender)
     room.onCharScreen = (xPct, yPct) => {
       const el = bubbleRef.current;
       if (el && el.parentElement) {
@@ -141,7 +142,7 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
 
   // talk bar up: the scene slides the room up just enough to keep
   // the desk legs' bottom edge at the bar's top edge (camera view
-  // offset inside the scene), so Character stays visible above it.
+  // offset inside the scene), so the character stays visible above it.
   // Layout effects, not passive ones: when the chat closes the
   // anchor clears in the same frame the pill disappears, and the
   // scene then eases the room's lift back to resting slowly —
@@ -164,9 +165,9 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
     },
   }));
 
-  // ---- pointer interaction: tap a spot/furniture and Character walks
-  // there (primary move); drag to orbit, drag Character to push/throw,
-  // double-tap Character to dance, long-press Character to pet ----
+  // ---- pointer interaction: tap a spot/furniture and the character walks
+  // there (primary move); drag to orbit, drag the character to push/throw,
+  // double-tap the character to dance, long-press the character to pet ----
   const gesture = useRef<{
     downAt: number;
     x: number;
@@ -243,12 +244,12 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
     g.petted = false;
     if (wasDragging && !wasGrabbed) roomRef.current?.setDrag(0, 0, false);
     if (wasGrabbed && wasDragging) {
-      // slow drag pushes Character to a spot (or onto furniture); a fast
+      // slow drag pushes the character to a spot (or onto furniture); a fast
       // release throws and physics takes over (slide, collisions)
       const speed = cancelled ? 0 : (roomRef.current?.endGrab() ?? 0);
       if (cancelled) roomRef.current?.cancelGrab();
-      else if (speed > 2.0) onSpeak("わーっ、すべる〜！");
-      else if (Math.hypot(e.clientX - g.x, e.clientY - g.y) > 60) onSpeak("ここがいいね");
+      else if (speed > 2.0) onSpeak(INTERACTION_LINES.thrown);
+      else if (Math.hypot(e.clientX - g.x, e.clientY - g.y) > 60) onSpeak(INTERACTION_LINES.placed);
       return;
     }
     if (wasGrabbed) roomRef.current?.cancelGrab();
@@ -267,31 +268,24 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
 
     if (result.kind === "lamp") {
       const on = room.toggleLamp();
-      onSpeak(on ? "ランプ、つけたよ。あったかいね" : "ランプ、消したよ。海の光だけだね");
+      onSpeak(on ? INTERACTION_LINES.lampOn : INTERACTION_LINES.lampOff);
       return;
     }
     if (result.kind === "plant") {
       room.wigglePlant();
-      onSpeak("葉っぱ、ゆらゆら。元気だよ");
+      onSpeak(INTERACTION_LINES.plant);
       return;
     }
     if (result.kind === "seat") {
       if (!result.moved) {
-        onSpeak("そこには行けないみたい…");
+        onSpeak(INTERACTION_LINES.cannotGo);
       } else {
-        onSpeak(
-          result.seat === "desk" ? "椅子に行くね"
-          : result.seat === "sofa" ? "ソファに行くね"
-          : result.seat === "bedSleep" ? "ベッドで寝るね"
-          : result.seat === "bedLie" ? "ベッドでごろんするね"
-          : result.seat === "bedSit" ? "ベッドに行くね"
-          : "クッションに行くね",
-        );
+        onSpeak(INTERACTION_LINES.seatGo[result.seat ?? "cushion"]);
       }
       return;
     }
     if (result.kind === "floor") {
-      onSpeak(result.moved ? "行くね〜" : "そこには行けないみたい…");
+      onSpeak(result.moved ? INTERACTION_LINES.goFloor : INTERACTION_LINES.cannotGo);
       return;
     }
     if (isDoubleChar) {
@@ -308,7 +302,7 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
 
   return (
     <section
-      aria-label="Characterの部屋"
+      aria-label="キャラクターの部屋"
       // The room canvas is fixed to the whole screen: inset-x-0,
       // top-0, height 100lvh (the large viewport, which the
       // keyboard never shrinks), outside any background colour or
@@ -323,7 +317,7 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
       // navigation bar. Only the round chat button floats over
       // the room's foot normally; the talk input appears above
       // the keyboard when it is tapped, and the room slides up a
-      // little so Character stays visible.
+      // little so the character stays visible.
       className="fixed inset-x-0 top-0 z-0 touch-none select-none overflow-hidden"
       style={{ height: fullHeight !== null ? `${fullHeight}px` : "100lvh" }}
       onPointerDown={onPointerDown}
@@ -331,9 +325,9 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
       onPointerUp={(e) => endGesture(e, false)}
       onPointerCancel={(e) => endGesture(e, true)}
     >
-      {/* Three.js diorama: room, sea window, Character (3D model) */}
+      {/* Three.js diorama: room, sea window, character (3D model) */}
       <div ref={mountRef} className="absolute inset-0" role="img"
-        aria-label="海の見える大きな窓のある淡い青と白の部屋を、クリーム色のふわふわしたCharacterが家具を避けて歩き回る3Dの部屋。床や家具をタップするとCharacterがそこへ歩いて行く" />
+        aria-label="海の見える大きな窓のある淡い青と白の部屋を、クリーム色のふわふわしたキャラクターが家具を避けて歩き回る3Dの部屋。床や家具をタップするとキャラクターがそこへ歩いて行く" />
       {webglFailed && (
         <div className="absolute inset-0 flex items-center justify-center px-8 text-center text-sm font-light leading-relaxed text-[#43566a]">
           この端末では3Dの部屋を表示できなかったよ
@@ -454,7 +448,7 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
               "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 1rem)",
           }}
         >
-          タップした場所へ歩くよ・家具タップで座る／寝る・ドラッグで回す・Character長押しでなでる
+          タップした場所へ歩くよ・家具タップで座る／寝る・ドラッグで回す・キャラクター長押しでなでる
         </div>
       )}
       </div>

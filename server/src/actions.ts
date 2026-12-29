@@ -1,7 +1,7 @@
-// ホーム: full-screen 3D room + talk input. The room, weather, and
+// Full-screen 3D room + talk input. The room, weather, and
 // clock are client-side. Server actions:
-//  - talkToCharacter: Muse's AI (ctx.inference) answers as the character
-//    (CHARACTER_NAME in config.ts) in the
+//  - talkToCharacter: Muse's AI (ctx.inference) answers as the
+//    character (CHARACTER_NAME in config.ts; prompts in prompts.ts) in the
 //    room's speech bubble. For the owner, each input/reply pair is
 //    saved to chat_messages and the last few saved turns are the
 //    context, so the conversation continues across visits; other
@@ -24,7 +24,20 @@ import {
 } from "@hatch/space-sdk";
 import { desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
-import { CHARACTER_NAME, USER_NAME } from "./config";
+import { CHARACTER_NAME, SPACE_SLUG, USER_NAME } from "./config";
+import {
+  buildTalkPrompt,
+  characterSystemPrompt,
+  taskStatusCheckPrompt,
+  type TalkTurn,
+} from "./prompts";
+
+// Chat rows saved before the role rename hold a legacy value instead
+// of "character"; normalise on read so old history keeps displaying
+// and feeding the talk context. New rows are saved as "character".
+function normaliseRole(role: string): "user" | "character" {
+  return role === "user" ? "user" : "character";
+}
 
 // Task status is the owner's own work information: only the owner
 // (or the owner's agent acting as delegate) may read or refresh it.
@@ -101,7 +114,7 @@ export const Actions = {
       // Owner: the saved history is the context (it already contains
       // this page's earlier turns), so the conversation carries over
       // between visits. Others: only what the open page passes in.
-      let turns: { role: "user" | "character"; text: string }[] = args.history;
+      let turns: TalkTurn[] = args.history;
       if (owner) {
         const db = ctx.db<typeof schema>();
         const recent = await db
@@ -112,37 +125,22 @@ export const Actions = {
         if (recent.length > 0) {
           turns = recent
             .reverse()
-            .map((m) => ({ role: m.role, text: m.text }));
+            .map((m) => ({ role: normaliseRole(m.role), text: m.text }));
         }
       }
-      const transcript = turns
-        .map((t) => `${t.role === "user" ? USER_NAME : CHARACTER_NAME}: ${t.text}`)
-        .join("\n");
-      const context = [
-        args.nowLabel ? `現在時刻: ${args.nowLabel}` : "",
-        args.weatherLabel ? `今の天気: ${args.weatherLabel}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-      const prompt = [
-        context,
-        transcript ? `これまでの会話:\n${transcript}` : "",
-        `${USER_NAME}: ${args.message}`,
-        `${CHARACTER_NAME}として返事をして。`,
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+      const prompt = buildTalkPrompt({
+        characterName: CHARACTER_NAME,
+        userName: USER_NAME,
+        message: args.message,
+        turns,
+        nowLabel: args.nowLabel,
+        weatherLabel: args.weatherLabel,
+      });
 
       const { reply } = await ctx.inference.complete(prompt, {
         schema: replySchema,
         timeout_secs: 30,
-        system: [
-          `あなたは「${CHARACTER_NAME}」。海の見える淡い青と白の部屋に住む、クリーム色でふわふわした小さな生き物で、ユーザーの「${USER_NAME}」とこの部屋で暮らしている。`,
-          "返事は部屋の中の吹き出しに表示される。日本語で、1〜2文・60文字程度の短い返答にすること。長文・箇条書き・見出し・マークダウンは使わない。",
-          "話しかけられた内容にちゃんと応えること。質問には分かる範囲で具体的に答え、分からないことは正直に分からないと言う。会話の文脈（直近のやり取り・時刻・天気）を自然に踏まえる。",
-          `口調はやさしくて少し甘えん坊。${USER_NAME}のことは「${USER_NAME}」と呼ぶ。絵文字は使っても1つまで。`,
-          "部屋の中の存在として話す（窓の外の海や空、ソファ、ベッド、ラグなどに触れてよい）。自分がAIやプログラムであるとは言わない。",
-        ].join("\n"),
+        system: characterSystemPrompt(CHARACTER_NAME, USER_NAME),
       });
       const replyText = reply.trim().slice(0, 200);
       if (owner) {
@@ -193,7 +191,7 @@ export const Actions = {
         available: true,
         messages: recent.reverse().map((m) => ({
           id: m.id,
-          role: m.role,
+          role: normaliseRole(m.role),
           text: m.text,
           createdAt: m.createdAt.toISOString(),
         })),
@@ -296,14 +294,8 @@ export const Actions = {
         await db.insert(schema.taskStatus).values({ ...values, lines: "[]" });
       }
       const spawned = await ctx.agent.spawnTask(
-        [
-          "ホームスペース（slug: homu）の時計の隣に出す「実行中の作業」表示を更新してください。",
-          "メインチャットとサブチャットで現在実行中の作業を確認してください。確認範囲は、実行中のサブエージェント／スペースのビルド、実行中の定期タスク、最近のチャットで実行中の作業（live work）です。利用できるツールで確認できる範囲だけで構いません。",
-          "結果は最大3行、各行40文字以内の短い日本語で、「何を・どこで（メインチャット／サブチャット名／対象スペース等）・状態（実行中／待機中など）」が分かるようにしてください。実行中の作業がなければ lines は [\"作業中のタスクはありません\"] の1行にしてください。",
-          "確認できなかった範囲がある場合は推測で埋めず、最後の行に「（一部は確認できず）」と正直に添えてください。存在しないタスクを作らないでください。",
-          `確認できたら、homu スペースの saveTaskStatus アクションを nonce="${nonce}" と lines（文字列の配列）で呼んで保存してください。チャットへの報告は不要です。`,
-        ].join("\n"),
-        { expectsAction: "saveTaskStatus", dedupeKey: `homu-task-${nonce}` },
+        taskStatusCheckPrompt(SPACE_SLUG, nonce),
+        { expectsAction: "saveTaskStatus", dedupeKey: `${SPACE_SLUG}-task-${nonce}` },
       );
       ctx.invalidateQueries();
       if (!spawned.ok) {

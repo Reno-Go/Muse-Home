@@ -1,7 +1,7 @@
 // Three.js interior hero: a pale blue-white room by the sea, lit by the
 // real clock and tinted by the real weather.
 //
-// The character is Character, the original Muse avatar, loaded from a real
+// The character is loaded from a real
 // 3D model (assets/character.glb, vertex-coloured): a fluffy cream rounded
 // body, pale cream face, black round eyes, a small smile, pink cheeks,
 // drooping arms, and small feet. The whole model turns toward its
@@ -16,7 +16,7 @@
 // circle-vs-AABB/circle collision with push-out and wall sliding, gravity
 // with damped bounces, and grab-and-throw with friction. The ground is not
 // flat: the centre rug has real thickness, so the floor height follows the
-// rug surface while Character stands on it and eases back to the boards at its
+// rug surface while the character stands on it and eases back to the boards at its
 // edge (see groundHeightAt). No network and no tokens: rendering and
 // physics are purely client-side.
 
@@ -25,6 +25,7 @@ import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.j
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { pickIdleLine, type IdlePlace, type WeatherKind } from "./scene";
+import { INTERACTION_LINES } from "./lines";
 // NOTE (publishing): assets/character.glb and the space icon (icon.webp)
 // are included only because the room needs them to run. Their
 // redistribution rights are unconfirmed, so exclude both when
@@ -401,7 +402,7 @@ const COLLIDERS: Collider[] = [
   { kind: "circle", x: 1.25, z: 1.18, r: 0.36 },               // floor cushion
   // invisible filler in the dead gap between chair, cushion and sofa:
   // the body cannot fit through there, but without it the concave
-  // pocket between the three colliders trapped Character (push-outs from
+  // pocket between the three colliders trapped the character (push-outs from
   // two surfaces cancelled the steering and no replan could escape)
   { kind: "circle", x: 1.98, z: 1.78, r: 0.34 },
   { kind: "box", x0: 0.5, x1: 2.8, z0: 2.4, z1: 3.15 },       // desk (south)
@@ -410,7 +411,7 @@ const COLLIDERS: Collider[] = [
 ];
 
 // ---------- seats & daily rhythm ----------
-// Character follows the real clock: desk chair for work blocks, sofa (or a
+// the character follows the real clock: desk chair for work blocks, sofa (or a
 // wander, or the bed edge) on breaks, lying in bed at night. A seat is
 // reached by walking to its approach point on the floor, then a short
 // hop transition onto the seat surface; collisions and gravity are
@@ -463,12 +464,12 @@ const SEATS: Record<SeatKind, SeatDef> = {
   bedSleep: { approach: [-1.42, 1.05], pos: [-2.72, 1.32], rootY: 0.96, heading: 0 },
   // centre floor cushion (top ~0.31) facing the viewer (+z), sink 0.15.
   // Approach from the west: the old southern approach overlapped the
-  // desk chair's collider, so Character could never reach it and the
+  // desk chair's collider, so the character could never reach it and the
   // cushion was effectively un-sittable.
   cushion: { approach: [0.45, 1.45], pos: [1.25, 1.18], rootY: 0.16, heading: 0 },
 };
 
-// Standing patrol spots: break-time stops that are not seats. Character
+// Standing patrol spots: break-time stops that are not seats. the character
 // walks to one of the spot's points (small jitter, validated against
 // the colliders), turns to its heading — out of the window, toward
 // the desk / bookshelf / plant, across the rug — and lingers there
@@ -492,7 +493,7 @@ const SPOTS: Record<SpotKind, SpotDef> = {
       { pos: [1.55, -1.45], heading: Math.PI + 0.25 },
     ],
     jitter: [0.22, 0.07],
-    line: "窓から外を眺めるね",
+    line: INTERACTION_LINES.spotArrival.window,
   },
   rug: {
     points: [
@@ -502,26 +503,26 @@ const SPOTS: Record<SpotKind, SpotDef> = {
       { pos: [1.2, -0.25], heading: -Math.PI / 2 }, // east, facing the table
     ],
     jitter: [0.14, 0.12],
-    line: "ラグの上でひと息",
+    line: INTERACTION_LINES.spotArrival.rug,
   },
   // in front of the desk's west end (the chair owns the middle),
   // facing the desk/screen (+z)
   deskFront: {
     points: [{ pos: [0.65, 1.9], heading: 0 }],
     jitter: [0.12, 0.06],
-    line: "デスクの前で伸び〜",
+    line: INTERACTION_LINES.spotArrival.deskFront,
   },
   // in front of the arch bookshelf on the south wall, facing the books
   shelf: {
     points: [{ pos: [-0.95, 2.05], heading: 0 }],
     jitter: [0.28, 0.06],
-    line: "本棚を眺めるね",
+    line: INTERACTION_LINES.spotArrival.shelf,
   },
   // beside the NW plant, facing it
   plant: {
     points: [{ pos: [-2.2, -1.35], heading: Math.atan2(-0.65, -0.53) }],
     jitter: [0.08, 0.08],
-    line: "植物さん、元気？",
+    line: INTERACTION_LINES.spotArrival.plant,
   },
 };
 type BreakChoice =
@@ -535,11 +536,11 @@ export interface TapResult {
   point?: THREE.Vector2; // floor-plane point for kind "floor"
   object?: THREE.Mesh; // the mesh the tap actually landed on
   hitY?: number; // height of the tap hit, to tell furniture from floor
-  moved?: boolean; // commandTap: Character set off (or was already there)
+  moved?: boolean; // commandTap: the character set off (or was already there)
 }
 type UserGoal =
   // mark: meshes of a tapped object (table, shelf…) to glow while
-  // Character walks over; absent for a plain floor tap (ground ring)
+  // the character walks over; absent for a plain floor tap (ground ring)
   | { kind: "floor"; point: THREE.Vector2; mark?: THREE.Mesh[] }
   | { kind: "seat"; seat: SeatKind };
 
@@ -587,7 +588,7 @@ function rugEdgeDistance(x: number, z: number): number {
   return (r - edge) * 0.99;
 }
 
-/** Height of the surface Character stands on at (x, z): rug top or floor. */
+/** Height of the surface the character stands on at (x, z): rug top or floor. */
 function groundHeightAt(x: number, z: number): number {
   const d = rugEdgeDistance(x, z);
   if (d <= -RUG_EDGE_BAND) return RUG_TOP;
@@ -635,7 +636,7 @@ export class RoomScene {
   // character physics body (floor plane + vertical bounce)
   private charRoot = new THREE.Group(); // position + travel heading at the feet
   private charInner = new THREE.Group(); // squash / pitch / roll
-  private bodyGroup = new THREE.Group(); // holds the loaded Character model
+  private bodyGroup = new THREE.Group(); // holds the loaded the character model
   private charMat: THREE.MeshStandardMaterial | null = null;
   private charLight: THREE.PointLight | null = null;
   // shell fur: decimated shells around the model (see buildFurShells)
@@ -650,7 +651,7 @@ export class RoomScene {
   private charDisposed = false;
   private shadowMesh = new THREE.Mesh();
   private shadowCore = new THREE.Mesh();
-  private charH = 1.16; // Character's standing height in room units
+  private charH = 1.16; // the character's standing height in room units
   private pos = new THREE.Vector2(-0.2, 1.45);
   private prevPos = this.pos.clone();
   private vel = new THREE.Vector2();
@@ -677,7 +678,7 @@ export class RoomScene {
   private breakUntil = 0;
   private breakChoice: BreakChoice = "wander";
   private prevBreakChoice: BreakChoice | null = null; // patrol never repeats the last two stops
-  // work blocks get short stretch breaks so Character never sits at the
+  // work blocks get short stretch breaks so the character never sits at the
   // desk for hours: nextWorkBreakAt starts one, workBreakUntil ends it
   private nextWorkBreakAt = Infinity;
   private workBreakUntil = 0;
@@ -719,7 +720,7 @@ export class RoomScene {
   private seatMarkMeshes: Record<"bed" | "sofa" | "desk" | "cushion", THREE.Mesh[]> = {
     bed: [], sofa: [], desk: [], cushion: [],
   };
-  // The sleep futon: folded flat at the foot of the bed while Character
+  // The sleep futon: folded flat at the foot of the bed while the character
   // is up, pulled up over the lower body (face left clear) while
   // sleeping straight in bed at night. Built with the bed in
   // buildRoom; poseCharacter drives its slide/flatten from the
@@ -736,7 +737,7 @@ export class RoomScene {
   private preGrabSeat: SeatKind | null = null;
   private pendingDance = false;
   private lastLineAt = 0; // greeting covers the first seconds
-  /** Spoken line when Character settles into an activity (work/rest/sleep). */
+  /** Spoken line when the character settles into an activity (work/rest/sleep). */
   onActivityLine: ((line: string) => void) | null = null;
   private modeT = 0;
   private idleDur = 1.6;
@@ -747,11 +748,11 @@ export class RoomScene {
   private stuckCount = 0; // consecutive no-progress checks while walking
   private escaping = false; // ghosting out of a furniture pocket
   private resumeGoal: THREE.Vector2 | null = null; // goal to retry after escaping
-  private stoppedSince: number | null = null; // when Character last came to rest
+  private stoppedSince: number | null = null; // when the character last came to rest
   private lastIdleLine = "";
   private lastProgressPos = this.pos.clone();
   private grabTarget = new THREE.Vector2();
-  private grabOffset = new THREE.Vector2(); // pointer-to-body offset, so Character does not jump to the finger
+  private grabOffset = new THREE.Vector2(); // pointer-to-body offset, so the character does not jump to the finger
   private ghostFloorY = 0; // seat height held while ghosting out of furniture
   private grabLift = 0;
   /** Screen position (percent) above the character's head, for the bubble. */
@@ -766,7 +767,7 @@ export class RoomScene {
   private curtains: Array<{ pivot: THREE.Group; mesh: THREE.Mesh; base: Float32Array }> = [];
   private wallGroups: Array<{
     group: THREE.Group; nx: number; nz: number; lastOpacity?: number;
-    seats?: SeatKind[]; // furniture Character may occupy: never fade it away under them
+    seats?: SeatKind[]; // furniture the character may occupy: never fade it away under them
   }> = [];
   private rainGlassMat = new THREE.MeshBasicMaterial({
     map: rainGlassTexture(), transparent: true, opacity: 0, depthWrite: false,
@@ -817,7 +818,7 @@ export class RoomScene {
   // keyboard lift: while the talk keyboard is open the room slides
   // up (view offset, fraction of screen height) just enough that
   // the desk legs' bottom edge — the anchor below — sits at the
-  // talk bar's top edge, so Character and the lower room stay visible
+  // talk bar's top edge, so the character and the lower room stay visible
   // above the keyboard without the whole room being hauled up by
   // a share of the keyboard's height. Closing eases it back.
   private liftTarget = 0;
@@ -840,7 +841,7 @@ export class RoomScene {
   private floorScreenY: number | null = null;
   // desk legs (box(0.06, 0.76, 0.06, …, lx, 0.38, 3.04) for
   // lx in [0.66, 2.64]): the bottom of the near legs, the line
-  // the user asked to keep just above the chat bar so Character at
+  // the user asked to keep just above the chat bar so the character at
   // the desk stays in view while typing. Anchoring here lifts
   // less than the old bed-front anchor, which hauled the room up
   // until the desk sat near the top of the screen over bare floor.
@@ -1088,7 +1089,7 @@ export class RoomScene {
   /**
    * Open already living the current hour: asleep in bed at night, at
    * the PC chair in work blocks, resting on the sofa on breaks. The
-   * rhythm then moves Character as the clock crosses each boundary.
+   * rhythm then moves the character as the clock crosses each boundary.
    */
   private placeInitialActivity() {
     this.activity = activityForHour(this.hourFloat);
@@ -1277,13 +1278,13 @@ export class RoomScene {
     // The arch bookshelf and the door get their own south-facing fade
     // groups with no seat exemption: from the front view they must
     // never show (the bookshelf's dark back panel reads as a door
-    // blocking the room, and it used to stay solid whenever Character was
+    // blocking the room, and it used to stay solid whenever the character was
     // working at the desk because it shared the desk's seat group).
     // From the side or behind they appear as usual.
     const shelfGroup = new THREE.Group();
     const doorGroup = new THREE.Group();
     this.scene.add(bedGroup, sofaGroup, deskGroup, shelfGroup, doorGroup);
-    // tapping a piece of furniture sends Character to sit/lie on it
+    // tapping a piece of furniture sends the character to sit/lie on it
     bedGroup.userData.tapSeat = "bed";
     sofaGroup.userData.tapSeat = "sofa";
     deskGroup.userData.tapSeat = "desk";
@@ -1416,7 +1417,7 @@ export class RoomScene {
     // ---- south wall: deep blue, door, posters, shelves ----
     this.box(7.3, wallH, wt, deepWall(), 0, wallCY, 3.22, { parent: south });
     // door (west end of the south wall) — in doorGroup so the front
-    // view never shows it, whatever Character is doing
+    // view never shows it, whatever the character is doing
     this.box(0.92, 2.25, 0.07, mat(0xdce9f2, 0.8, { map: linenTex }), -2.75, 1.13, 3.11, { radius: 0.03, parent: doorGroup });
     this.box(0.72, 1.9, 0.03, mat(0xc9dcee, 0.85), -2.75, 1.12, 3.07, { radius: 0.02, parent: doorGroup });
     const knob = new THREE.Mesh(new THREE.SphereGeometry(0.045, 14, 10), metalMat);
@@ -1722,9 +1723,9 @@ export class RoomScene {
     // above it from the front camera; the pale cuff roll marks
     // that sloped edge below the face. poseCharacter slides it
     // south and flattens it into a folded stack at the foot
-    // whenever Character is not sleeping. It is deliberately not a tap
+    // whenever the character is not sleeping. It is deliberately not a tap
     // target (noPick) and not part of the bed's glow mark: taps on
-    // it land on Character or the bed beneath.
+    // it land on the character or the bed beneath.
     this.sleepFuton.position.set(-2.72, 0.66, 1.28);
     bedGroup.add(this.sleepFuton);
     const futonSkirt = this.box(1.24, 0.46, 1.04, blueMat, 0, 0.23, 0, { radius: 0.2, cast: true, parent: this.sleepFuton });
@@ -1871,7 +1872,7 @@ export class RoomScene {
     // chair facing the desk (back toward the room). Seat and back are
     // sized to the seated body (see SEATS.desk): a deep seat whose
     // front edge tucks under the desk, and a back wide and tall
-    // enough that Character's butt and arms stay inside its outline.
+    // enough that the character's butt and arms stay inside its outline.
     this.contactShadow(1.68, 2.14, 0.54, 0.46, 0.22);
     // the chair itself (not the whole desk) glows when tapped
     const chairMark = this.seatMarkMeshes.desk;
@@ -1889,7 +1890,7 @@ export class RoomScene {
       chairMark.push(this.box(0.3, 0.035, 0.06, metalMat, 1.68 + Math.cos(a) * 0.17, 0.045, 2.14 + Math.sin(a) * 0.17, { ry: -a }));
     }
     // arch bookshelf on the south wall — shelfGroup, not deskGroup,
-    // so it fades out of the front view even while Character works
+    // so it fades out of the front view even while the character works
     this.currentParent = shelfGroup;
     this.contactShadow(-0.95, 2.92, 0.68, 0.3, 0.22);
     // open arch frame: two pillars + curved top + thin back panel
@@ -2017,7 +2018,7 @@ export class RoomScene {
     // walk targets, seat-tagged furniture becomes a sit/lie command.
     // Basic/shader materials are glows, contact shadows and light
     // shafts — never tap targets. Collected before the character is
-    // built, so Character's own meshes are handled separately.
+    // built, so the character's own meshes are handled separately.
     this.pickMeshes = [];
     this.scene.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
@@ -2033,7 +2034,7 @@ export class RoomScene {
     });
   }
 
-  /** Destination ring + dot, shown where a floor tap sent Character. */
+  /** Destination ring + dot, shown where a floor tap sent the character. */
   private buildMarker() {
     const ring = new THREE.Mesh(new THREE.RingGeometry(0.24, 0.315, 40), this.markerMat);
     ring.rotation.x = -Math.PI / 2;
@@ -2059,7 +2060,7 @@ export class RoomScene {
   }
 
   /**
-   * Glow the tapped object itself while Character walks to it: additive
+   * Glow the tapped object itself while the character walks to it: additive
    * shells cloned from the object's meshes, inflated a touch so the
    * glow wraps the silhouette instead of z-fighting its surface.
    */
@@ -2113,7 +2114,7 @@ export class RoomScene {
     return fade;
   }
 
-  // ---------- Character: the original Muse avatar as a real 3D model ----------
+  // ---------- the character: the original Muse avatar as a real 3D model ----------
   // Loaded from assets/character.glb (vertex colours, no textures). The model
   // is a single mesh, so every idle/action beat is whole-body motion:
   // squash-and-stretch, waddle roll, pitch, yaw spins, hops, and dance.
@@ -2138,7 +2139,7 @@ export class RoomScene {
     this.charInner.add(this.bodyGroup);
     this.charRoot.position.set(this.pos.x, this.y, this.pos.y);
     this.scene.add(this.charRoot);
-    // A soft neutral key that travels with Character, so the cream fluff
+    // A soft neutral key that travels with the character, so the cream fluff
     // stays warm and readable even when the room is deep blue at night.
     // It brightens after dark (see applyCharTint) so the face and pink
     // cheeks stay legible without washing out in daylight.
@@ -2235,7 +2236,7 @@ export class RoomScene {
         });
         // Centre on the feet and scale to the room: soles on local y=0, so
         // the ground physics (floor or rug top) and the contact shadow
-        // line up exactly wherever Character stands.
+        // line up exactly wherever the character stands.
         const bounds = new THREE.Box3().setFromObject(model);
         const size = bounds.getSize(new THREE.Vector3());
         const centre = bounds.getCenter(new THREE.Vector3());
@@ -2259,7 +2260,7 @@ export class RoomScene {
       undefined,
       () => {
         // No stand-in character: if the model cannot load, the room
-        // still runs and the shadow marks where Character would be; the
+        // still runs and the shadow marks where the character would be; the
         // page shows placement guidance (see README) on top.
         if (!this.charDisposed) this.onModelMissing?.();
       },
@@ -2267,7 +2268,7 @@ export class RoomScene {
   }
 
   /**
-   * Keep Character's cream and pink cheeks readable at night: a whisper of
+   * Keep the character's cream and pink cheeks readable at night: a whisper of
    * room tint, a stronger travelling key light, more base emissive, and
    * the cheek-only pink glow, all scaled by darkness so daylight stays
    * soft and unwashed.
@@ -2751,7 +2752,7 @@ export class RoomScene {
   }
 
   /**
-   * Last-resort unstuck: if Character ends up wedged between furniture
+   * Last-resort unstuck: if the character ends up wedged between furniture
    * (chair / cushion / sofa), ghost out along a soft-cost grid path to
    * the nearest open floor, then resume the original goal. Blocked
    * cells cost extra instead of being forbidden, so a way out always
@@ -3016,10 +3017,10 @@ export class RoomScene {
     this.action = "poke";
     this.actionT = 0;
     if (this.mode === "seated" || this.mode === "mount") {
-      // seated wiggle instead of a hop; sleeping Character just mumbles
+      // seated wiggle instead of a hop; sleeping the character just mumbles
       this.squashVel -= 1.2;
-      if (this.seatKind === "bedSleep") this.say("ん…あと5分だけ…");
-      else if (this.seatKind === "bedLie") this.say("ん〜、ごろんごろん");
+      if (this.seatKind === "bedSleep") this.say(INTERACTION_LINES.pokeSleep);
+      else if (this.seatKind === "bedLie") this.say(INTERACTION_LINES.pokeLie);
     } else if (this.grounded) {
       this.vy = Math.max(this.vy, this.reduced ? 1.5 : 2.35);
       this.squashVel -= 1.6;
@@ -3106,7 +3107,7 @@ export class RoomScene {
       )
       .filter((h) => this.pickableVisible(h.object));
     const first = hits[0];
-    // generous screen-space grab radius around Character (fur shells are
+    // generous screen-space grab radius around the character (fur shells are
     // not raycast), but never steal a tap that clearly landed on a
     // seat/lamp/plant or on floor well in front of them
     const hp = this.headPoint();
@@ -3197,7 +3198,7 @@ export class RoomScene {
   }
 
   /**
-   * The primary move: tap a floor spot and Character walks there along an
+   * The primary move: tap a floor spot and the character walks there along an
    * A* path around the furniture; tap a chair/sofa/bed/cushion and
    * they walk over and sit (or lie down, on the bed at night).
    * Tapped furniture/objects glow themselves until arrival; only a
@@ -3245,7 +3246,7 @@ export class RoomScene {
     this.stuckCount = 0;
     this.pendingDance = false;
     // the user's chosen spot/seat wins over the daily rhythm for a
-    // while — but not for long: Character keeps roaming on their own
+    // while — but not for long: the character keeps roaming on their own
     this.userHoldUntil = this.elapsed + 40;
     if (this.mode === "seated") {
       if (goal.kind === "seat" && goal.seat === this.seatKind) {
@@ -3279,7 +3280,7 @@ export class RoomScene {
       const ok = this.goSeat(goal.seat);
       // goSeat mounts immediately when already at the approach point:
       // that is arrival, so no mark (it would otherwise glow on
-      // under the seated Character until the timeout)
+      // under the seated the character until the timeout)
       if (ok && this.mode === "walk") this.showGoalMarker(goal);
       else if (ok) this.hideMarker();
       else {
@@ -3363,9 +3364,9 @@ export class RoomScene {
 
   // ---------- push-drag, grab & throw ----------
   /**
-   * Returns true when the pointer landed on Character. Slow dragging pushes
+   * Returns true when the pointer landed on the character. Slow dragging pushes
    * them along the floor to wherever the user wants; a fast release
-   * throws. Grabbing a seated Character keeps them seated until pulled.
+   * throws. Grabbing a seated the character keeps them seated until pulled.
    */
   beginGrab(ndcX: number, ndcY: number): boolean {
     if (this.mode === "mount" || this.mode === "dismount") return false;
@@ -3410,7 +3411,7 @@ export class RoomScene {
 
   /**
    * Release the push/grab; returns release speed so the UI can react.
-   * Fast release throws (slide); gentle release leaves Character where the
+   * Fast release throws (slide); gentle release leaves the character where the
    * user put them — including onto a chair/sofa/bed if dropped there —
    * and the daily rhythm waits a while before moving them again.
    */
@@ -3463,7 +3464,7 @@ export class RoomScene {
     if (this.atSpot && this.pos.distanceTo(this.atSpotPos) > 0.45) {
       this.atSpot = null;
     }
-    // long-press pet / tap: a seated Character stays seated
+    // long-press pet / tap: a seated the character stays seated
     if (this.preGrabSeat && this.seatKind === this.preGrabSeat) {
       this.mode = "seated";
     } else {
@@ -3482,7 +3483,7 @@ export class RoomScene {
     this.dragging = active;
     if (active) {
       // full 360° orbit; the azimuth stays where the drag leaves it so
-      // every side of the room (and of Character) can be inspected
+      // every side of the room (and of the character) can be inspected
       this.camAzTarget = this.dragBaseAz + dxPx * 0.0052;
       this.camElTarget = clamp(this.dragBaseEl - dyPx * 0.0022, -0.06, 0.42);
     }
@@ -3694,14 +3695,14 @@ export class RoomScene {
     this.outsideGroup.visible = Math.cos(this.camAz) > -0.35;
     // Dollhouse cutaway: fade whichever wall sits between the camera and
     // the room, so a 360° orbit never stares at a wall's back. Furniture
-    // and Character stays solid; only the near wall (and its decor) fades.
+    // and the character stays solid; only the near wall (and its decor) fades.
     const camDirX = Math.sin(this.camAz), camDirZ = Math.cos(this.camAz);
     for (const entry of this.wallGroups) {
       const { group, nx, nz } = entry;
       const dot = camDirX * nx + camDirZ * nz;
       const fade = clamp((dot - 0.22) / 0.5, 0, 1);
       let opacity = 1 - fade * fade * (3 - 2 * fade);
-      // furniture Character is sitting/lying on stays solid from every angle
+      // furniture the character is sitting/lying on stays solid from every angle
       if (this.seatKind && entry.seats?.includes(this.seatKind)) {
         opacity = Math.max(opacity, 0.92);
       }
@@ -3796,7 +3797,7 @@ export class RoomScene {
 
     // camera: critically-damped-feeling follow, gentle idle drift.
     // The whole room is in frame now, so the view only leans slightly
-    // toward whichever seat Character occupies on narrow (phone) framing.
+    // toward whichever seat the character occupies on narrow (phone) framing.
     const idleAz = Math.sin(t * 0.1) * 0.012 * calm;
     this.camAz = damp(this.camAz, this.camAzTarget + (this.dragging ? 0 : idleAz), this.dragging ? 9 : 2.2, frameDt);
     this.camEl = damp(this.camEl, this.camElTarget, this.dragging ? 9 : 1.5, frameDt);
@@ -3976,9 +3977,9 @@ export class RoomScene {
 
   /**
    * While stopped — seated anywhere, or standing still on the floor —
-   * Character keeps talking: a short line every few seconds, chosen by
+   * the character keeps talking: a short line every few seconds, chosen by
    * place / time of day / weather from fixed phrases (no tokens).
-   * Sleeping Character only mumbles now and then.
+   * Sleeping the character only mumbles now and then.
    */
   private updateIdleSpeech() {
     const stopped =
@@ -4034,7 +4035,7 @@ export class RoomScene {
    * Pick the next break activity — weighted so the sofa, cushion and
    * window come up often, never the same stop twice in a row (nor
    * back to the one before that), and each stop lasts about 20
-   * seconds, so Character keeps patrolling between seats, standing spots
+   * seconds, so the character keeps patrolling between seats, standing spots
    * (window gaze, rug, desk front, bookshelf, plant) and plain
    * wandering instead of staying in one place.
    */
@@ -4077,7 +4078,7 @@ export class RoomScene {
       if (target) { heading = point.heading; break; }
     }
     if (!target) {
-      // every point is the one Character is already beside: just turn
+      // every point is the one the character is already beside: just turn
       const point = points[0] as SpotPoint;
       target = new THREE.Vector2(point.pos[0], point.pos[1]);
       heading = point.heading;
@@ -4180,7 +4181,7 @@ export class RoomScene {
 
   /**
    * Follow the real clock. Suppressed while grabbed/thrown, during seat
-   * transitions, and for a while after the user drags Character somewhere
+   * transitions, and for a while after the user drags the character somewhere
    * (their chosen spot wins over the schedule).
    */
   private updateSchedule() {
@@ -4214,7 +4215,7 @@ export class RoomScene {
       this.workBreakUntil = this.elapsed + rand(10, 14);
       this.breakUntil = this.workBreakUntil;
       this.nextWorkBreakAt = this.workBreakUntil + rand(18, 22);
-      this.say("ちょっと伸び〜");
+      this.say(INTERACTION_LINES.stretch);
     }
     const seat = this.desiredSeat();
     const spot = this.desiredSpot();
@@ -4273,10 +4274,10 @@ export class RoomScene {
       this.mode === "mount" || this.mode === "seated" || this.mode === "dismount";
 
     if (this.mode === "grabbed") {
-      // Push-drag is the primary move: Character stays on the ground and
+      // Push-drag is the primary move: the character stays on the ground and
       // walks/slides under the pointer at a capped pace. Dragging fast
       // lifts them a little, and releasing fast throws (see endGrab).
-      // Grabbing a seated Character only unseats them once the pointer
+      // Grabbing a seated the character only unseats them once the pointer
       // actually pulls away, so a long-press pet stays seated.
       const seat = this.preGrabSeat ? SEATS[this.preGrabSeat] : null;
       const stillSeated =
@@ -4344,14 +4345,7 @@ export class RoomScene {
             this.mode = "seated";
             this.modeT = 0;
             this.squashVel -= 1.1; // soft plush landing into the seat
-            this.say(
-              this.seatKind === "desk" ? "作業するね"
-              : this.seatKind === "sofa" ? "ちょっと休憩〜"
-              : this.seatKind === "bedSit" ? "ベッドでひと休み"
-              : this.seatKind === "bedLie" ? "ベッドでごろん〜"
-              : this.seatKind === "cushion" ? "クッション、ふかふか"
-              : "おやすみなさい…",
-            );
+            this.say(INTERACTION_LINES.seatSettle[this.seatKind ?? "bedSleep"]);
             this.runQueuedUserGoal();
           }
         } else {
@@ -4501,7 +4495,7 @@ export class RoomScene {
             desired.lerp(toNext.multiplyScalar(maxSpeed / nd), blend);
           }
         }
-        // Stuck detection with escalation, so Character can never stay
+        // Stuck detection with escalation, so the character can never stay
         // wedged between furniture: first replan with wider clearance
         // (routes further around the chair/cushion/sofa gap), and if
         // that still makes no progress, ghost-escape to open floor
@@ -4547,7 +4541,7 @@ export class RoomScene {
     } else {
       // idle: settle to a stop. Wandering is a break-time behaviour (and
       // the brief settle after opening); during work/sleep blocks and
-      // after the user places Character somewhere, they stay put while the
+      // after the user places the character somewhere, they stay put while the
       // schedule (updateSchedule) decides the next seat.
       desired.set(0, 0);
       this.grabLift = damp(this.grabLift, 0, 8, dt);
@@ -4593,7 +4587,7 @@ export class RoomScene {
 
     // integrate + collide (substep is small: no tunnelling through
     // furniture). Seated transitions set the position directly, and a
-    // Character lifted out of a seat ghosts until clear of the furniture.
+    // the character lifted out of a seat ghosts until clear of the furniture.
     let impact = 0;
     if (!seatedLike) {
       this.pos.addScaledVector(this.vel, dt);
@@ -4834,7 +4828,7 @@ export class RoomScene {
     this.charInner.rotation.set(pitch, 0, rTilt);
     this.charInner.scale.set(sxz, sy, sxz);
 
-    // Character is one solid mesh (arms and feet included), so the beats
+    // the character is one solid mesh (arms and feet included), so the beats
     // that used to move limbs become whole-body motion layered on the
     // physics pose: a waddle roll while walking, a happy wiggle for
     // wave/dance/poke, a contented sway while petted, and a slow nod
@@ -4893,7 +4887,7 @@ export class RoomScene {
 
     // Sleep futon: pulled over the lower body only in the bedSleep
     // pose, following the same seat blend as the lying pitch, so
-    // mounting pulls it up from the foot as Character settles straight
+    // mounting pulls it up from the foot as the character settles straight
     // in bed and getting up (dismount, or being pulled out by a
     // grab, which decays the blend) folds it back. Uncovered, it
     // rests as a flattened folded stack at the foot of the bed

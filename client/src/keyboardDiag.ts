@@ -14,7 +14,7 @@
 import { notePeak } from "./keyboard";
 
 export const KEYBOARD_DIAG = true;
-export const KEYBOARD_DIAG_STORAGE_KEY = "homu-kb-diag";
+export const KEYBOARD_DIAG_STORAGE_KEY = "home-kb-diag";
 
 export interface KeyboardDiagState {
   phase: string;
@@ -157,7 +157,7 @@ export function diagNotePeak(sample: {
   lastPeakWriteAt = now;
   try {
     sessionStorage.setItem(
-      "homu-kb-peaks",
+      "home-kb-peaks",
       JSON.stringify({
         maxScrollY: next.maxScrollY,
         maxOffTop: next.maxOffTop,

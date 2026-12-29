@@ -29,7 +29,7 @@ try {
 } catch {
   const json = Buffer.from(
     JSON.stringify({
-      asset: { version: "2.0", generator: "homu placeholder (no model supplied)" },
+      asset: { version: "2.0", generator: "placeholder (no model supplied)" },
       scene: 0,
       scenes: [{ nodes: [] }],
     }),

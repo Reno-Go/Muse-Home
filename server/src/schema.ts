@@ -5,6 +5,9 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 // be re-read in the history window on a later visit.
 export const chatMessages = sqliteTable("chat_messages", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  // "character" is the current value; rows saved before the rename
+  // hold a legacy value and are normalised to "character" on read
+  // (see actions.ts), so no data migration is needed.
   role: text("role", { enum: ["user", "character"] }).notNull(),
   text: text("text").notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" })

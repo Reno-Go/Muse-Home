@@ -37,8 +37,8 @@ export const ACCESSORY_PX = 56;
 /** keyboard body height as a share of the full root height (336/758) */
 export const KEYBOARD_BODY_RATIO = 0.443;
 
-const LIFT_KEY = "homu-kb-lift";
-const LEGACY_EXTEND_KEY = "homu-last-extend";
+const LIFT_KEY = "home-kb-lift";
+const LEGACY_EXTEND_KEY = "home-last-extend";
 /** a stored lift is trusted only within this of the estimate */
 const LIFT_TRUST_RANGE = 48;
 
@@ -52,7 +52,7 @@ export function estimateLiftPx(full: number): number {
 /**
  * Resolve the total lift once, at open time. A stored value within
  * ±48 of the estimate is adopted as the total lift as-is; the legacy
- * `homu-last-extend` value migrates the same way (404 is adopted,
+ * `home-last-extend` value migrates the same way (404 is adopted,
  * 486 and 336 are rejected as the double-counted / body-only values
  * they are). Anything else falls back to the estimate, which is
  * written back so the next open reads the new key. Never derived

@@ -1,9 +1,11 @@
-// Shared hero helpers: time-of-day phase and Character's spoken lines
-// (greetings, idle chatter). Talk replies are AI-generated server-side
-// (see server/src/actions.ts), not picked from phrases here. The 3D room itself lives in
-// room3d.ts (Three.js diorama).
+// Shared hero helpers: time-of-day phase and picking the character's
+// spoken lines (greetings, idle chatter). The phrases themselves live
+// in lines.ts; talk replies are AI-generated server-side (see
+// server/src/actions.ts and server/src/prompts.ts). The 3D room itself
+// lives in room3d.ts (Three.js diorama).
 
 import { USER_NAME } from "./config";
+import { DANCE_LINES, PET_LINES, WEATHER_LINES, phaseLines, placeLines } from "./lines";
 
 export type WeatherKind = "clear" | "cloudy" | "rain" | "snow" | "fog" | "thunder" | null;
 export type DayPhase = "dawn" | "day" | "dusk" | "night";
@@ -56,151 +58,29 @@ export function dominantPhase(date = new Date()): DayPhase {
 // ---------- lines ----------
 const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(Math.random() * arr.length)] as T;
 
-const PHASE_LINES: Record<DayPhase, string[]> = {
-  dawn: [
-    `おはよう、${USER_NAME}。空が白んできたね`,
-    "夜明け前の海、静かで好き",
-    "おはよう。今日はどんな一日になるかな",
-    "朝の光、やわらかいね",
-  ],
-  day: [
-    "こんにちは。ひと休みしていく？",
-    "窓の外、見てるだけで落ち着くね",
-    "今日もおつかれさま",
-    "何かお手伝いできることある？",
-  ],
-  dusk: [
-    "夕焼け、きれいだね",
-    "今日も一日おつかれさま",
-    "海が金色に光ってる",
-    "一日、どうだった？",
-  ],
-  night: [
-    "こんばんは。ゆっくりしていってね",
-    "夜は静かで落ち着くね",
-    "無理しないで、早めに休んでね",
-    "月明かりが海に映ってるね",
-  ],
-};
-
-const WEATHER_LINES: Record<Exclude<WeatherKind, null>, string[]> = {
-  clear: ["晴れてて気持ちいいね", "お出かけ日和だね"],
-  cloudy: ["曇ってるけど、過ごしやすいね", "雲の形、見てるの好き"],
-  rain: ["雨の音、落ち着くね", "傘、忘れないでね"],
-  snow: ["雪だ…！積もるかな", "寒いから暖かくしてね"],
-  fog: ["霧で外が真っ白だね", "足元に気をつけてね"],
-  thunder: ["雷、ちょっと怖いね…", "おうちでゆっくりしよう"],
-};
-
 export function pickLine(weather: WeatherKind): string {
   if (weather && Math.random() < 0.45) return pick(WEATHER_LINES[weather]);
-  return pick(PHASE_LINES[dominantPhase()]);
+  return pick(phaseLines(USER_NAME)[dominantPhase()]);
 }
 
-// ---------- idle chatter: while Character is stopped (seated or standing
-// still) they keep up a quiet monologue — fixed phrases only, chosen by
-// where they are, the time of day, and the weather. No tokens involved.
+// ---------- idle chatter: while the character is stopped (seated or
+// standing still) they keep up a quiet monologue — fixed phrases only
+// (lines.ts), chosen by where they are, the time of day, and the
+// weather. No tokens involved.
 export type IdlePlace =
   | "desk" | "sofa" | "bedSit" | "bedLie" | "bedSleep" | "cushion" | "floor"
   // standing patrol spots: gazing out of the window, on the rug, in
   // front of the desk / bookshelf, beside the plant
   | "window" | "rug" | "deskFront" | "shelf" | "plant";
 
-const PLACE_LINES: Record<IdlePlace, string[]> = {
-  desk: [
-    "カタカタ…作業、進んでるよ",
-    "この画面、見てるだけで落ち着く",
-    "集中、集中…",
-    "終わったら休憩しようね",
-    "キーボードの音、好き",
-    `${USER_NAME}も無理しないでね`,
-  ],
-  sofa: [
-    "ソファ、ふかふか〜",
-    "ここから海が見えるね",
-    "ちょっとだけ、ぼーっとする",
-    "クッション抱えると落ち着く",
-    "休憩って大事だね",
-  ],
-  bedSit: [
-    "ベッドの端、座り心地いいね",
-    "足、ぶらぶら〜",
-    "少しだけ横になろうかな",
-    "布団、ふわふわだね",
-  ],
-  bedLie: [
-    "ごろん、ごろん…",
-    "天井、見てると眠くなる",
-    "ふかふかで動けない〜",
-    "ちょっとだけ目を閉じるね",
-  ],
-  bedSleep: [
-    "すやすや…",
-    "ん…むにゃ…",
-    "…あと5分だけ…",
-    "すー…すー…",
-  ],
-  cushion: [
-    "クッション、もちもち",
-    "ここ、部屋の真ん中で落ち着く",
-    "丸いクッション、好き",
-    "座ってると眠くなってくる",
-  ],
-  floor: [
-    "今日もいい部屋だね",
-    "ラグの上、気持ちいい",
-    "窓の外、見てるだけで落ち着くね",
-    "何かお手伝いできることある？",
-    `${USER_NAME}、元気？`,
-    "ゆっくりしていってね",
-  ],
-  window: [
-    "海、きらきらしてるね",
-    "外を眺めてると落ち着く",
-    "空の色、変わっていくの好き",
-    "波の音が聞こえそう",
-    "雲、ゆっくり流れてるね",
-    "ここからの眺め、特等席だね",
-  ],
-  rug: [
-    "ラグの上、気持ちいい",
-    "部屋の真ん中、落ち着くね",
-    "ふかふかで足が喜んでる",
-    "ここでぼーっとするの好き",
-    "テーブルのお花、かわいいね",
-  ],
-  deskFront: [
-    "デスク周り、整ってるね",
-    "作業の合間に伸び〜",
-    "ランプの光、あったかい",
-    "ノートに何書こうかな",
-    "画面、ちょっと休ませよう",
-  ],
-  shelf: [
-    "今日はどの本にしようかな",
-    "背表紙、眺めてるだけで楽しい",
-    "この本、気になるなあ",
-    "読書の時間にしようかな",
-    "本の匂い、落ち着くね",
-  ],
-  plant: [
-    "葉っぱ、元気に育ってるね",
-    "緑があると落ち着く",
-    "お水、あげたかな",
-    "新しい芽、出てきてるかも",
-    "植物さん、今日も元気だね",
-  ],
-};
-
 export function pickIdleLine(weather: WeatherKind, place: IdlePlace): string {
   const r = Math.random();
-  if (place === "bedSleep") return pick(PLACE_LINES.bedSleep);
-  if (r < 0.55) return pick(PLACE_LINES[place]);
+  const places = placeLines(USER_NAME);
+  if (place === "bedSleep") return pick(places.bedSleep);
+  if (r < 0.55) return pick(places[place]);
   if (weather && r < 0.75) return pick(WEATHER_LINES[weather]);
-  return pick(PHASE_LINES[dominantPhase()]);
+  return pick(phaseLines(USER_NAME)[dominantPhase()]);
 }
 
-const PET_LINES = ["えへへ、くすぐったい", "なでなで、うれしい", "もっと…？", "あったかい手だね"];
-const DANCE_LINES = ["いくよ〜♪", "ダンス、ダンス♪", "ノってきた♪"];
 export const pickPetLine = () => pick(PET_LINES);
 export const pickDanceLine = () => pick(DANCE_LINES);
