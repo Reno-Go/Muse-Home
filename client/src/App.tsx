@@ -545,7 +545,10 @@ type ChatAction =
   | { type: "pointer-open" }
   | { type: "commit-open"; liftPx: number; liftSource: LiftSource }
   | { type: "close"; reason: CloseReason; now: number }
-  | { type: "closed" };
+  | { type: "closed" }
+  // wide layout took over: back to closed at once, without the
+  // closing phase (which would blur the input)
+  | { type: "reset" };
 
 const CHAT_CLOSED: ChatState = {
   phase: "closed",
@@ -600,7 +603,30 @@ function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case "closed":
       if (state.phase === "closing") return CHAT_CLOSED;
       return state;
+    case "reset":
+      return state.phase === "closed" ? state : CHAT_CLOSED;
   }
+}
+
+// Wide layout (PC): at 768px and up there is no round chat button
+// and no open/close phase — the talk bar sits at the very bottom,
+// always open, and sending leaves it open. Below that width the
+// button + keyboard-following pill above is unchanged. Follows
+// resizes across the boundary in both directions.
+const WIDE_LAYOUT_QUERY = "(min-width: 768px)";
+
+function useWideLayout(): boolean {
+  const [wide, setWide] = useState<boolean>(
+    () => window.matchMedia(WIDE_LAYOUT_QUERY).matches,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia(WIDE_LAYOUT_QUERY);
+    const onChange = () => setWide(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  return wide;
 }
 
 type TalkTurn = { role: "user" | "character"; text: string };
@@ -705,6 +731,12 @@ export function App() {
   const pillVisible =
     chatPhase === "open" ||
     (chatPhase === "opening" && chat.liftPx > 0);
+  // PC width: the bar is always open at the bottom (see
+  // useWideLayout); the phase machine only runs below 768px
+  const isWide = useWideLayout();
+  const isWideRef = useRef(isWide);
+  isWideRef.current = isWide;
+  const barVisible = isWide || pillVisible;
   const talkInputRef = useRef<HTMLInputElement>(null);
   const talkBarRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -721,15 +753,15 @@ export function App() {
   const closedAtRef = useRef(0);
   const openedAtRef = useRef(0);
   const pointerOpenAtRef = useRef(0);
-  // keyboard diagnostic readout (see keyboardDiag.ts): on by
-  // default until the placement is confirmed on device; the
-  // toggle chip persists the choice
+  // keyboard diagnostic readout (see keyboardDiag.ts): off by
+  // default; only an explicitly saved ON ("1", from the toggle
+  // chip) turns it on
   const [diagOn, setDiagOn] = useState<boolean>(() => {
     if (!KEYBOARD_DIAG) return false;
     try {
-      return localStorage.getItem(KEYBOARD_DIAG_STORAGE_KEY) !== "0";
+      return localStorage.getItem(KEYBOARD_DIAG_STORAGE_KEY) === "1";
     } catch {
-      return true;
+      return false;
     }
   });
   const diagOnRef = useRef(diagOn);
@@ -766,6 +798,23 @@ export function App() {
     }
     dispatchChat(action);
   };
+  // Crossing the wide boundary on resize: entering wide drops any
+  // mobile open/closing state at once (reset, so the input is not
+  // blurred and no keyboard lift is left behind); leaving wide
+  // with the input still focused opens the pill like a tap, so a
+  // focused input never sits transparent over the round button.
+  const prevWideRef = useRef(isWide);
+  useEffect(() => {
+    if (prevWideRef.current === isWide) return;
+    prevWideRef.current = isWide;
+    if (isWide) {
+      if (phaseRef.current !== "closed") dispatch({ type: "reset" });
+    } else if (document.activeElement === talkInputRef.current) {
+      pointerOpenAtRef.current = Date.now();
+      dispatch({ type: "pointer-open" });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isWide]);
   // Work running in the main chat / sub chats, shown right-aligned
   // at the right edge beside the clock. There is no API for it, so
   // the user's agent checks and saves a snapshot (see actions.ts).
@@ -840,6 +889,9 @@ export function App() {
   // closing the value is only retained for a rapid reopen; the
   // pill itself is already gone.)
   const liftPx = chat.liftPx;
+  // the lift only ever applies to the mobile pill; the wide bar
+  // rests at the bottom edge
+  const barLiftPx = isWide ? 0 : liftPx;
   // Screen-Y fractions of the pill bar's top edge (desk anchor) and
   // bottom edge (floor-stretch target), measured from the pill's
   // actual rect over the root height once per open. The room slides
@@ -873,11 +925,11 @@ export function App() {
     );
   }, [pillVisible, liftPx, talkBarH]);
   useLayoutEffect(() => {
-    if (!pillVisible) return;
+    if (!barVisible) return;
     const h = talkBarRef.current?.offsetHeight ?? 0;
     if (h > 0 && Math.abs(h - talkBarH) > 0.5) setTalkBarH(h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pillVisible]);
+  }, [barVisible]);
 
   // Opening commits on a timer, unconditionally: 400ms after the
   // tap (700ms watchdog), whatever the geometry reads. The lift is
@@ -953,21 +1005,26 @@ export function App() {
   useEffect(() => {
     if (chatPhase !== "open" && chatPhase !== "opening") return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape")
+      // the wide bar is always open; Escape never closes it
+      if (e.key === "Escape" && !isWideRef.current)
         dispatch({ type: "close", reason: "user", now: Date.now() });
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [chatPhase]);
 
-  const closeChat = () =>
+  // no-op at wide width, so sending there leaves the bar open
+  const closeChat = () => {
+    if (isWideRef.current) return;
     dispatch({ type: "close", reason: "user", now: Date.now() });
+  };
   // The opening tap: pointerdown on the resting input starts the
   // opening phase and nothing else — no focus() call (the tap
   // itself focuses the input, which is what makes WKWebView raise
   // and reveal it) and no layout change, so the trailing click
   // lands on the input wherever on the circle it began.
   const onTalkPointerDown = () => {
+    if (isWideRef.current) return; // bar already open; plain focus
     if (phaseRef.current === "closed" || phaseRef.current === "closing") {
       pointerOpenAtRef.current = Date.now();
       dispatch({ type: "pointer-open" });
@@ -977,6 +1034,7 @@ export function App() {
     }
   };
   const onTalkFocus = () => {
+    if (isWideRef.current) return; // no phase machine at wide width
     if (phaseRef.current === "closed") {
       // A focus with no preceding pointerdown on the input: within
       // 600ms of closing it is the trailing click of the send/
@@ -1023,6 +1081,7 @@ export function App() {
     // the state stays consistent either way. No focus() is ever
     // issued here — refocusing outside the tap gesture is what
     // stranded the bar behind the keyboard.
+    if (isWideRef.current) return; // the wide bar stays open on blur
     if (phaseRef.current !== "open" && phaseRef.current !== "opening") return;
     // tapping the diagnostic readout must not close the chat it is
     // measuring (only while the readout is enabled)
@@ -1058,7 +1117,7 @@ export function App() {
         camLift: heroRef.current?.getCameraLift() ?? 0,
         floor: floorScreenY,
         phaseAgeMs: Date.now() - phaseSinceRef.current,
-        cssBottom: pillVisible && liftPx > 0 ? liftPx : 0,
+        cssBottom: barVisible && barLiftPx > 0 ? barLiftPx : 0,
         pillTop: barRect?.top ?? 0,
         pillBottom: barRect?.bottom ?? 0,
         clearance: barRect ? vvH - barRect.bottom : 0,
@@ -1180,7 +1239,8 @@ export function App() {
     setTalkInput("");
     setHintVisible(false);
     // sending closes the keyboard and input back to the round chat
-    // button; the thinking dots and reply play in the speech bubble
+    // button (at wide width closeChat is a no-op and the bar stays
+    // open); the thinking dots and reply play in the speech bubble
     closeChat();
     setTalkPending(true);
     heroRef.current?.poke();
@@ -1301,7 +1361,8 @@ export function App() {
         onSpeak={speak}
         onActivitySpeak={speakActivity}
         onInteract={() => setHintVisible(false)}
-        hintVisible={hintVisible && chatPhase === "closed"}
+        hintVisible={hintVisible && (isWide || chatPhase === "closed")}
+        hintRaised={isWide}
         anchorScreenY={anchorScreenY}
         floorScreenY={floorScreenY}
         fullHeight={fullHeight}
@@ -1570,9 +1631,12 @@ export function App() {
       )}
       </div>
 
-      {/* round chat button at the bottom right (the resting state):
-          pure decoration now — the talk input itself lies over it
-          and takes the tap, so the button never receives touches */}
+      {/* round chat button at the bottom right (the resting state,
+          below wide width only — at PC width the bar below is
+          always open instead): pure decoration now — the talk
+          input itself lies over it and takes the tap, so the
+          button never receives touches */}
+      {!isWide && (
       <div
         aria-hidden
         className={`pointer-events-none absolute right-4 z-10 flex flex-col items-center gap-1 ${
@@ -1595,8 +1659,11 @@ export function App() {
           {UI.chatLabel}
         </span>
       </div>
+      )}
 
-      {/* talk input: one always-mounted input. While closed — and
+      {/* talk input: one always-mounted input. At wide width it is
+          simply the always-open bar at the bottom. Below that,
+          while closed — and
           throughout opening, until the keyboard is measured open —
           it is a transparent 56px-wide, 76px-tall box laid exactly
           over the chat button (circle + label) and is the only
@@ -1619,8 +1686,8 @@ export function App() {
         className="pointer-events-none absolute inset-x-0 z-20 px-4"
         style={{
           bottom:
-            pillVisible && liftPx > 0
-              ? `${liftPx}px`
+            barVisible && barLiftPx > 0
+              ? `${barLiftPx}px`
               : "max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px))",
         }}
       >
@@ -1630,12 +1697,12 @@ export function App() {
             open pill bar is centred with a max width */}
         <div
           className={
-            pillVisible
-              ? `mx-auto w-full max-w-xl sm:max-w-2xl ${liftPx > 0 ? "" : "pb-3"}`
+            barVisible
+              ? `mx-auto w-full max-w-xl sm:max-w-2xl ${barLiftPx > 0 ? "" : "pb-3"}`
               : "w-full pb-3"
           }
         >
-          {talkError && pillVisible && (
+          {talkError && barVisible && (
             <p
               className="mb-2 text-center text-xs font-light tracking-[0.06em] text-white [text-shadow:0_1px_8px_rgba(40,70,100,0.7)]"
               role="alert"
@@ -1653,7 +1720,8 @@ export function App() {
               data-talk-button
               aria-label={UI.talkCloseAria}
               className={`pointer-events-auto h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/50 bg-[var(--surface)] text-[var(--text)] shadow-[0_10px_36px_rgba(60,100,140,0.35)] backdrop-blur-md ${
-                pillVisible ? "flex" : "hidden"
+                // no close button at wide width: the bar stays open
+                pillVisible && !isWide ? "flex" : "hidden"
               }`}
             >
               <X size={17} strokeWidth={1.5} aria-hidden />
@@ -1662,7 +1730,7 @@ export function App() {
               onSubmit={submitTalk}
               aria-label={UI.talkFormAria(CHARACTER_NAME)}
               className={
-                pillVisible
+                barVisible
                   ? "pointer-events-none flex min-w-0 flex-1 items-center gap-2 rounded-full border border-white/50 bg-[var(--surface)] p-1.5 shadow-[0_10px_36px_rgba(60,100,140,0.35)] backdrop-blur-md transition-colors focus-within:border-white/85"
                   : "pointer-events-none flex h-[4.75rem] w-14 shrink-0 items-center"
               }
@@ -1684,7 +1752,7 @@ export function App() {
                 spellCheck={false}
                 placeholder={UI.talkPlaceholder(CHARACTER_NAME)}
                 aria-label={
-                  pillVisible
+                  barVisible
                     ? UI.talkMessageAria(CHARACTER_NAME)
                     : UI.talkOpenAria(CHARACTER_NAME)
                 }
@@ -1692,7 +1760,7 @@ export function App() {
                 autoComplete="off"
                 autoCorrect="off"
                 className={
-                  pillVisible
+                  barVisible
                     ? "talk-input pointer-events-auto min-w-0 flex-1 bg-transparent px-3.5 py-2 text-[16px] font-light tracking-[0.03em] text-[var(--text)] opacity-100 outline-none placeholder:text-[var(--dim)]"
                     : "talk-input pointer-events-auto h-full w-full bg-transparent px-0 text-[16px] text-transparent opacity-[0.02] caret-transparent outline-none placeholder:text-transparent"
                 }
@@ -1700,12 +1768,13 @@ export function App() {
               <button
                 type="button"
                 {...pointerTap(() => void doSubmitTalk())}
-                // not a tab stop: the input stays the only form field, so
-                // the iOS keyboard accessory bar's prev/next stay disabled
-                tabIndex={-1}
+                // not a tab stop on mobile: the input stays the only
+                // form field, so the iOS keyboard accessory bar's
+                // prev/next stay disabled; tabbable at wide width
+                tabIndex={isWide ? 0 : -1}
                 disabled={talkPending}
                 className={`pointer-events-auto h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--on-accent)] shadow-[0_6px_18px_rgba(100,140,175,0.35)] outline-none transition-opacity disabled:opacity-50 ${
-                  pillVisible ? "flex" : "hidden"
+                  barVisible ? "flex" : "hidden"
                 }`}
                 data-talk-button
                 aria-label={UI.talkSendAria(CHARACTER_NAME)}

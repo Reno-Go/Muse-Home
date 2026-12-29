@@ -61,6 +61,9 @@ interface HeroProps {
   onActivitySpeak: (text: string) => void;
   onInteract: () => void;
   hintVisible: boolean;
+  // wide layout: the talk bar is always open at the bottom, so the
+  // hint strip sits above it instead of along the foot
+  hintRaised: boolean;
   // while the talk bar is up: screen-Y fraction (from the top) of
   // the bar's top edge, which the desk legs' bottom edge is kept
   // at by sliding the room up just enough; null = resting framing
@@ -76,7 +79,7 @@ interface HeroProps {
 }
 
 export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
-  { now, weather, weatherState, onReloadWeather, speech, onSpeak, onActivitySpeak, onInteract, hintVisible, anchorScreenY, floorScreenY, fullHeight },
+  { now, weather, weatherState, onReloadWeather, speech, onSpeak, onActivitySpeak, onInteract, hintVisible, hintRaised, anchorScreenY, floorScreenY, fullHeight },
   ref,
 ) {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -432,12 +435,16 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
 
       {hintVisible && (
         <div
-          className="absolute left-4 right-24 rounded-2xl bg-white/20 px-3 py-1.5 text-center text-[11px] font-light tracking-[0.08em] text-white sm:right-28"
+          className={`absolute left-4 rounded-2xl bg-white/20 px-3 py-1.5 text-center text-[11px] font-light tracking-[0.08em] text-white ${
+            hintRaised ? "right-4" : "right-24 sm:right-28"
+          }`}
           style={{
             // along the foot of the room, clear of the round chat
-            // button at the bottom right (right-24/28 reserves it)
-            bottom:
-              "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 1rem)",
+            // button at the bottom right (right-24/28 reserves it);
+            // raised above the always-open talk bar at wide width
+            bottom: hintRaised
+              ? "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 5.5rem)"
+              : "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 1rem)",
           }}
         >
           {UI.hint}

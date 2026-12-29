@@ -4,6 +4,8 @@
 
 A home screen where a character lives in a pale blue-and-white 3D room overlooking the sea, following the clock and the weather, and you can talk to it in chat.
 
+At phone width the chat input opens from the round button at the bottom right; on wider screens (768px and up, e.g. a PC) the chat input bar is always open at the bottom and stays open after sending.
+
 ## Prompt to give your Muse (copy and paste)
 
 To install this, paste the following block to your own Muse as-is.
