@@ -1,0 +1,8 @@
+{
+  "description": "海の見える淡い青と白の3Dの部屋で、キャラクターが時計と天気に合わせて暮らし、チャットで話しかけられるホーム画面。",
+  "entry": "client/dist/index.html",
+  "name": "ホーム",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "homu"
+}

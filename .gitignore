@@ -1,0 +1,45 @@
+# Real data (chat history etc.) — never publish
+app.db
+app.db-shm
+app.db-wal
+
+# Development notes containing request text and location info
+DATA-PLAN.md
+
+# Audit screenshots and harness state
+audits/
+.harness/
+
+# Dependencies and build output
+node_modules/
+client/dist/
+server/dist/
+.space-build/
+.space-build-cvm/
+*.tsbuildinfo*
+
+# Secrets (keep the example file publishable)
+.env*
+!.env.example
+
+# Local display-name config (real names) — never publish.
+# The tracked templates are the *.sample.ts files; copy them to
+# config.ts and fill in your names (see README.md).
+client/src/config.ts
+server/src/config.ts
+!client/src/config.sample.ts
+!server/src/config.sample.ts
+
+# Assets with unconfirmed redistribution rights: needed to run the
+# room locally, but exclude from publishing and replace with your
+# own model and icon (see README.md)
+client/src/assets/character.glb
+icon.webp
+
+# Build output (Cloudflare bundle contains absolute local paths)
+.space-build-cloudflare/
+.space-build-cloudflare-staging/
+
+# Internal builder instructions and markers — not part of the published source
+AGENTS.md
+.xmds-icon
