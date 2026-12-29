@@ -475,19 +475,35 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
 
       {hintVisible && (
         <div
-          className={`absolute left-4 rounded-2xl bg-white/20 px-3 py-1.5 text-center text-[11px] font-light tracking-[0.08em] text-white ${
-            hintRaised ? "right-4" : "right-24 sm:right-28"
+          className={`absolute left-3 rounded-2xl bg-white/20 px-2 py-1.5 text-center text-[clamp(8.5px,2.7vw,11px)] font-light leading-[1.55] tracking-[0.02em] text-white ${
+            hintRaised ? "right-4" : "right-20 translate-y-1/2"
           }`}
           style={{
-            // along the foot of the room, clear of the round chat
-            // button at the bottom right (right-24/28 reserves it);
-            // raised above the always-open talk bar at wide width
+            // Along the foot of the room, clear of the round chat
+            // button at the bottom right (right-20 reserves its
+            // 56px circle plus a small gap). Vertically the hint is
+            // centred on the centre of the whole chat button block
+            // (circle + label): the block sits 0.75rem above the
+            // safe bottom and is 76px tall (56px circle + 4px gap +
+            // 16px label), so its centre is safe + 12px + 38px =
+            // safe + 50px; bottom points there and translate-y-1/2
+            // drops the hint by half its own height onto it. At wide width
+            // there is no chat button, so the hint instead sits
+            // above the always-open talk bar. The hint is two fixed
+            // lines (i18n hintLines) sized with the viewport so
+            // each line fits without wrapping to a third line on a
+            // phone; at wide width they join back into one line.
             bottom: hintRaised
               ? "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 5.5rem)"
-              : "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 1rem)",
+              : "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 50px)",
           }}
         >
-          {UI.hint}
+          {UI.hintLines.map((line, i) => (
+            <span key={line} className={hintRaised ? "inline" : "block"}>
+              {hintRaised && i > 0 ? UI.hintSeparator : null}
+              {line}
+            </span>
+          ))}
         </div>
       )}
       </div>

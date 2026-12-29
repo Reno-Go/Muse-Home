@@ -109,7 +109,14 @@ const ja = {
   weatherTimeout: "位置取得タイムアウト・再試行",
   weatherFetchFailed: "天気の取得に失敗・再試行",
   weatherRetryAria: "タップでもう一度取得する",
-  hint: "タップした場所へ歩くよ・家具タップで座る／寝る・ドラッグで回す・キャラクター長押しでなでる",
+  // operation hint at the foot of the room: two fixed lines so it
+  // never wraps to three on a phone (Hero joins them with the
+  // separator on one line at wide width)
+  hintLines: [
+    "タップした場所へ歩くよ・家具タップで座る／寝る",
+    "ドラッグで回す・キャラクター長押しでなでる",
+  ],
+  hintSeparator: "・",
 };
 
 const en: typeof ja = {
@@ -176,7 +183,11 @@ const en: typeof ja = {
   weatherTimeout: "Location timed out · Retry",
   weatherFetchFailed: "Weather fetch failed · Retry",
   weatherRetryAria: "Tap to try again",
-  hint: "Tap a spot to walk there · tap furniture to sit or lie down · drag to look around · long-press the character to pet",
+  hintLines: [
+    "Tap a spot to walk · furniture to sit / lie down",
+    "Drag to look around · long-press to pet",
+  ],
+  hintSeparator: " · ",
 };
 
 /** UI wording in the display language. */

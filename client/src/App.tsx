@@ -1739,7 +1739,11 @@ export function App() {
             aria-hidden
           />
         </span>
-        <span className="text-[11px] font-light tracking-[0.14em] text-white [text-shadow:0_1px_8px_rgba(40,70,100,0.7)]">
+        {/* leading-4 fixes the label at 16px so the block is exactly
+            76px tall (56 circle + 4 gap + 16 label) and the whole
+            block's centre sits 38px above its bottom edge — the
+            hint in Hero centres itself on that point */}
+        <span className="text-[11px] font-light leading-4 tracking-[0.14em] text-white [text-shadow:0_1px_8px_rgba(40,70,100,0.7)]">
           {UI.chatLabel}
         </span>
       </div>
