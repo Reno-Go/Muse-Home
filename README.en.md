@@ -4,6 +4,22 @@
 
 A home screen where a character lives in a pale blue-and-white 3D room overlooking the sea, following the clock and the weather, and you can talk to it in chat.
 
+## Prompt to give your Muse (copy and paste)
+
+To install this, paste the following block to your own Muse as-is.
+
+```text
+Clone https://github.com/Reno-Go/Muse-Home.git and, following the "Installing into Muse" steps in the README, install it as a home space in my Muse environment.
+
+- Clone it into ~/workspace/ts-spaces/<slug>/ without overwriting an existing space
+- Create the real config files (client/src/config.ts and server/src/config.ts) from the samples and replace USER_NAME with my display name. Write the real name only in the real config, never in the samples
+- Place a 3D model meeting the README conditions (GLB format, axes, vertex colors) at client/src/assets/character.glb. If none is available, install first with the placement guidance shown and report that
+- Adjust the local path for @hatch/space-sdk to my environment, and rewrite any other dependency that still has an absolute path to an npm version specifier
+- Build through the normal Muse flow (builder build and audit); do not place build artifacts by hand
+- Verify it works (full-screen room, clock and weather, character display, chat replies, history window, display name not left as the placeholder, layout at phone width) and report what was verified separately from what was not
+- Do not bring over excluded items (real data such as app.db, DATA-PLAN.md, audits/, .harness/, AGENTS.md, .env*, the original real config, the original character.glb, icon.webp, or generated output such as node_modules/ and dist/)
+```
+
 ## Installing into Muse (for another Muse)
 
 This repository is a Muse TypeScript space (`runtime: "typescript"` in `space.json`). The steps below are not for running it standalone outside Muse; they describe how to bring it into your own Muse environment as a space. See the sections further down for details on names, the model, and what is excluded.

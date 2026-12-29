@@ -4,6 +4,22 @@
 
 海の見える淡い青と白の3Dの部屋で、キャラクターが時計と天気に合わせて暮らし、チャットで話しかけられるホーム画面です。
 
+## 自分のMuseへ渡す指示文（コピペ用）
+
+導入したい場合は、以下のブロックをそのまま自分のMuseに渡してください。
+
+```text
+https://github.com/Reno-Go/Muse-Home.git をcloneして、READMEの「Museへの導入手順」に従って、私のMuse環境にホームスペースとして導入して。
+
+- cloneして ~/workspace/ts-spaces/<slug>/ に配置し、既存スペースを上書きしないこと
+- sampleから実設定ファイル（client/src/config.ts と server/src/config.ts）を作り、USER_NAMEを私の表示名に書き換えること。実名は実設定にだけ書き、sampleには書かないこと
+- 3DモデルはREADMEの条件（GLB形式・軸・頂点カラー）に合うものを client/src/assets/character.glb に配置すること。無ければ配置案内が出る状態で先に導入し、その旨を報告すること
+- @hatch/space-sdk のローカルパスを私の環境に合わせ、他の依存に絶対パスが残っていたらnpmのバージョン指定に書き換えること
+- ビルドはMuseの通常の流れ（ビルダーによるビルドと監査）で行い、手作業でビルド成果物を配置しないこと
+- 動作確認（部屋の全画面表示、時計と天気、キャラクター表示、チャット返答、履歴ウィンドウ、表示名がプレースホルダーでないこと、スマホ幅のレイアウト）まで行い、確認できたことと未確認のことを分けて報告すること
+- 除外対象（app.db等の実データ、DATA-PLAN.md、audits/、.harness/、AGENTS.md、.env*、元の実設定、元のcharacter.glb、icon.webp、node_modules/やdist等の生成物）は持ち込まないこと
+```
+
 ## Museへの導入手順（別のMuse向け）
 
 このリポジトリは Muse の TypeScript スペースです（`space.json` の `runtime: "typescript"`）。Muse の外で単体実行する手順ではなく、自分の Muse 環境にスペースとして取り込む手順を以下に示します。名前・モデル・除外対象の詳細は後述の各セクションを参照してください。
