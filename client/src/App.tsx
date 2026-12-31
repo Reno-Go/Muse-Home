@@ -73,6 +73,10 @@ import {
   formatKeyboardDiag,
 } from "./keyboardDiag";
 import {
+  diagExperimentBGate,
+  diagExperimentOn,
+  diagNoteAgentSeen,
+  diagNoteAgentStart,
   diagNoteAlive,
   diagNoteDiagTextUpdate,
   diagNoteEvent,
@@ -84,6 +88,9 @@ import {
   diagNoteLightLastResult,
   diagNoteLightOpStart,
   diagNoteRender,
+  diagNoteTalkAgentSnapshot,
+  diagNoteTaskAgentSnapshot,
+  diagSetExperiment,
   formatReloadDiag,
 } from "./reloadDiag";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -1485,7 +1492,7 @@ const LightJobWatcher = memo(function LightJobWatcher({
   diagNoteRender("jobWatcher");
   const job = useQuery({
     queryKey: LIGHT_JOB_KEY,
-    queryFn: () => { diagNoteFetch("job"); return api.getLightJob({}); },
+    queryFn: async () => { await diagExperimentBGate("job"); diagNoteFetch("job"); return api.getLightJob({}); },
     select: selectLightJobView,
     refetchInterval: (query) => (query.state.data?.pending ? 1000 : false),
     notifyOnChangeProps: ["data"],
@@ -1599,6 +1606,8 @@ const LightJobWatcher = memo(function LightJobWatcher({
         data.lastResult.finishedAt ?? data.lastResult.at,
         data.lastResult.ok,
       );
+      // first sighting of the completed job (agent lifecycle)
+      diagNoteAgentSeen("light");
       onFinished(data.lastResult);
     }
   }, [data, onApproval, onApprovalDone, onFinished, onPendingChange, onTimings]);
@@ -1629,7 +1638,7 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
   diagNoteRender("talkWatcher");
   const query = useQuery({
     queryKey: ["talkReply", requestId ?? 0],
-    queryFn: () => { diagNoteFetch("talk"); return api.getTalkReply({ requestId: requestId as number }); },
+    queryFn: async () => { await diagExperimentBGate("talk"); diagNoteFetch("talk"); return api.getTalkReply({ requestId: requestId as number }); },
     enabled: requestId !== null,
     staleTime: Number.POSITIVE_INFINITY,
     refetchInterval: (q) =>
@@ -1646,6 +1655,15 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
       if (seenTalkDataRef.current !== data) {
         seenTalkDataRef.current = data;
         diagNoteEvent("talk-update");
+        // background-agent lifecycle (agent route only; the
+        // helper ignores inference / chat-light snapshots)
+        diagNoteTalkAgentSnapshot({
+          requestId,
+          state: data.state,
+          route: data.timings?.route ?? null,
+          spawnedAtIso: data.timings?.spawnedAt ?? null,
+          replySavedAtIso: data.timings?.replySavedAt ?? null,
+        });
       }
       onData(requestId, data);
     }
@@ -1669,7 +1687,7 @@ const TaskStatusCard = memo(function TaskStatusCard() {
   const queryClient = useQueryClient();
   const taskStatus = useQuery({
     queryKey: ["taskStatus"],
-    queryFn: () => { diagNoteFetch("task"); return api.getTaskStatus({ lang: LANG }); },
+    queryFn: async () => { await diagExperimentBGate("task"); diagNoteFetch("task"); return api.getTaskStatus({ lang: LANG }); },
     select: selectTaskStatusStable,
     refetchInterval: (query) =>
       query.state.data?.state === "checking" ? 4000 : false,
@@ -1685,7 +1703,9 @@ const TaskStatusCard = memo(function TaskStatusCard() {
     // automatic light sync
     meta: { skipAutoInvalidate: true },
     mutationFn: () => api.requestTaskStatus({ lang: LANG }),
-    onSuccess: () => {
+    onSuccess: (result) => {
+      // background-agent lifecycle: a check actually started
+      if (result.started) diagNoteAgentStart("task", Date.now());
       diagNoteInvalidate("task");
       void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
     },
@@ -1694,6 +1714,16 @@ const TaskStatusCard = memo(function TaskStatusCard() {
       void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
     },
   });
+  // background-agent lifecycle: checking observed / the idle
+  // snapshot that follows it (save + first sighting)
+  useEffect(() => {
+    const data = taskStatus.data;
+    if (!data?.available) return;
+    diagNoteTaskAgentSnapshot({
+      state: data.state,
+      updatedAtIso: data.updatedAt,
+    });
+  }, [taskStatus.data]);
   const autoCheckedRef = useRef(false);
   useEffect(() => {
     const data = taskStatus.data;
@@ -1863,7 +1893,7 @@ const ChatHistoryWindow = memo(function ChatHistoryWindow({
   diagNoteRender("historyWindow");
   const chatHistory = useQuery({
     queryKey: ["chatHistory"],
-    queryFn: () => { diagNoteFetch("history"); return api.getChatHistory({}); },
+    queryFn: async () => { await diagExperimentBGate("history"); diagNoteFetch("history"); return api.getChatHistory({}); },
     select: selectChatHistoryStable,
     notifyOnChangeProps: ["data", "isPending", "isError"],
   });
@@ -2570,14 +2600,14 @@ const LightWindow = memo(function LightWindow({
   }, [queryClient]);
   const configQuery = useQuery({
     queryKey: LIGHT_CONFIG_KEY,
-    queryFn: () => { diagNoteFetch("config"); return api.getLightConfig({}); },
+    queryFn: async () => { await diagExperimentBGate("config"); diagNoteFetch("config"); return api.getLightConfig({}); },
     select: selectLightConfigStable,
     notifyOnChangeProps: ["data", "isPending", "isError"],
   });
   const configData = configQuery.data;
   const jobQuery = useQuery({
     queryKey: LIGHT_JOB_KEY,
-    queryFn: () => { diagNoteFetch("job"); return api.getLightJob({}); },
+    queryFn: async () => { await diagExperimentBGate("job"); diagNoteFetch("job"); return api.getLightJob({}); },
     select: selectLightJobView,
     notifyOnChangeProps: ["data"],
   });
@@ -3132,11 +3162,18 @@ const DiagOverlay = memo(function DiagOverlay({
   diagPreRef,
   diagTapAtRef,
   onToggleDiag,
+  expB,
+  expC,
+  onToggleExperiment,
 }: {
   diagOn: boolean;
   diagPreRef: RefObject<HTMLPreElement | null>;
   diagTapAtRef: RefObject<number>;
   onToggleDiag: () => void;
+  // isolation experiments B/C (default off; reloadDiag.ts)
+  expB: boolean;
+  expC: boolean;
+  onToggleExperiment: (which: "b" | "c") => void;
 }) {
   diagNoteRender("diagWindow");
   if (!KEYBOARD_DIAG) return null;
@@ -3168,6 +3205,39 @@ const DiagOverlay = memo(function DiagOverlay({
       diagTapAtRef.current = Date.now();
     }}
   >
+    {/* isolation experiment toggles (default off, reversible;
+        state persists across a same-session reboot and is
+        journalled — see reloadDiag.ts). Small, inside the
+        measurement window only; normal UI is untouched. */}
+    <div className="flex flex-wrap gap-1.5 px-2 pt-1.5 pr-9">
+      {(
+        [
+          ["b", expB, UI.diagExpB],
+          ["c", expC, UI.diagExpC],
+        ] as const
+      ).map(([which, on, label]) => (
+        <button
+          key={which}
+          type="button"
+          tabIndex={-1}
+          aria-pressed={on}
+          aria-label={label}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            diagTapAtRef.current = Date.now();
+            onToggleExperiment(which);
+          }}
+          className={`min-h-0 rounded-full border px-2 py-0.5 font-mono text-[10px] leading-[1.4] ${
+            on
+              ? "border-amber-200/80 bg-amber-300/30 text-amber-50"
+              : "border-white/40 bg-black/40 text-white/85"
+          }`}
+        >
+          {label}: {on ? "ON" : "OFF"}
+        </button>
+      ))}
+    </div>
     <pre
       ref={diagPreRef}
       aria-hidden
@@ -3433,6 +3503,19 @@ export function App() {
   });
   const diagOnRef = useRef(diagOn);
   diagOnRef.current = diagOn;
+  // isolation experiments B/C: default off, restored from
+  // sessionStorage so the condition survives a reboot
+  const [expB, setExpB] = useState<boolean>(() => diagExperimentOn("b"));
+  const [expC, setExpC] = useState<boolean>(() => diagExperimentOn("c"));
+  const onToggleExperiment = useCallback(
+    (which: "b" | "c") => {
+      const next = which === "b" ? !expB : !expC;
+      diagSetExperiment(which, next);
+      if (which === "b") setExpB(next);
+      else setExpC(next);
+    },
+    [expB, expC],
+  );
   const diagPreRef = useRef<HTMLPreElement>(null);
   const diagTapAtRef = useRef(0);
   // latest talk round-trip timings for the diagnostic readout
@@ -3519,7 +3602,7 @@ export function App() {
     async (requestId: number): Promise<TalkReplyData> => {
       const data = await queryClient.fetchQuery({
         queryKey: ["talkReply", requestId],
-        queryFn: () => { diagNoteFetch("talk"); return api.getTalkReply({ requestId }); },
+        queryFn: async () => { await diagExperimentBGate("talk"); diagNoteFetch("talk"); return api.getTalkReply({ requestId }); },
         // always read the server's latest state (the watcher's
         // staleTime Infinity must not serve a cached snapshot
         // here); an in-flight watcher refetch is deduped by
@@ -3661,14 +3744,14 @@ export function App() {
   // leaves alone instead of the whole page.
   const lightConfigQuery = useQuery({
     queryKey: LIGHT_CONFIG_KEY,
-    queryFn: () => { diagNoteFetch("config"); return api.getLightConfig({}); },
+    queryFn: async () => { await diagExperimentBGate("config"); diagNoteFetch("config"); return api.getLightConfig({}); },
     select: selectLightConfigForApp,
     notifyOnChangeProps: ["data"],
   });
   const lightConfig = lightConfigQuery.data;
   const lightRoomQuery = useQuery({
     queryKey: LIGHT_ROOM_KEY,
-    queryFn: () => { diagNoteFetch("room"); return api.getLightRoom({}); },
+    queryFn: async () => { await diagExperimentBGate("room"); diagNoteFetch("room"); return api.getLightRoom({}); },
     select: selectLightRoomForApp,
     notifyOnChangeProps: ["data"],
   });
@@ -4197,6 +4280,12 @@ export function App() {
   useEffect(() => {
     if (!diagOn) return;
     let lastText = "";
+    // experiment C: after the first write (so the condition
+    // itself is readable), the readout text stops updating
+    // while journal recording continues — isolating the
+    // readout's own footprint. Turning C off resumes writes
+    // on the next tick (lastText is stale by then).
+    let wroteOnce = false;
     const tick = () => {
       const vv = window.visualViewport;
       const rootRect = rootRef.current?.getBoundingClientRect();
@@ -4235,6 +4324,8 @@ export function App() {
       if (pillVisible && barRect) {
         diagObserve({ pillTop: barRect.top, pillBottom: barRect.bottom });
       }
+      // experiment C frozen: skip formatting and the write
+      if (diagExperimentOn("c") && wroteOnce) return;
       const text =
         formatKeyboardDiag() +
         "\n" +
@@ -4249,6 +4340,7 @@ export function App() {
       const el = diagPreRef.current;
       if (el && text !== lastText) {
         lastText = text;
+        wroteOnce = true;
         el.textContent = text;
         // count the readout's own writes in the mutable sink
         // (shown as diagText= beside the render counts)
@@ -5654,6 +5746,9 @@ export function App() {
         diagPreRef={diagPreRef}
         diagTapAtRef={diagTapAtRef}
         onToggleDiag={toggleDiag}
+        expB={expB}
+        expC={expC}
+        onToggleExperiment={onToggleExperiment}
       />
 
       {/* Top-right column: the task-status card (案B) with the wave

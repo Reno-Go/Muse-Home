@@ -129,6 +129,117 @@
 //   only; the observer callback touches no React state, so
 //   measuring adds no render, no refetch, and no polling.
 //
+// - background-agent lifecycle: the hypothesis under test
+//   is that the background agent (spawnTask) finishing is
+//   itself the trigger — the host recreating/reloading the
+//   Space's webview/iframe when the agent's final turn ends.
+//   The agent saves its result first (saveLightJobResult /
+//   saveAgentReply / saveTaskStatus and friends) and only
+//   then ends, so that hypothesis predicts a reboot a beat
+//   after result save → invalidation → refetch → on-screen
+//   reflection (the measured light cases rebooted about
+//   1.6-1.7s after the job finished), while the rival
+//   hypotheses (the invalidation notification's arrival
+//   itself, the refetch/redraw wave, returning to the
+//   screen, memory pressure, the measurement readout's own
+//   footprint) predict different orderings. To tell them
+//   apart the journal now also records, per agent kind
+//   (light job / chat reply / running-work check), fixed
+//   codes only: agent start (agent-start-chat /
+//   agent-start-task; a light job's start is the existing
+//   light-job entry and is not journalled twice), the
+//   result-save stamp learned from the server
+//   (agent-save-chat / agent-save-task; a light job's save
+//   is the existing light-finish entry), and the moment
+//   this client first saw the completed result
+//   (agent-seen-light / agent-seen-chat / agent-seen-task —
+//   the watcher sighting, which is also when the result
+//   starts reflecting on screen). The latest record per
+//   kind (kind + start/save/seen stamps + the last
+//   bridge-inv arrival that named that kind's query domain
+//   while the run was still unseen) is kept in
+//   sessionStorage, so after a reboot the "agent completion
+//   vs boot" line can place this boot against the latest
+//   completion: (a) boot after the bridge-inv arrival but
+//   before the result was seen — the invalidation arrived
+//   and the page died before reflecting it, which rules
+//   out the reflection/redraw wave as the trigger and
+//   narrows the window to save → notification → (refetch
+//   not yet seen); the agent's final turn also falls in
+//   that window (it ends after the save), so (a) alone
+//   does not separate notification arrival from agent
+//   completion — the save/bridge → boot gaps do, a boot
+//   hard on the bridge arrival favouring the notification
+//   side; (b) boot
+//   after the result was seen/reflected, with save →
+//   bridge-inv → seen all before the boot and the boot a
+//   beat after them — the ordering the agent-completion
+//   hypothesis predicts, though a redraw wave or memory
+//   pressure after reflection predicts it too, so it is
+//   consistency, not proof; (c) no agent completion near
+//   the boot at all — the reboot then belongs to the other
+//   candidates (screen return, memory, host reclaim), and
+//   the journal's visibility/focus/last-alive/heap entries
+//   are the place to look. A bridge-inv with no confirmed
+//   result save is labelled as such (it may be an approval
+//   report's invalidation, not a completion). None of this
+//   has official backing: no published host behaviour says
+//   an agent finishing, or an invalidation arriving,
+//   recreates the webview (see below), so every reading
+//   above is inference from ordering, never a spec. No new
+//   server invalidation or agent round trip was added for
+//   this measurement — a diag-only completion notification
+//   would itself become a trigger candidate and pollute
+//   the very ordering being measured — and the agent
+//   instructions (prompts.ts) gained no extra step. Only
+//   fixed codes, the kind, and clock times are recorded:
+//   no request id (a run token is held in memory only to
+//   dedupe sightings of one run, like the light job id),
+//   no chat text, no task names, no accessory id, no
+//   personal or location data, no error text.
+//
+//
+// Isolation experiments (all reversible, all journalled so
+// the condition a reboot happened under is readable after
+// it; none of these is a permanent countermeasure — in
+// particular they are not the deferred measures 3-6:
+// no frosted-glass change, no completion-line delay or
+// suppression, no WebGL quality hold/fix, and no permanent
+// reduction of job-state reflections):
+// - Experiment A is the agent-lifecycle measurement above
+//   itself: always on, no behaviour change.
+// - Experiment B (default OFF; off = exactly the previous
+//   behaviour): while on, a refetch that follows a server
+//   invalidation notification for its query domain is held
+//   at the queryFn gate until 2 seconds after that
+//   notification arrived, so a burst of invalidations for
+//   one domain coalesces into the one held fetch instead
+//   of a refetch wave. The delay is bounded (never past
+//   arrival + 2s, and turning the toggle off releases a
+//   held fetch at once), so the screen can never stay
+//   stale. The SDK's own invalidation listener is not
+//   touched — no preventDefault/stopPropagation, nothing
+//   swallowed: the notification still invalidates exactly
+//   as before, only this page's fetch start waits. (The
+//   bridge path calls the SDK's raw invalidateQueries, so
+//   delaying at the queryClient method would not even
+//   reach server notifications; the queryFn gate is the
+//   client-side point that does.) If reboots stop while B
+//   is on and return when it is off, the refetch/reflection
+//   wave right after the notification is implicated; if
+//   they continue at the same offset from the save, the
+//   agent's ending itself stays the candidate.
+// - Experiment C (default OFF): while on, the measurement
+//   window's 100ms textContent updates stop after the
+//   first write (journal recording continues; only the
+//   readout display freezes), isolating the readout's own
+//   footprint. The toggle buttons still show the state.
+// Both toggles live in the measurement window only, persist
+// in sessionStorage across a same-session reboot, and are
+// shown in the readout (expB=/expC=) and journalled on
+// every flip (exp-b-on/off, exp-c-on/off; exp-b-hold marks
+// a fetch B actually held).
+//
 // What is known about the host side (checked 2026-12-31;
 // keep the three kinds apart — do not upgrade a guess into
 // a spec):
@@ -272,7 +383,25 @@ export type ReloadDiagEventCode =
   | "bridge-inv"
   | "bridge-inv-all"
   | "bridge-auth-refresh"
-  | "bridge-other";
+  | "bridge-other"
+  // background-agent lifecycle by kind (see the header
+  // note): a light job's start/save are the existing
+  // light-job / light-finish entries, never duplicated
+  | "agent-start-chat"
+  | "agent-start-task"
+  | "agent-save-chat"
+  | "agent-save-task"
+  | "agent-seen-light"
+  | "agent-seen-chat"
+  | "agent-seen-task"
+  // reversible isolation experiments B/C (default off, see
+  // the header note): toggle flips and each fetch experiment
+  // B actually held back
+  | "exp-b-on"
+  | "exp-b-off"
+  | "exp-b-hold"
+  | "exp-c-on"
+  | "exp-c-off";
 
 const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "boot",
@@ -326,6 +455,18 @@ const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "bridge-inv-all",
   "bridge-auth-refresh",
   "bridge-other",
+  "agent-start-chat",
+  "agent-start-task",
+  "agent-save-chat",
+  "agent-save-task",
+  "agent-seen-light",
+  "agent-seen-chat",
+  "agent-seen-task",
+  "exp-b-on",
+  "exp-b-off",
+  "exp-b-hold",
+  "exp-c-on",
+  "exp-c-off",
 ]);
 
 // Query-key first elements a bridge-inv entry may name: the
@@ -417,6 +558,37 @@ interface JournalEntry {
   bridgeHeads?: readonly ReloadDiagBridgeInvHead[];
 }
 
+// Background-agent kinds whose lifecycle is tracked against
+// a reboot (see the header note): a real-light job, a chat
+// reply the background agent produced, and a running-work
+// check. Fixed labels only — nothing about the run's
+// content is ever recorded.
+export type ReloadDiagAgentKind = "light" | "chat" | "task";
+
+const AGENT_KINDS: readonly ReloadDiagAgentKind[] = [
+  "light",
+  "chat",
+  "task",
+];
+
+// The latest run of one agent kind: when it started (server
+// stamp where one exists), when its result was saved on the
+// server (learned after the fact from the result snapshot),
+// when this client first saw the completed result, and the
+// last bridge-inv arrival that named this kind's query
+// domain while the run was still unseen (bridgeAll for a
+// bridge-inv-all). Kept in sessionStorage so the ordering
+// survives the reboot it is meant to explain.
+export interface ReloadDiagAgentRecord {
+  kind: ReloadDiagAgentKind;
+  startAt: number | null;
+  saveAt: number | null;
+  seenAt: number | null;
+  bridgeAt: number | null;
+  bridgeHeads: readonly ReloadDiagBridgeInvHead[] | null;
+  bridgeAll: boolean;
+}
+
 export type ReloadDiagFetchName =
   | "config"
   | "room"
@@ -482,6 +654,18 @@ interface ReloadDiagState {
   prevHeapMb: number | null;
   heapMb: number | null;
   heapPeakMb: number | null;
+  // latest background-agent run per kind, plus the latest
+  // bridge-inv arrival overall (kept even when no run record
+  // existed to attach it to, so a run backfilled after a
+  // reboot can still adopt the arrival that preceded it)
+  agents: Record<ReloadDiagAgentKind, ReloadDiagAgentRecord | null>;
+  lastBridgeAt: number | null;
+  lastBridgeHeads: readonly ReloadDiagBridgeInvHead[] | null;
+  lastBridgeAll: boolean;
+  // isolation experiments B/C (default off, sessionStorage
+  // across a reboot; see the header note)
+  expB: boolean;
+  expC: boolean;
 }
 
 const BOOT_COUNT_KEY = "home-boot-count";
@@ -490,6 +674,9 @@ const OP_KEY = "home-reload-diag-op";
 const JOURNAL_KEY = "home-reload-diag-journal";
 const ALIVE_KEY = "home-reload-diag-alive";
 const HEAP_KEY = "home-reload-diag-heap";
+const AGENT_KEY = "home-reload-diag-agent";
+const EXP_B_KEY = "home-reload-diag-exp-b";
+const EXP_C_KEY = "home-reload-diag-exp-c";
 
 // Journal bounds: the last 48 entries are kept; consecutive
 // repeats of one code within the coalesce window fold into
@@ -625,6 +812,116 @@ function persistOp(): void {
   }
 }
 
+// Persisted background-agent records: per kind, stamps and
+// the allow-listed bridge-inv head set only (kind is the
+// fixed key, re-validated against AGENT_KINDS on restore;
+// heads re-sanitized like the journal's). No run token, no
+// request id, no content — the minimum that lets the
+// completion-vs-boot ordering be read after a reboot.
+interface PersistedAgents {
+  agents: Partial<
+    Record<
+      ReloadDiagAgentKind,
+      {
+        startAt: number | null;
+        saveAt: number | null;
+        seenAt: number | null;
+        bridgeAt: number | null;
+        bridgeHeads: ReloadDiagBridgeInvHead[] | null;
+        bridgeAll: boolean;
+      }
+    >
+  >;
+  lastBridgeAt: number | null;
+  lastBridgeHeads: ReloadDiagBridgeInvHead[] | null;
+  lastBridgeAll: boolean;
+}
+
+function readPersistedAgents(): {
+  agents: Record<ReloadDiagAgentKind, ReloadDiagAgentRecord | null>;
+  lastBridgeAt: number | null;
+  lastBridgeHeads: readonly ReloadDiagBridgeInvHead[] | null;
+  lastBridgeAll: boolean;
+} {
+  const empty = {
+    agents: { light: null, chat: null, task: null } as Record<
+      ReloadDiagAgentKind,
+      ReloadDiagAgentRecord | null
+    >,
+    lastBridgeAt: null,
+    lastBridgeHeads: null,
+    lastBridgeAll: false,
+  };
+  try {
+    const raw = sessionStorage.getItem(AGENT_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<PersistedAgents>;
+    const agents = { ...empty.agents };
+    for (const kind of AGENT_KINDS) {
+      const rec = parsed.agents?.[kind];
+      if (!rec || typeof rec !== "object") continue;
+      const record: ReloadDiagAgentRecord = {
+        kind,
+        startAt: stampOrNull(rec.startAt),
+        saveAt: stampOrNull(rec.saveAt),
+        seenAt: stampOrNull(rec.seenAt),
+        bridgeAt: stampOrNull(rec.bridgeAt),
+        bridgeHeads: Array.isArray(rec.bridgeHeads)
+          ? sanitizeBridgeInvHeads(rec.bridgeHeads)
+          : null,
+        bridgeAll: rec.bridgeAll === true,
+      };
+      if (
+        record.startAt === null &&
+        record.saveAt === null &&
+        record.seenAt === null &&
+        record.bridgeAt === null
+      )
+        continue;
+      agents[kind] = record;
+    }
+    return {
+      agents,
+      lastBridgeAt: stampOrNull(parsed.lastBridgeAt),
+      lastBridgeHeads: Array.isArray(parsed.lastBridgeHeads)
+        ? sanitizeBridgeInvHeads(parsed.lastBridgeHeads)
+        : null,
+      lastBridgeAll: parsed.lastBridgeAll === true,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function persistAgents(): void {
+  try {
+    const agents: PersistedAgents["agents"] = {};
+    for (const kind of AGENT_KINDS) {
+      const rec = reloadDiag.agents[kind];
+      if (!rec) continue;
+      agents[kind] = {
+        startAt: rec.startAt,
+        saveAt: rec.saveAt,
+        seenAt: rec.seenAt,
+        bridgeAt: rec.bridgeAt,
+        bridgeHeads: rec.bridgeHeads ? [...rec.bridgeHeads] : null,
+        bridgeAll: rec.bridgeAll,
+      };
+    }
+    const persisted: PersistedAgents = {
+      agents,
+      lastBridgeAt: reloadDiag.lastBridgeAt,
+      lastBridgeHeads: reloadDiag.lastBridgeHeads
+        ? [...reloadDiag.lastBridgeHeads]
+        : null,
+      lastBridgeAll: reloadDiag.lastBridgeAll,
+    };
+    sessionStorage.setItem(AGENT_KEY, JSON.stringify(persisted));
+  } catch {
+    // storage is optional; the in-memory records still report
+  }
+}
+
 // Persisted journal: [code, atMs, count] tuples, with a
 // fourth element — the allow-listed bridge-inv head set —
 // only on bridge-inv entries that have one. The old
@@ -751,6 +1048,14 @@ const prevHeapMb = ((): number | null => {
   }
 })();
 const bootHeapMb = sampleHeapMb();
+const restoredAgents = readPersistedAgents();
+const readExperiment = (key: string): boolean => {
+  try {
+    return sessionStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+};
 
 export const reloadDiag: ReloadDiagState = {
   bootCount: boot.count,
@@ -808,6 +1113,12 @@ export const reloadDiag: ReloadDiagState = {
   prevHeapMb,
   heapMb: bootHeapMb,
   heapPeakMb: bootHeapMb,
+  agents: restoredAgents.agents,
+  lastBridgeAt: restoredAgents.lastBridgeAt,
+  lastBridgeHeads: restoredAgents.lastBridgeHeads,
+  lastBridgeAll: restoredAgents.lastBridgeAll,
+  expB: readExperiment(EXP_B_KEY),
+  expC: readExperiment(EXP_C_KEY),
 };
 
 /**
@@ -1005,8 +1316,10 @@ try {
         const bridgeHeads = bridgeInvHeadsFromQueryKeys(queryKeys);
         if (bridgeHeads.length === 0) {
           diagNoteEvent("bridge-inv-all");
+          noteBridgeArrival(null, true);
         } else {
           diagNoteEvent("bridge-inv", undefined, { bridgeHeads });
+          noteBridgeArrival(bridgeHeads, false);
         }
       } else if (
         type === "hatch:space-action-auth-refresh-result"
@@ -1085,6 +1398,380 @@ export function diagNoteInvalidate(
   diagNoteEvent(`inv-${name}` as ReloadDiagEventCode);
 }
 
+// ---- background-agent lifecycle (experiment A) ----
+//
+// One latest-run record per kind in the mutable sink,
+// persisted to sessionStorage on every stamp so the
+// ordering survives the reboot it explains. `runToken`
+// (a light/talk request id) is held in memory only to tell
+// sightings of one run from the next run; it is never
+// shown or persisted, exactly like jobRequestId above.
+const agentRunTokens: Record<ReloadDiagAgentKind, number | null> = {
+  light: null,
+  chat: null,
+  task: null,
+};
+
+// Query domains whose invalidation can carry each kind's
+// result (the bridge-inv heads; bridge-inv-all matches all).
+const AGENT_BRIDGE_HEADS: Record<
+  ReloadDiagAgentKind,
+  readonly ReloadDiagBridgeInvHead[]
+> = {
+  light: ["lights"],
+  chat: ["talkReply", "chatHistory"],
+  task: ["taskStatus"],
+};
+
+function bridgeMatchesKind(
+  kind: ReloadDiagAgentKind,
+  heads: readonly ReloadDiagBridgeInvHead[] | null,
+  all: boolean,
+): boolean {
+  if (all) return true;
+  if (!heads) return false;
+  return AGENT_BRIDGE_HEADS[kind].some((head) => heads.includes(head));
+}
+
+function ensureAgentRecord(
+  kind: ReloadDiagAgentKind,
+): ReloadDiagAgentRecord {
+  let rec = reloadDiag.agents[kind];
+  if (!rec) {
+    rec = {
+      kind,
+      startAt: null,
+      saveAt: null,
+      seenAt: null,
+      bridgeAt: null,
+      bridgeHeads: null,
+      bridgeAll: false,
+    };
+    reloadDiag.agents[kind] = rec;
+  }
+  return rec;
+}
+
+function resetAgentRecord(
+  kind: ReloadDiagAgentKind,
+): ReloadDiagAgentRecord {
+  reloadDiag.agents[kind] = null;
+  return ensureAgentRecord(kind);
+}
+
+// A run backfilled after a reboot (its start was never seen
+// on the previous page) can still adopt the last bridge-inv
+// arrival overall, when that arrival names this kind's
+// domain and sits inside the run (at/after the save, within
+// clock slack, or at/after the start) and no later than the
+// first sighting. Anything else stays unattached rather
+// than posing as this run's notification.
+function adoptLastBridge(rec: ReloadDiagAgentRecord): void {
+  if (rec.bridgeAt !== null || reloadDiag.lastBridgeAt === null) return;
+  const at = reloadDiag.lastBridgeAt;
+  if (
+    !bridgeMatchesKind(
+      rec.kind,
+      reloadDiag.lastBridgeHeads,
+      reloadDiag.lastBridgeAll,
+    )
+  )
+    return;
+  const floor =
+    rec.saveAt !== null
+      ? rec.saveAt - 2000
+      : rec.startAt !== null
+        ? rec.startAt
+        : null;
+  if (floor === null || at < floor) return;
+  if (rec.seenAt !== null && at > rec.seenAt) return;
+  rec.bridgeAt = at;
+  rec.bridgeHeads = reloadDiag.lastBridgeHeads;
+  rec.bridgeAll = reloadDiag.lastBridgeAll;
+}
+
+/**
+ * A bridge-inv / bridge-inv-all arrival (from the passive
+ * bridge listener, after the journal entry): remember it
+ * overall, attach it to each matching kind's run while that
+ * run is still unseen (the last such arrival before the
+ * sighting is the one the ordering reads — an approval
+ * report's invalidation is overwritten by the completion's),
+ * and stamp the domain arrival experiment B's gate reads.
+ * Heads are already allow-listed by the listener.
+ */
+const bridgeDomainAt = new Map<ReloadDiagBridgeInvHead, number>();
+let bridgeAllAt: number | null = null;
+
+function noteBridgeArrival(
+  heads: readonly ReloadDiagBridgeInvHead[] | null,
+  all: boolean,
+): void {
+  const now = Date.now();
+  reloadDiag.lastBridgeAt = now;
+  reloadDiag.lastBridgeHeads = heads;
+  reloadDiag.lastBridgeAll = all;
+  if (all) {
+    bridgeAllAt = now;
+  } else if (heads) {
+    for (const head of heads) bridgeDomainAt.set(head, now);
+  }
+  for (const kind of AGENT_KINDS) {
+    const rec = reloadDiag.agents[kind];
+    if (!rec || rec.seenAt !== null) continue;
+    if (!bridgeMatchesKind(kind, heads, all)) continue;
+    rec.bridgeAt = now;
+    rec.bridgeHeads = heads;
+    rec.bridgeAll = all;
+  }
+  persistAgents();
+}
+
+/**
+ * A background-agent run started. `atMs` is the server start
+ * stamp where one exists (light job start, talk spawnedAt),
+ * the client request time for a running-work check, or null
+ * when the run was first seen already running (a check
+ * observed after a reboot — the record exists so its save /
+ * sighting / bridge arrival still land, but no start time
+ * is invented and nothing is journalled). A light job's
+ * start is journalled as the existing light-job entry by
+ * diagNoteLightJobStart, never twice.
+ */
+export function diagNoteAgentStart(
+  kind: ReloadDiagAgentKind,
+  atMs: number | null,
+  runToken?: number,
+): void {
+  let rec = ensureAgentRecord(kind);
+  if (runToken !== undefined) {
+    if (
+      agentRunTokens[kind] !== null &&
+      agentRunTokens[kind] !== runToken
+    ) {
+      rec = resetAgentRecord(kind);
+    }
+    agentRunTokens[kind] = runToken;
+  }
+  if (atMs === null || !Number.isFinite(atMs) || atMs <= 0) {
+    persistAgents();
+    return;
+  }
+  const finishedAt = rec.seenAt ?? rec.saveAt;
+  if (finishedAt !== null && atMs > finishedAt) {
+    // a later run whose start this page did see, after a
+    // finished record (no token to tell them apart)
+    rec = resetAgentRecord(kind);
+  } else if (
+    rec.startAt !== null &&
+    runToken === undefined &&
+    rec.seenAt === null &&
+    rec.saveAt === null &&
+    atMs - rec.startAt > SAME_JOB_MS
+  ) {
+    // an unfinished record and a much later start with no
+    // token: a superseding run, not a re-sighting
+    rec = resetAgentRecord(kind);
+  }
+  if (rec.startAt === null) {
+    rec.startAt = atMs;
+    if (kind === "chat") diagNoteEvent("agent-start-chat", atMs);
+    if (kind === "task") diagNoteEvent("agent-start-task", atMs);
+  } else if (rec.startAt !== atMs && rec.saveAt === null) {
+    // same run, better stamp (a client-seeded light job
+    // start refined by the server stamp): refine silently,
+    // the journal already holds the start entry
+    rec.startAt = atMs;
+  }
+  persistAgents();
+}
+
+/**
+ * The run's result was saved on the server (stamp learned
+ * from the result snapshot). A light job's save is
+ * journalled as the existing light-finish entry, never
+ * twice; chat/task saves journal as agent-save-* at the
+ * server stamp, so the sequence stays chronological even
+ * when this page only learned of it after a reboot.
+ */
+export function diagNoteAgentSave(
+  kind: ReloadDiagAgentKind,
+  atMs: number,
+): void {
+  if (!Number.isFinite(atMs) || atMs <= 0) return;
+  let rec = ensureAgentRecord(kind);
+  if (rec.saveAt === atMs) return;
+  if (rec.seenAt !== null && atMs > rec.seenAt) {
+    rec = resetAgentRecord(kind);
+  } else if (rec.saveAt !== null) {
+    return; // same run's save already recorded
+  }
+  rec.saveAt = atMs;
+  adoptLastBridge(rec);
+  if (kind === "chat") diagNoteEvent("agent-save-chat", atMs);
+  if (kind === "task") diagNoteEvent("agent-save-task", atMs);
+  persistAgents();
+}
+
+/**
+ * This client first saw the run's completed result (the
+ * watcher sighting — also when it starts reflecting on
+ * screen). First sighting only; repeats change nothing.
+ */
+export function diagNoteAgentSeen(
+  kind: ReloadDiagAgentKind,
+  atMs: number = Date.now(),
+): void {
+  const rec = ensureAgentRecord(kind);
+  if (rec.seenAt !== null) return;
+  rec.seenAt = atMs;
+  adoptLastBridge(rec);
+  diagNoteEvent(`agent-seen-${kind}` as ReloadDiagEventCode, atMs);
+  persistAgents();
+}
+
+/**
+ * One talkReply snapshot, reduced to the agent lifecycle:
+ * only the background-agent route counts (inference and the
+ * chat-light routes spawn no chat agent; the fast/choice
+ * real-light job is the light kind). The reply save is the
+ * save stamp; the watcher sighting of the done snapshot is
+ * the seen stamp, even while the text still sits behind
+ * "…" waiting for playback — what is timed is the result
+ * reaching this client, not the reveal.
+ */
+export function diagNoteTalkAgentSnapshot(args: {
+  requestId: number;
+  state: string;
+  route: string | null;
+  spawnedAtIso: string | null;
+  replySavedAtIso: string | null;
+}): void {
+  const spawnedAt = parseStamp(args.spawnedAtIso);
+  if (args.route !== "agent" && spawnedAt === null) return;
+  diagNoteAgentStart("chat", spawnedAt, args.requestId);
+  if (args.state !== "done") return;
+  const savedAt = parseStamp(args.replySavedAtIso);
+  if (savedAt !== null) diagNoteAgentSave("chat", savedAt);
+  diagNoteAgentSeen("chat");
+}
+
+/**
+ * One running-work snapshot: a check observed running keeps
+ * a record open (start unknown unless the request itself
+ * noted it); the idle snapshot that follows it — on this
+ * page, or the first one after a reboot during the check —
+ * is the save (server updatedAt) and the sighting. An idle
+ * snapshot with no open record is the ordinary card state
+ * and records nothing.
+ */
+export function diagNoteTaskAgentSnapshot(args: {
+  state: string;
+  updatedAtIso: string | null;
+}): void {
+  if (args.state === "checking") {
+    const rec = reloadDiag.agents.task;
+    if (rec && rec.seenAt !== null) resetAgentRecord("task");
+    else ensureAgentRecord("task");
+    persistAgents();
+    return;
+  }
+  const rec = reloadDiag.agents.task;
+  if (!rec || rec.seenAt !== null) return;
+  const savedAt = parseStamp(args.updatedAtIso);
+  if (savedAt === null) return;
+  if (rec.startAt !== null && savedAt < rec.startAt - 60_000) return;
+  diagNoteAgentSave("task", savedAt);
+  diagNoteAgentSeen("task");
+}
+
+// ---- isolation experiments B/C (default off) ----
+
+export function diagExperimentOn(which: "b" | "c"): boolean {
+  return which === "b" ? reloadDiag.expB : reloadDiag.expC;
+}
+
+/**
+ * Flip experiment B or C from the measurement window:
+ * persisted in sessionStorage (the condition survives the
+ * reboot it may explain) and journalled, so the sequence
+ * shows which condition each reboot happened under.
+ */
+export function diagSetExperiment(which: "b" | "c", on: boolean): void {
+  if (which === "b") reloadDiag.expB = on;
+  else reloadDiag.expC = on;
+  try {
+    sessionStorage.setItem(
+      which === "b" ? EXP_B_KEY : EXP_C_KEY,
+      on ? "1" : "0",
+    );
+  } catch {
+    // storage is optional; the in-memory state still applies
+  }
+  diagNoteEvent(
+    which === "b"
+      ? on
+        ? "exp-b-on"
+        : "exp-b-off"
+      : on
+        ? "exp-c-on"
+        : "exp-c-off",
+  );
+}
+
+// Which bridge-inv head carries each fetch's domain.
+const FETCH_BRIDGE_HEAD: Record<
+  ReloadDiagFetchName,
+  ReloadDiagBridgeInvHead
+> = {
+  config: "lights",
+  room: "lights",
+  job: "lights",
+  history: "chatHistory",
+  task: "taskStatus",
+  talk: "talkReply",
+};
+
+const EXP_B_HOLD_MS = 2000;
+const EXP_B_RECENT_MS = 600;
+
+/**
+ * Experiment B's queryFn gate (see the header note). Off:
+ * returns at once and the fetch behaves exactly as before.
+ * On: yields briefly so the passive bridge listener (the
+ * SDK's listener was registered first, so a fetch it
+ * triggers can start before the arrival is recorded here)
+ * has stamped any notification that caused this fetch, then
+ * holds a fetch that follows a notification for its domain
+ * until arrival + 2s. The deadline never extends, turning
+ * B off releases the fetch, and no invalidation is ever
+ * swallowed — the SDK listener and React Query state are
+ * untouched; only this fetch's start waits, bounded.
+ */
+export async function diagExperimentBGate(
+  name: ReloadDiagFetchName,
+): Promise<void> {
+  if (!reloadDiag.expB) return;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  if (!reloadDiag.expB) return;
+  const head = FETCH_BRIDGE_HEAD[name];
+  const bridgeAt = Math.max(
+    bridgeDomainAt.get(head) ?? 0,
+    bridgeAllAt ?? 0,
+  );
+  if (bridgeAt === 0) return;
+  const now = Date.now();
+  if (now - bridgeAt > EXP_B_RECENT_MS) return;
+  const deadline = bridgeAt + EXP_B_HOLD_MS;
+  if (now >= deadline) return;
+  diagNoteEvent("exp-b-hold");
+  while (reloadDiag.expB && Date.now() < deadline) {
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(100, deadline - Date.now())),
+    );
+  }
+}
+
 /**
  * One measurement-window text update (the 100ms readout tick
  * actually changed the text). Counted in the mutable sink
@@ -1157,6 +1844,16 @@ export function diagNoteLightJobStart(
   label?: string,
 ): void {
   const serverAt = parseStamp(startedAtIso);
+  // background-agent lifecycle: this job is the light kind;
+  // its start journals as light-job below, never twice
+  diagNoteAgentStart(
+    "light",
+    serverAt ??
+      (reloadDiag.jobRequestId === requestId
+        ? reloadDiag.jobStartAt
+        : null),
+    requestId,
+  );
   if (reloadDiag.jobRequestId === requestId) {
     if (serverAt !== null && reloadDiag.jobStartAt !== serverAt) {
       reloadDiag.jobStartAt = serverAt;
@@ -1246,6 +1943,9 @@ export function diagNoteLightFinish(
   reloadDiag.finishOk = ok;
   persistOp();
   diagNoteEvent("light-finish", reloadDiag.finishAt);
+  // the light kind's result save (journals as light-finish
+  // above); the sighting is noted by the watcher transition
+  diagNoteAgentSave("light", reloadDiag.finishAt);
 }
 
 // How stale a server last-result may be and still backfill an
@@ -1290,6 +1990,11 @@ export function diagNoteLightLastResult(args: {
   if (finishAt === null && jobStartAt === null) return;
   const fillMissing = () => {
     let changed = false;
+    // background-agent lifecycle for this job (start/save
+    // journal as light-job / light-finish, never twice); a
+    // finish filled in here is first seen by this client
+    // now, which is exactly the sighting stamp
+    diagNoteAgentStart("light", jobStartAt, args.requestId);
     if (reloadDiag.jobStartAt === null && jobStartAt !== null) {
       reloadDiag.jobStartAt = jobStartAt;
       changed = true;
@@ -1305,6 +2010,8 @@ export function diagNoteLightLastResult(args: {
       reloadDiag.finishOk = args.ok;
       changed = true;
       diagNoteEvent("light-finish", finishAt);
+      diagNoteAgentSave("light", finishAt);
+      diagNoteAgentSeen("light");
     }
     if (changed) persistOp();
   };
@@ -1361,6 +2068,11 @@ export function diagNoteLightLastResult(args: {
   if (jobStartAt !== null) diagNoteEvent("light-job", jobStartAt);
   if (approvalAt !== null) diagNoteEvent("light-approval", approvalAt);
   if (finishAt !== null) diagNoteEvent("light-finish", finishAt);
+  diagNoteAgentStart("light", jobStartAt, args.requestId);
+  if (finishAt !== null) {
+    diagNoteAgentSave("light", finishAt);
+    diagNoteAgentSeen("light");
+  }
 }
 
 /** WebGL quality tier (initial tier included; changes stamped). */
@@ -1438,6 +2150,146 @@ function bootRelation(s: ReloadDiagState): string {
   return `${UI.reloadDiagRelation}: ${UI.reloadDiagBeforeOp} (${parts.join(" / ")})`;
 }
 
+// How near a completion must be to this boot to count as
+// "recent" for the ordering below. The measured reboots
+// landed ~1.6s after a finish; two minutes is generous
+// headroom for a delayed host reaction while still
+// separating an unrelated completion minutes earlier
+// (which reads as no-recent, with its stamps still shown).
+const AGENT_RECENT_MS = 120_000;
+
+export type ReloadDiagAgentRelation =
+  | "before-seen"
+  | "save-before-seen"
+  | "after-seen"
+  | "bridge-only"
+  | "no-recent";
+
+/**
+ * Place this boot against the latest background-agent
+ * completion (see the header note for how each ordering
+ * reads): (a) before-seen / save-before-seen — the result
+ * was saved (and, for before-seen, its invalidation
+ * arrived) before the boot but first seen after it;
+ * (b) after-seen — seen/reflected before the boot;
+ * bridge-only — an invalidation arrived near the boot with
+ * no confirmed result save (may be an approval report);
+ * (c) no-recent — no completion near the boot. The record
+ * returned is the one the verdict is about (the latest
+ * overall when nothing is recent, so its stamps and boot
+ * offsets still show).
+ */
+export function classifyAgentBootRelation(
+  agents: Record<ReloadDiagAgentKind, ReloadDiagAgentRecord | null>,
+  bootAt: number,
+): {
+  relation: ReloadDiagAgentRelation;
+  record: ReloadDiagAgentRecord | null;
+} {
+  const recentFloor = bootAt - AGENT_RECENT_MS;
+  let best: ReloadDiagAgentRecord | null = null;
+  let bestScore = Number.NEGATIVE_INFINITY;
+  let latest: ReloadDiagAgentRecord | null = null;
+  let latestAt = Number.NEGATIVE_INFINITY;
+  for (const kind of AGENT_KINDS) {
+    const rec = agents[kind];
+    if (!rec) continue;
+    const stamps = [rec.startAt, rec.saveAt, rec.seenAt, rec.bridgeAt]
+      .filter((v): v is number => v !== null);
+    if (stamps.length > 0 && Math.max(...stamps) > latestAt) {
+      latestAt = Math.max(...stamps);
+      latest = rec;
+    }
+    const preRecent = [rec.saveAt, rec.seenAt, rec.bridgeAt].filter(
+      (v): v is number => v !== null && v <= bootAt && v >= recentFloor,
+    );
+    if (preRecent.length === 0) continue;
+    // latest pre-boot stamp wins; a confirmed save/sighting
+    // breaks a tie against a bare bridge arrival
+    const score =
+      Math.max(...preRecent) +
+      (rec.saveAt !== null || rec.seenAt !== null ? 0.5 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      best = rec;
+    }
+  }
+  if (!best) return { relation: "no-recent", record: latest };
+  const seenPre =
+    best.seenAt !== null &&
+    best.seenAt <= bootAt &&
+    best.seenAt >= recentFloor;
+  if (seenPre) return { relation: "after-seen", record: best };
+  const savePre =
+    best.saveAt !== null &&
+    best.saveAt <= bootAt &&
+    best.saveAt >= recentFloor;
+  if (savePre) {
+    const bridgePre =
+      best.bridgeAt !== null &&
+      best.bridgeAt <= bootAt &&
+      best.saveAt !== null &&
+      best.bridgeAt >= best.saveAt - 2000;
+    return {
+      relation: bridgePre ? "before-seen" : "save-before-seen",
+      record: best,
+    };
+  }
+  return { relation: "bridge-only", record: best };
+}
+
+function formatAgentRelation(s: ReloadDiagState): string {
+  const { relation, record } = classifyAgentBootRelation(
+    s.agents,
+    s.bootAt,
+  );
+  const exp = `expB=${s.expB ? "on" : "off"} expC=${s.expC ? "on" : "off"}`;
+  const stamp = (label: string, at: number | null): string => {
+    if (at === null) return `${label} -`;
+    const delta = (at - s.bootAt) / 1000;
+    const sign = delta > 0 ? "+" : delta < 0 ? "-" : "";
+    return `${label} ${clock(at)} (${sign}${Math.abs(delta).toFixed(1)}s)`;
+  };
+  const bridgeAt = record?.bridgeAt ?? s.lastBridgeAt;
+  const bridgeHeads = record?.bridgeAt
+    ? record.bridgeHeads
+    : s.lastBridgeHeads;
+  const bridgeAll = record?.bridgeAt
+    ? record.bridgeAll
+    : s.lastBridgeAll;
+  const bridgeLabel = bridgeAll
+    ? "bridge-inv-all"
+    : bridgeHeads?.length
+      ? `bridge-inv:${bridgeHeads.join("+")}`
+      : UI.reloadDiagAgentBridge;
+  if (!record) {
+    return `${UI.reloadDiagAgentRelation}: ${UI.reloadDiagAgentNoRecent} (${stamp(bridgeLabel, bridgeAt)}) ${exp}`;
+  }
+  const kindLabel =
+    record.kind === "light"
+      ? UI.reloadDiagAgentKindLight
+      : record.kind === "chat"
+        ? UI.reloadDiagAgentKindChat
+        : UI.reloadDiagAgentKindTask;
+  const relationLabel =
+    relation === "before-seen"
+      ? UI.reloadDiagAgentBeforeSeen
+      : relation === "save-before-seen"
+        ? UI.reloadDiagAgentSaveBeforeSeen
+        : relation === "after-seen"
+          ? UI.reloadDiagAgentAfterSeen
+          : relation === "bridge-only"
+            ? UI.reloadDiagAgentBridgeOnly
+            : UI.reloadDiagAgentNoRecent;
+  const parts = [
+    stamp(UI.reloadDiagAgentStart, record.startAt),
+    stamp(UI.reloadDiagAgentSave, record.saveAt),
+    stamp(bridgeLabel, bridgeAt),
+    stamp(UI.reloadDiagAgentSeen, record.seenAt),
+  ];
+  return `${UI.reloadDiagAgentRelation}: ${kindLabel} ${relationLabel} (${parts.join(" / ")}) ${exp}`;
+}
+
 // The journal in chronological order (entries learned after
 // the fact carry their server stamp, so insertion order is
 // not always time order), each with its offset from this
@@ -1498,6 +2350,7 @@ export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
     formatBootDetail(s),
     `${s.opLabel}: ${UI.reloadDiagOpStart} ${clock(s.opStartAt)} / ${UI.reloadDiagJobStart} ${clock(s.jobStartAt)} / ${UI.reloadDiagApproval} ${clock(s.approvalAt)} / ${UI.reloadDiagFinish} ${clock(s.finishAt)}${s.finishOk === null ? "" : s.finishOk ? " ok" : " ng"}${s.opRestored ? ` (${UI.reloadDiagRestored})` : ""}`,
     bootRelation(s),
+    formatAgentRelation(s),
     formatJournal(s),
     formatLastAlive(s),
     `${UI.reloadDiagRefetch}: config=${f.config} room=${f.room} job=${f.job} history=${f.history} task=${f.task} talk=${f.talk}`,

@@ -156,6 +156,28 @@ const ja = {
   reloadDiagLastAlive: "最終生存",
   reloadDiagPrevAlive: "前回ページ",
   reloadDiagBootDetail: "起動詳細",
+  // latest background-agent completion against this boot
+  // (reloadDiag.ts): kind, start / result save / bridge-inv
+  // arrival / first client sighting, each with its offset
+  // from the boot, and which of the three orderings it is
+  reloadDiagAgentRelation: "背景エージェント完了関係",
+  reloadDiagAgentKindLight: "照明",
+  reloadDiagAgentKindChat: "チャット",
+  reloadDiagAgentKindTask: "作業確認",
+  reloadDiagAgentStart: "開始",
+  reloadDiagAgentSave: "結果保存",
+  reloadDiagAgentSeen: "結果観測",
+  reloadDiagAgentBridge: "bridge-inv到着",
+  reloadDiagAgentNone: "記録なし",
+  reloadDiagAgentBeforeSeen: "bridge-inv後・結果観測前に起動",
+  reloadDiagAgentSaveBeforeSeen: "結果保存後・観測前に起動（bridge記録なし）",
+  reloadDiagAgentAfterSeen: "結果観測・画面反映後に起動",
+  reloadDiagAgentBridgeOnly: "bridge-inv後に起動（結果保存は未確認）",
+  reloadDiagAgentNoRecent: "直近の背景エージェント完了なし",
+  // isolation experiment toggles in the measurement window
+  // (default off; see reloadDiag.ts header)
+  diagExpB: "実験B 無効化反映を2秒集約",
+  diagExpC: "実験C 計測表示更新を停止",
   // running-work card
   taskCheckAria: "メインチャットとサブチャットで実行中の作業を確認する",
   taskTitle: "実行中の作業",
@@ -389,6 +411,26 @@ const en: typeof ja = {
   reloadDiagLastAlive: "last alive",
   reloadDiagPrevAlive: "prev page",
   reloadDiagBootDetail: "boot detail",
+  // latest background-agent completion against this boot
+  // (see the Japanese labels above)
+  reloadDiagAgentRelation: "agent completion vs boot",
+  reloadDiagAgentKindLight: "light",
+  reloadDiagAgentKindChat: "chat",
+  reloadDiagAgentKindTask: "task check",
+  reloadDiagAgentStart: "start",
+  reloadDiagAgentSave: "result saved",
+  reloadDiagAgentSeen: "result seen",
+  reloadDiagAgentBridge: "bridge-inv arrived",
+  reloadDiagAgentNone: "none recorded",
+  reloadDiagAgentBeforeSeen: "boot after bridge-inv, before result seen",
+  reloadDiagAgentSaveBeforeSeen:
+    "boot after result saved, before seen (no bridge recorded)",
+  reloadDiagAgentAfterSeen: "boot after result seen / reflected",
+  reloadDiagAgentBridgeOnly:
+    "boot after bridge-inv (result save unconfirmed)",
+  reloadDiagAgentNoRecent: "no recent agent completion",
+  diagExpB: "Exp B coalesce invalidation 2s",
+  diagExpC: "Exp C freeze readout updates",
   taskCheckAria:
     "Check the work running in the main chat and sub chats",
   taskTitle: "Running work",
