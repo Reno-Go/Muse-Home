@@ -49,7 +49,7 @@
 //   step reallocates the drawing buffer (whole-room flicker),
 //   and a lost context blanks the canvas; both are stamped so
 //   they can be matched against the operation times.
-// - event journal: the last 32 events before/after this boot
+// - event journal: the last 48 events before/after this boot
 //   (fixed event codes, allow-listed bridge-inv query heads,
 //   and clock times only, kept in sessionStorage as a ring
 //   buffer), so after a same-session
@@ -61,7 +61,12 @@
 //   they arrive (bridge-inv:<heads> for a targeted
 //   server-side invalidation, bridge-inv-all when it
 //   invalidates every query, bridge-auth-refresh when an
-//   auth-refresh round trip answers), alongside client
+//   auth-refresh round trip answers; any other host bridge
+//   message is journalled as bridge-other — its type string
+//   is never recorded, only that an unrecognised host message
+//   arrived, so a host notification kind this diagnostic does
+//   not know about still shows in the pre-reboot sequence),
+//   alongside client
 //   invalidations (inv-config / inv-job / inv-task), actual
 //   refetches (fetch-config / fetch-room / fetch-job /
 //   fetch-history / fetch-task / fetch-talk) and watcher
@@ -115,7 +120,12 @@
 //   (type, and only whether transferSize was zero or not —
 //   never a URL or query string), and longtask count /
 //   longest duration where PerformanceObserver exposes
-//   longtask entries. All three land in the mutable sink
+//   longtask entries, and the JS heap size in whole MB
+//   where performance.memory is exposed (previous page's
+//   last sample, this page's current and peak): a heap that
+//   had grown large before a reboot is a candidate webview-
+//   reclaim signal, and its absence (shown as -) says the
+//   host does not expose it. All of these land in the mutable sink
 //   only; the observer callback touches no React state, so
 //   measuring adds no render, no refetch, and no polling.
 //
@@ -205,7 +215,8 @@ export type ReloadDiagRenderName =
   | "lightLinkRow"
   | "lightRealLink"
   | "lightSync"
-  | "lightNote";
+  | "lightNote"
+  | "diagWindow";
 
 // Fixed journal event codes (see the header note). Producers
 // pass only one of these; nothing free-form can enter the
@@ -215,6 +226,7 @@ export type ReloadDiagEventCode =
   | "visibility-hidden"
   | "visibility-visible"
   | "pagehide"
+  | "beforeunload"
   | "pageshow"
   | "pageshow-persisted"
   | "blur"
@@ -259,13 +271,15 @@ export type ReloadDiagEventCode =
   | "job-update"
   | "bridge-inv"
   | "bridge-inv-all"
-  | "bridge-auth-refresh";
+  | "bridge-auth-refresh"
+  | "bridge-other";
 
 const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "boot",
   "visibility-hidden",
   "visibility-visible",
   "pagehide",
+  "beforeunload",
   "pageshow",
   "pageshow-persisted",
   "blur",
@@ -311,6 +325,7 @@ const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "bridge-inv",
   "bridge-inv-all",
   "bridge-auth-refresh",
+  "bridge-other",
 ]);
 
 // Query-key first elements a bridge-inv entry may name: the
@@ -461,6 +476,12 @@ interface ReloadDiagState {
   diagTextUpdates: number;
   prevLastAliveAt: number | null;
   lastAliveAt: number;
+  /** JS heap MB (whole, performance.memory): previous page's
+   *  last sample as read at boot, this page's latest and
+   *  peak; null where the host does not expose it */
+  prevHeapMb: number | null;
+  heapMb: number | null;
+  heapPeakMb: number | null;
 }
 
 const BOOT_COUNT_KEY = "home-boot-count";
@@ -468,15 +489,16 @@ const BOOT_AT_KEY = "home-boot-at";
 const OP_KEY = "home-reload-diag-op";
 const JOURNAL_KEY = "home-reload-diag-journal";
 const ALIVE_KEY = "home-reload-diag-alive";
+const HEAP_KEY = "home-reload-diag-heap";
 
-// Journal bounds: the last 32 entries are kept; consecutive
+// Journal bounds: the last 48 entries are kept; consecutive
 // repeats of one code within the coalesce window fold into
 // the last entry (count + latest time), and a coalesced
 // update is written to storage at most once a second — a
 // resize/error storm therefore costs neither ring slots nor
 // a write per event, while a distinct event always persists
 // at once (it may be the last thing before a reboot).
-const JOURNAL_MAX = 32;
+const JOURNAL_MAX = 48;
 const JOURNAL_COALESCE_MS = 2000;
 const JOURNAL_PERSIST_MIN_MS = 1000;
 
@@ -679,8 +701,30 @@ function persistJournal(force: boolean): void {
 function persistAlive(): void {
   try {
     sessionStorage.setItem(ALIVE_KEY, String(reloadDiag.lastAliveAt));
+    if (reloadDiag.heapMb !== null)
+      sessionStorage.setItem(HEAP_KEY, String(reloadDiag.heapMb));
   } catch {
     // storage is optional
+  }
+}
+
+// Whole-MB JS heap where performance.memory is exposed
+// (Chromium-family hosts); null elsewhere. Sampled on
+// journal events and the alive tick only — no timer, no
+// render — and persisted with the alive stamp so the next
+// boot can show the previous page's last sample.
+function sampleHeapMb(): number | null {
+  try {
+    const used = (
+      performance as Performance & {
+        memory?: { usedJSHeapSize?: unknown };
+      }
+    ).memory?.usedJSHeapSize;
+    return typeof used === "number" && Number.isFinite(used) && used > 0
+      ? Math.round(used / 1048576)
+      : null;
+  } catch {
+    return null;
   }
 }
 
@@ -697,6 +741,16 @@ const prevLastAliveAt = ((): number | null => {
     return null;
   }
 })();
+
+const prevHeapMb = ((): number | null => {
+  try {
+    const mb = Number(sessionStorage.getItem(HEAP_KEY));
+    return Number.isFinite(mb) && mb > 0 ? mb : null;
+  } catch {
+    return null;
+  }
+})();
+const bootHeapMb = sampleHeapMb();
 
 export const reloadDiag: ReloadDiagState = {
   bootCount: boot.count,
@@ -740,6 +794,7 @@ export const reloadDiag: ReloadDiagState = {
     lightRealLink: 0,
     lightSync: 0,
     lightNote: 0,
+    diagWindow: 0,
   },
   qualityTier: null,
   qualityChangedAt: null,
@@ -750,6 +805,9 @@ export const reloadDiag: ReloadDiagState = {
   diagTextUpdates: 0,
   prevLastAliveAt,
   lastAliveAt: bootAtMs,
+  prevHeapMb,
+  heapMb: bootHeapMb,
+  heapPeakMb: bootHeapMb,
 };
 
 /**
@@ -786,6 +844,12 @@ export function diagNoteEvent(
     sanitizedHeads.length > 0 ? sanitizedHeads : undefined;
   if (at > reloadDiag.lastAliveAt && at <= Date.now()) {
     reloadDiag.lastAliveAt = at;
+  }
+  const heapMb = sampleHeapMb();
+  if (heapMb !== null) {
+    reloadDiag.heapMb = heapMb;
+    if (reloadDiag.heapPeakMb === null || heapMb > reloadDiag.heapPeakMb)
+      reloadDiag.heapPeakMb = heapMb;
   }
   const journal = reloadDiag.journal;
   const last = journal[journal.length - 1];
@@ -840,6 +904,12 @@ export function diagNoteEvent(
  */
 export function diagNoteAlive(): void {
   reloadDiag.lastAliveAt = Date.now();
+  const heapMb = sampleHeapMb();
+  if (heapMb !== null) {
+    reloadDiag.heapMb = heapMb;
+    if (reloadDiag.heapPeakMb === null || heapMb > reloadDiag.heapPeakMb)
+      reloadDiag.heapPeakMb = heapMb;
+  }
   persistAlive();
   if (journalDirty) persistJournal(true);
 }
@@ -864,6 +934,9 @@ try {
     reloadDiag.lastRestoreAt = Date.now();
   });
   window.addEventListener("pagehide", () => diagNoteEvent("pagehide"));
+  window.addEventListener("beforeunload", () =>
+    diagNoteEvent("beforeunload"),
+  );
   document.addEventListener("visibilitychange", () =>
     diagNoteEvent(
       document.visibilityState === "hidden"
@@ -939,6 +1012,15 @@ try {
         type === "hatch:space-action-auth-refresh-result"
       ) {
         diagNoteEvent("bridge-auth-refresh");
+      } else if (
+        typeof type === "string" &&
+        type.startsWith("hatch:")
+      ) {
+        // an unrecognised host bridge message: journal that
+        // one arrived, never its type string or payload, so
+        // a host notification kind unknown here still shows
+        // in the sequence before a reboot
+        diagNoteEvent("bridge-other");
       }
     },
     { passive: true },
@@ -1401,7 +1483,11 @@ function formatBootDetail(s: ReloadDiagState): string {
   const longTask = s.longTaskSupported
     ? `${s.longTaskCount} max=${Math.round(s.longTaskMaxMs)}ms`
     : "-";
-  return `${UI.reloadDiagBootDetail}: discarded=${flag(s.wasDiscarded)} transfer=${transfer} longtask=${longTask}`;
+  const heap =
+    s.heapMb === null && s.prevHeapMb === null
+      ? "-"
+      : `${s.prevHeapMb ?? "-"}->${s.heapMb ?? "-"}MB max=${s.heapPeakMb ?? "-"}MB`;
+  return `${UI.reloadDiagBootDetail}: discarded=${flag(s.wasDiscarded)} transfer=${transfer} longtask=${longTask} heap=${heap}`;
 }
 
 export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
@@ -1415,7 +1501,7 @@ export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
     formatJournal(s),
     formatLastAlive(s),
     `${UI.reloadDiagRefetch}: config=${f.config} room=${f.room} job=${f.job} history=${f.history} task=${f.task} talk=${f.talk}`,
-    `${UI.reloadDiagRenders}: app=${r.app} diagText=${s.diagTextUpdates} hero=${r.hero} clock=${r.heroClock} bubble=${r.heroBubble} hint=${r.heroHint} side=${r.sideButtons} task=${r.taskCard} hist=${r.historyWindow} appr=${r.approvalWindow} choice=${r.choiceWindow} jobW=${r.jobWatcher} talkW=${r.talkWatcher} light=${r.lightWindow} hdr=${r.lightHeader} all=${r.lightAll} lamp=${r.lightLamp} link=${r.lightLinkRow} real=${r.lightRealLink} sync=${r.lightSync} note=${r.lightNote}`,
+    `${UI.reloadDiagRenders}: app=${r.app} diagText=${s.diagTextUpdates} hero=${r.hero} clock=${r.heroClock} bubble=${r.heroBubble} hint=${r.heroHint} side=${r.sideButtons} task=${r.taskCard} hist=${r.historyWindow} appr=${r.approvalWindow} choice=${r.choiceWindow} jobW=${r.jobWatcher} talkW=${r.talkWatcher} light=${r.lightWindow} hdr=${r.lightHeader} all=${r.lightAll} lamp=${r.lightLamp} link=${r.lightLinkRow} real=${r.lightRealLink} sync=${r.lightSync} note=${r.lightNote} diagWin=${r.diagWindow}`,
     `${UI.reloadDiagQuality}=${s.qualityTier ?? "-"} ${UI.reloadDiagQualityChanged} ${clock(s.qualityChangedAt)} / ${UI.reloadDiagContextLost}=${s.contextLostCount} ${clock(s.contextLostAt)}`,
   ].join("\n");
 }

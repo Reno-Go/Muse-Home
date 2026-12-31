@@ -9,6 +9,7 @@ import {
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type RefObject,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -3118,6 +3119,114 @@ const LightChoiceWindow = memo(function LightChoiceWindow({
   );
 });
 
+/**
+ * Measurement window + toggle chip as a memoised leaf: App
+ * re-renders for speech / clock / job state, and the readout
+ * must not be re-created with it — its text is written by
+ * the 100ms timer straight into the <pre> (diagPreRef), so
+ * this leaf re-renders only when diagOn itself flips. The
+ * render count (diagWin in the readout) proves it on device.
+ */
+const DiagOverlay = memo(function DiagOverlay({
+  diagOn,
+  diagPreRef,
+  diagTapAtRef,
+  onToggleDiag,
+}: {
+  diagOn: boolean;
+  diagPreRef: RefObject<HTMLPreElement | null>;
+  diagTapAtRef: RefObject<number>;
+  onToggleDiag: () => void;
+}) {
+  diagNoteRender("diagWindow");
+  if (!KEYBOARD_DIAG) return null;
+  return (
+    <>
+{/* keyboard diagnostic window: measured values for a
+    screenshot on the real device (see keyboardDiag.ts).
+    Placed from the top of the screen (just under the
+    header / safe area), independent of the toggle chip's
+    position, and stretched the full width inside the
+    left/right safe areas with a 0.5rem margin. It stays
+    in front (z-50) while open — it is the panel the user
+    just asked for — with its own close button on the
+    right, since at this height it can cover the chip
+    underneath (the chip itself stays behind the
+    right-side windows). */}
+{KEYBOARD_DIAG && diagOn && (
+  <div
+    className="fixed z-50 rounded-lg text-white"
+    style={{
+      left: "calc(var(--twsa-safe-area-inset-left, 0px) + 0.5rem)",
+      right: "calc(var(--twsa-safe-area-inset-right, 0px) + 0.5rem)",
+      top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 0.75rem)",
+      background: "rgba(0,0,0,0.55)",
+      pointerEvents: "auto",
+    }}
+    onPointerDown={(e) => {
+      e.stopPropagation();
+      diagTapAtRef.current = Date.now();
+    }}
+  >
+    <pre
+      ref={diagPreRef}
+      aria-hidden
+      className="overflow-y-auto whitespace-pre-wrap break-all px-2 py-1.5 pr-9 font-mono text-[10px] leading-[1.45]"
+      style={{
+        maxHeight:
+          "calc(100lvh - var(--header-height, 0px) - var(--twsa-safe-area-inset-top, 0px) - 7rem)",
+      }}
+    />
+    <button
+      type="button"
+      tabIndex={-1}
+      aria-label={UI.diagCloseAria}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onToggleDiag();
+      }}
+      className="absolute right-1 top-1 flex h-7 w-7 min-h-0 items-center justify-center rounded-full border border-white/40 bg-black/55 text-white"
+    >
+      <X size={14} strokeWidth={1.5} aria-hidden />
+    </button>
+  </div>
+)}
+
+{/* keyboard diagnostic toggle chip: on the left, under the
+    clock and the weather line/button (which end by
+    10.625rem, so 11.5rem keeps a clear gap), aligned with
+    their left edge. It sits behind the windows the
+    right-side buttons open (z-[5]: above the room, below
+    the right column z-10 and the light / approval windows
+    z-30), so an open window is never poked through by the
+    chip. Pointerdown is preventDefaulted so tapping it
+    never blurs the talk input or focuses anything; the
+    readout itself is the fixed panel at the top of the
+    screen (see above). */}
+{KEYBOARD_DIAG && (
+  <button
+    type="button"
+    tabIndex={-1}
+    aria-pressed={diagOn}
+    aria-label={UI.diagToggleAria}
+    onPointerDown={(e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      onToggleDiag();
+    }}
+    className="fixed left-5 z-[5] flex h-[22px] min-h-0 w-10 items-center justify-center rounded-full border border-white/40 bg-black/55 text-[10px] font-light tracking-[0.08em] text-white"
+    style={{
+      top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 11.5rem)",
+    }}
+  >
+    {diagOn ? UI.diagChipOn : UI.diagChipOff}
+  </button>
+)}
+    </>
+  );
+});
+
 export function App() {
   diagNoteRender("app");
   const heroRef = useRef<HeroHandle>(null);
@@ -4150,7 +4259,7 @@ export function App() {
     const id = setInterval(tick, 100);
     return () => clearInterval(id);
   }, [diagOn, pillVisible, liftPx, anchorScreenY, floorScreenY]);
-  const toggleDiag = () => {
+  const toggleDiag = useCallback(() => {
     diagTapAtRef.current = Date.now();
     setDiagOn((prev) => {
       const next = !prev;
@@ -4161,7 +4270,7 @@ export function App() {
       }
       return next;
     });
-  };
+  }, []);
   const speechTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   // character voice: speech-bubble lines read aloud (voice.ts).
   // The toggle choice is remembered on this device; the ref lets
@@ -5540,87 +5649,12 @@ export function App() {
         onToggleLight={toggleLight}
       />
 
-      {/* keyboard diagnostic window: measured values for a
-          screenshot on the real device (see keyboardDiag.ts).
-          Placed from the top of the screen (just under the
-          header / safe area), independent of the toggle chip's
-          position, and stretched the full width inside the
-          left/right safe areas with a 0.5rem margin. It stays
-          in front (z-50) while open — it is the panel the user
-          just asked for — with its own close button on the
-          right, since at this height it can cover the chip
-          underneath (the chip itself stays behind the
-          right-side windows). */}
-      {KEYBOARD_DIAG && diagOn && (
-        <div
-          className="fixed z-50 rounded-lg text-white"
-          style={{
-            left: "calc(var(--twsa-safe-area-inset-left, 0px) + 0.5rem)",
-            right: "calc(var(--twsa-safe-area-inset-right, 0px) + 0.5rem)",
-            top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 0.75rem)",
-            background: "rgba(0,0,0,0.55)",
-            pointerEvents: "auto",
-          }}
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            diagTapAtRef.current = Date.now();
-          }}
-        >
-          <pre
-            ref={diagPreRef}
-            aria-hidden
-            className="overflow-y-auto whitespace-pre-wrap break-all px-2 py-1.5 pr-9 font-mono text-[10px] leading-[1.45]"
-            style={{
-              maxHeight:
-                "calc(100lvh - var(--header-height, 0px) - var(--twsa-safe-area-inset-top, 0px) - 7rem)",
-            }}
-          />
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={UI.diagCloseAria}
-            onPointerDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              toggleDiag();
-            }}
-            className="absolute right-1 top-1 flex h-7 w-7 min-h-0 items-center justify-center rounded-full border border-white/40 bg-black/55 text-white"
-          >
-            <X size={14} strokeWidth={1.5} aria-hidden />
-          </button>
-        </div>
-      )}
-
-      {/* keyboard diagnostic toggle chip: on the left, under the
-          clock and the weather line/button (which end by
-          10.625rem, so 11.5rem keeps a clear gap), aligned with
-          their left edge. It sits behind the windows the
-          right-side buttons open (z-[5]: above the room, below
-          the right column z-10 and the light / approval windows
-          z-30), so an open window is never poked through by the
-          chip. Pointerdown is preventDefaulted so tapping it
-          never blurs the talk input or focuses anything; the
-          readout itself is the fixed panel at the top of the
-          screen (see above). */}
-      {KEYBOARD_DIAG && (
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-pressed={diagOn}
-          aria-label={UI.diagToggleAria}
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            toggleDiag();
-          }}
-          className="fixed left-5 z-[5] flex h-[22px] min-h-0 w-10 items-center justify-center rounded-full border border-white/40 bg-black/55 text-[10px] font-light tracking-[0.08em] text-white"
-          style={{
-            top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 11.5rem)",
-          }}
-        >
-          {diagOn ? UI.diagChipOn : UI.diagChipOff}
-        </button>
-      )}
+      <DiagOverlay
+        diagOn={diagOn}
+        diagPreRef={diagPreRef}
+        diagTapAtRef={diagTapAtRef}
+        onToggleDiag={toggleDiag}
+      />
 
       {/* Top-right column: the task-status card (案B) with the wave
           BGM, voice, chat-history and light toggles under it.
