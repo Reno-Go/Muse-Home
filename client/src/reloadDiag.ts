@@ -56,14 +56,25 @@
 //   visibility change, blur, resize, error, window open/close,
 //   chat send, reply shown, voice start/blocked/end, then
 //   boot — can be read in order with each event's offset from
-//   this boot. Client invalidations (inv-config / inv-job /
-//   inv-task), actual refetches (fetch-config / fetch-room /
-//   fetch-job / fetch-history / fetch-task / fetch-talk) and
-//   watcher sightings of a changed snapshot (talk-update /
-//   job-update) are journalled too: a server-side invalidation
-//   is not directly visible on the client, but it lands here
-//   as the refetch it caused plus the changed snapshot the
-//   watcher then saw, in that order. The measurement window's
+//   this boot. Host bridge notifications are journalled as
+//   they arrive (bridge-inv for a targeted server-side
+//   invalidation, bridge-inv-all when it invalidates every
+//   query, bridge-auth-refresh when an auth-refresh round
+//   trip answers), alongside client invalidations (inv-config
+//   / inv-job / inv-task), actual refetches (fetch-config /
+//   fetch-room / fetch-job / fetch-history / fetch-task /
+//   fetch-talk) and watcher sightings of a changed snapshot
+//   (talk-update / job-update), so a server invalidation, the
+//   refetch it caused, and the changed snapshot the watcher
+//   then saw can be matched in that order. The bridge
+//   listener is passive observation only: it reads the
+//   message type (and, for an invalidation, only whether the
+//   query-key list is empty) and records a fixed code — no
+//   query key, request id, origin action call id, token, or
+//   any other payload value is read into the journal, shown,
+//   or persisted, and the SDK's own listener is untouched
+//   (no preventDefault / stopPropagation). The measurement
+//   window's
 //   own text updates are counted (not journalled — at a 100ms
 //   cadence they would flood the ring) and shown beside the
 //   render counts, so the readout's own footprint is visible
@@ -84,6 +95,79 @@
 //   clock timer — no new polling, no extra render), so the
 //   gap between "the old page was certainly alive" and this
 //   boot bounds when the reboot happened.
+// - boot detail: document.wasDiscarded where the host
+//   exposes it (the browser discarded this document and
+//   later restored it), a coarse navigation-timing summary
+//   (type, and only whether transferSize was zero or not —
+//   never a URL or query string), and longtask count /
+//   longest duration where PerformanceObserver exposes
+//   longtask entries. All three land in the mutable sink
+//   only; the observer callback touches no React state, so
+//   measuring adds no render, no refetch, and no polling.
+//
+// What is known about the host side (checked 2026-12-31;
+// keep the three kinds apart — do not upgrade a guess into
+// a spec):
+// - Officially documented: Meta's help article "How to use
+//   Muse Spaces" covers creating / changing / sharing /
+//   deleting a Space in general terms only; it says nothing
+//   about page reloads, webview recreation, or
+//   invalidateQueries behaviour. The local official docs
+//   (~/docs/spaces.md, ~/docs/artifacts.md) likewise have no
+//   reload specification — only that data persists across
+//   restarts and updates.
+// - Confirmed in the SDK client implementation
+//   (@hatch/space-sdk): a server-side ctx.invalidateQueries
+//   reaches the client as a host postMessage
+//   (query-invalidated) and the SDK only calls React Query's
+//   invalidateQueries in response; there is no
+//   location.reload or other page-reload path in the SDK
+//   client. An empty queryKeys list invalidates every
+//   query. An expired credential is handled by an
+//   auth-refresh postMessage round trip that updates the
+//   viewer assertion and retries — also not a page reload.
+// - Third-party reports (not official, other people's
+//   environments and dates — not evidence that the same
+//   thing happens in this Space): a Zenn article reports
+//   that Space delivery differs by platform (web via blob,
+//   Android over https, macOS/iOS in a hatch-spaces://
+//   custom-scheme webview where e.g. <base> does not take
+//   effect), that the in-app browser reloaded on its own
+//   URL / auto-reloaded in some cases, and that automated
+//   checks only ran over the https delivery, leaving the
+//   in-app webview path to on-device confirmation
+//   (https://zenn.dev/daisuke7/articles/d0cef064a2ea47).
+//   A GitHub Gist spec reports that a Space update, a
+//   reload, or webview recreation after app switching can
+//   rebuild the screen with sessionStorage empty, and
+//   suggests dual localStorage (with expiry) +
+//   sessionStorage persistence for display state
+//   (https://gist.github.com/juner/7bc74d8c73b1c98aca37028a1b85120b).
+//   Reprints of the Spaces spec on Medium/Substack appear
+//   to copy the local official docs, so the docs themselves
+//   are the official source, never the reprints.
+// - Guess, with no official backing: the same-session
+//   reboot is most likely the host (the iOS app's webview /
+//   iframe) recreating or reloading the page, but the host
+//   behaviour is not published, so this cannot be asserted.
+//   The third-party hatch-spaces:// webview report is
+//   material for considering that possibility, not grounds
+//   for asserting it. Nothing official says an
+//   invalidation notification itself causes a reboot
+//   either. The bridge-* journal codes exist to test that
+//   correlation on device, not to presume it.
+//
+// Known limit of this diagnostic: the boot count, journal,
+// operation record, and last-alive all live in
+// sessionStorage. If the host recreates the webview as a
+// new browsing context (the third-party report above says
+// sessionStorage can come back empty), the boot count
+// resets to 1 and the pre-reboot journal is gone, so that
+// reboot reads as an ordinary first boot. Moving to
+// localStorage or dual storage is deliberately not done
+// here (beyond this measurement-only change); it stays a
+// candidate follow-up if a device reboot ever shows boot
+// #1 with no journal behind it.
 
 import { UI } from "./i18n";
 
@@ -158,7 +242,10 @@ export type ReloadDiagEventCode =
   | "inv-job"
   | "inv-task"
   | "talk-update"
-  | "job-update";
+  | "job-update"
+  | "bridge-inv"
+  | "bridge-inv-all"
+  | "bridge-auth-refresh";
 
 const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "boot",
@@ -207,6 +294,9 @@ const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "inv-task",
   "talk-update",
   "job-update",
+  "bridge-inv",
+  "bridge-inv-all",
+  "bridge-auth-refresh",
 ]);
 
 interface JournalEntry {
@@ -229,6 +319,17 @@ interface ReloadDiagState {
   bootAt: number;
   prevBootAt: number | null;
   navType: string;
+  /** document.wasDiscarded at boot; null where not exposed */
+  wasDiscarded: boolean | null;
+  /** navigation transferSize was non-zero; null if unmeasured.
+   *  Coarse on purpose: the byte count itself is not shown. */
+  navTransferred: boolean | null;
+  /** longtask entries observed on this page (mutable sink
+   *  only); longTaskSupported separates "none yet" from
+   *  "the host does not expose longtask entries" */
+  longTaskSupported: boolean;
+  longTaskCount: number;
+  longTaskMaxMs: number;
   /** back/forward-cache restores (pageshow persisted) */
   restores: number;
   lastRestoreAt: number | null;
@@ -301,15 +402,43 @@ function readBoot(now: number): { count: number; prevAt: number | null } {
   }
 }
 
-function navigationType(): string {
+// Coarse boot detail, read once at module load: navigation
+// type, whether anything was transferred for the document
+// (zero vs non-zero only — a cached / restored document
+// reads differently from a fresh fetch, and the byte count
+// itself says nothing more), and document.wasDiscarded
+// where exposed. No URL or query string is ever read.
+function readBootDetail(): {
+  navType: string;
+  wasDiscarded: boolean | null;
+  navTransferred: boolean | null;
+} {
+  let navType = "-";
+  let navTransferred: boolean | null = null;
   try {
     const entry = performance.getEntriesByType("navigation")[0] as
       | PerformanceNavigationTiming
       | undefined;
-    return entry?.type ?? "-";
+    if (entry) {
+      navType = entry.type || "-";
+      navTransferred =
+        typeof entry.transferSize === "number"
+          ? entry.transferSize > 0
+          : null;
+    }
   } catch {
-    return "-";
+    // navigation timing is optional
   }
+  let wasDiscarded: boolean | null = null;
+  try {
+    const value = (
+      document as Document & { wasDiscarded?: unknown }
+    ).wasDiscarded;
+    wasDiscarded = typeof value === "boolean" ? value : null;
+  } catch {
+    // not exposed in this host
+  }
+  return { navType, wasDiscarded, navTransferred };
 }
 
 // The persisted latest-operation record: label + stamps only.
@@ -441,6 +570,7 @@ function persistAlive(): void {
 }
 
 const bootAtMs = Date.now();
+const bootDetail = readBootDetail();
 const boot = readBoot(bootAtMs);
 const restoredOp = readPersistedOp();
 const restoredJournal = readPersistedJournal();
@@ -457,7 +587,12 @@ export const reloadDiag: ReloadDiagState = {
   bootCount: boot.count,
   bootAt: bootAtMs,
   prevBootAt: boot.prevAt,
-  navType: navigationType(),
+  navType: bootDetail.navType,
+  wasDiscarded: bootDetail.wasDiscarded,
+  navTransferred: bootDetail.navTransferred,
+  longTaskSupported: false,
+  longTaskCount: 0,
+  longTaskMaxMs: 0,
   restores: 0,
   lastRestoreAt: null,
   opLabel: restoredOp?.label ?? "-",
@@ -612,6 +747,78 @@ try {
   // Page Lifecycle API, where the host exposes it
   document.addEventListener("freeze", () => diagNoteEvent("freeze"));
   document.addEventListener("resume", () => diagNoteEvent("resume"));
+  // Host bridge notifications, observed passively so a
+  // server-side invalidation can be timed against the
+  // refetch it causes (until now only the fetch-* side was
+  // journalled). Only the message type is matched; for an
+  // invalidation the sole payload fact read is whether the
+  // effective query-key list is empty (the SDK invalidates
+  // every query then, and ignores a message whose list is
+  // not an array — mirrored here so the journal records
+  // what actually took effect). Query keys, request ids,
+  // origin action call ids, tokens, and every other payload
+  // value stay unread: nothing but the fixed code and the
+  // clock time enters the journal. The source check mirrors
+  // the SDK's own (only the framing host, or same-origin
+  // when top-level), and nothing is prevented or stopped,
+  // so the SDK listener behaves exactly as without this.
+  // The auth-refresh request itself is posted to the parent
+  // and is not observable here; its result message arriving
+  // is the observable evidence the round trip happened.
+  window.addEventListener(
+    "message",
+    (event) => {
+      if (window.parent !== window) {
+        if (event.source !== window.parent) return;
+      } else if (event.origin !== window.location.origin) {
+        return;
+      }
+      const data: unknown = event.data;
+      if (typeof data !== "object" || data === null) return;
+      const type = (data as { type?: unknown }).type;
+      if (type === "hatch:space:query-invalidated") {
+        const payload = (data as { payload?: unknown }).payload;
+        const queryKeys =
+          typeof payload === "object" && payload !== null
+            ? (payload as { queryKeys?: unknown }).queryKeys
+            : undefined;
+        if (!Array.isArray(queryKeys)) return;
+        const effective = queryKeys.filter((key) =>
+          Array.isArray(key),
+        ).length;
+        diagNoteEvent(
+          effective === 0 ? "bridge-inv-all" : "bridge-inv",
+        );
+      } else if (
+        type === "hatch:space-action-auth-refresh-result"
+      ) {
+        diagNoteEvent("bridge-auth-refresh");
+      }
+    },
+    { passive: true },
+  );
+  // Long tasks on the main thread, where the host exposes
+  // them: count and longest duration only, into the mutable
+  // sink. A long task just before a reboot (or a burst of
+  // them around a light finish) is a candidate pressure
+  // signal; the callback itself does no rendering, no
+  // fetching, and no journal write, so it cannot add to the
+  // load it measures. Buffered entries cover tasks that ran
+  // before this module loaded.
+  try {
+    const observer = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        reloadDiag.longTaskCount += 1;
+        if (entry.duration > reloadDiag.longTaskMaxMs) {
+          reloadDiag.longTaskMaxMs = entry.duration;
+        }
+      }
+    });
+    observer.observe({ type: "longtask", buffered: true });
+    reloadDiag.longTaskSupported = true;
+  } catch {
+    // longtask entries are not exposed in this host
+  }
 } catch {
   // no window (should not happen in the client bundle)
 }
@@ -624,10 +831,12 @@ export function diagNoteRender(name: ReloadDiagRenderName): void {
 /**
  * Count one actual query fetch (queryFn execution) and
  * journal it under its fixed fetch-* code. A server-side
- * invalidation shows up here as the refetch it caused (the
- * invalidation event itself never reaches client code), and
- * consecutive polls of one query coalesce in the journal, so
- * a 1-second job poll costs one ring slot, not one per poll.
+ * invalidation is journalled on arrival as bridge-inv /
+ * bridge-inv-all (see the bridge listener), so the pair
+ * bridge-inv → fetch-* times the notification against the
+ * refetch it caused; consecutive polls of one query
+ * coalesce in the journal, so a 1-second job poll costs
+ * one ring slot, not one per poll.
  */
 export function diagNoteFetch(name: ReloadDiagFetchName): void {
   reloadDiag.fetches[name] += 1;
@@ -1029,11 +1238,23 @@ function formatLastAlive(s: ReloadDiagState): string {
   return `${UI.reloadDiagLastAlive}: ${UI.reloadDiagPrevAlive} ${prev} / ${clock(s.lastAliveAt)}`;
 }
 
+function formatBootDetail(s: ReloadDiagState): string {
+  const flag = (v: boolean | null) =>
+    v === null ? "-" : v ? "1" : "0";
+  const transfer =
+    s.navTransferred === null ? "-" : s.navTransferred ? ">0" : "0";
+  const longTask = s.longTaskSupported
+    ? `${s.longTaskCount} max=${Math.round(s.longTaskMaxMs)}ms`
+    : "-";
+  return `${UI.reloadDiagBootDetail}: discarded=${flag(s.wasDiscarded)} transfer=${transfer} longtask=${longTask}`;
+}
+
 export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
   const f = s.fetches;
   const r = s.renders;
   return [
     `${UI.reloadDiagTitle}: ${UI.reloadDiagBoot}#${s.bootCount} ${clock(s.bootAt)} nav=${s.navType} ${verdict(s)} ${UI.reloadDiagPrevBoot} ${clock(s.prevBootAt)} restore=${s.restores}${s.lastRestoreAt ? ` ${clock(s.lastRestoreAt)}` : ""}`,
+    formatBootDetail(s),
     `${s.opLabel}: ${UI.reloadDiagOpStart} ${clock(s.opStartAt)} / ${UI.reloadDiagJobStart} ${clock(s.jobStartAt)} / ${UI.reloadDiagApproval} ${clock(s.approvalAt)} / ${UI.reloadDiagFinish} ${clock(s.finishAt)}${s.finishOk === null ? "" : s.finishOk ? " ok" : " ng"}${s.opRestored ? ` (${UI.reloadDiagRestored})` : ""}`,
     bootRelation(s),
     formatJournal(s),

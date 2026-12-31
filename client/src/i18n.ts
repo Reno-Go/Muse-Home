@@ -155,6 +155,7 @@ const ja = {
   reloadDiagJournal: "直近イベント",
   reloadDiagLastAlive: "最終生存",
   reloadDiagPrevAlive: "前回ページ",
+  reloadDiagBootDetail: "起動詳細",
   // running-work card
   taskCheckAria: "メインチャットとサブチャットで実行中の作業を確認する",
   taskTitle: "実行中の作業",
@@ -387,6 +388,7 @@ const en: typeof ja = {
   reloadDiagJournal: "recent events",
   reloadDiagLastAlive: "last alive",
   reloadDiagPrevAlive: "prev page",
+  reloadDiagBootDetail: "boot detail",
   taskCheckAria:
     "Check the work running in the main chat and sub chats",
   taskTitle: "Running work",
