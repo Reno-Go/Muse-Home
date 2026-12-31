@@ -952,8 +952,15 @@ const talkTimingsOut = z.object({
   ttsStartedAt: z.string().nullable(),
   ttsDoneAt: z.string().nullable(),
   // insurance-queue stamps: voice request enqueued (only after
-  // the daemon route failed), first claim, audio write-back;
-  // null when the daemon route produced the audio itself
+  // the daemon route failed) and first claim — both null when
+  // the daemon route produced the audio itself.
+  // voiceCompletedAt is NOT an insurance-only stamp: it is the
+  // audio-settled time on both producing paths (the reply save
+  // on the daemon route, the worker write-back on the
+  // insurance route), kept so voiceReadyToPlaybackMs measures
+  // settled → playback on either path. It must never be read
+  // alone as evidence the insurance queue ran (see
+  // voicePathForRow).
   voiceRequestedAt: z.string().nullable(),
   voiceClaimedAt: z.string().nullable(),
   voiceCompletedAt: z.string().nullable(),
@@ -1015,17 +1022,19 @@ const talkTimingsOut = z.object({
     .nullable(),
   // Which voice path actually produced (or will produce) the
   // audio, derived deterministically from the stored state —
-  // never guessed from spans: "daemon" = the privileged TTS
-  // call at reply save (resident daemon socket, or its HTTP /
-  // wrapper legs) saved the audio, "insurance" = the
-  // authenticated queue's worker wrote it back,
-  // "device-fallback" = generation failed and the client
-  // reads with the device voice, "pending" = insurance queue
-  // still trying, "none" = voice was off, "unmeasured" =
-  // audio exists but its producing leg was not recorded
-  // (older rows / supplied audio). Kept in the diagnostic
-  // readout so a succeeding voice path stays traceable and
-  // is never mistaken for an unused one.
+  // never guessed from spans (voicePathForRow below):
+  // "daemon" = the privileged TTS call at reply save
+  // (resident daemon socket, or its HTTP / wrapper legs)
+  // saved the audio and the row never entered the insurance
+  // queue, "insurance" = the row actually went through the
+  // authenticated queue (enqueued, claimed, and written
+  // back), "device-fallback" = generation failed and the
+  // client reads with the device voice, "pending" = still
+  // generating, "none" = voice was off, "unmeasured" = audio
+  // exists but its producing leg was not recorded (older
+  // rows / supplied audio). Kept in the diagnostic readout
+  // so a succeeding voice path stays traceable and is never
+  // mistaken for an unused one.
   voicePath: z.enum([
     "none",
     "daemon",
@@ -1035,6 +1044,63 @@ const talkTimingsOut = z.object({
     "unmeasured",
   ]),
 });
+
+type VoicePath = z.infer<typeof talkTimingsOut>["voicePath"];
+
+// Which voice path produced the audio, from the stored stamps
+// alone. The judgement that matters is insurance vs daemon,
+// and the evidence for each is disjoint by construction:
+// - insurance: the row was enqueued after a daemon failure
+//   (voiceRequestedAt), a worker claimed it
+//   (voiceClaimedAt), and the write-back completed it
+//   (voiceCompletedAt with voiceState="ready"). All three
+//   must stand; a row that merely entered the queue but was
+//   never claimed/completed is not an insurance success.
+// - daemon: audio is ready, the privileged TTS call ran at
+//   reply save (ttsStartedAt), and the row never entered the
+//   queue (no voiceRequestedAt — enqueueing happens only
+//   when that call produced no audio, so an enqueued row's
+//   audio cannot be the daemon's).
+// voiceCompletedAt alone proves neither: saveTalkReplyOnce
+// stamps it on a daemon success too (it is the audio-settled
+// time voiceReadyToPlaybackMs is measured from, on both
+// paths). Reading it as insurance evidence mislabelled every
+// daemon success as "insurance queue" — measured on device
+// 2026-12-31: a fast-light reply showed insurance with TTS
+// 0.3s, pinned cache hit, worker wait 0.0s and worker
+// generate "—", i.e. a daemon hit with no claim at all.
+// Deriving from the stamps (instead of recording a path at
+// save time) also fixes rows already stored: a daemon row
+// has no enqueue/claim stamps, an insurance row has all
+// three, so both read correctly without a data migration.
+// The success-path record itself (stamps, cache class/status,
+// spans) is kept as stored; only this reading of it changed.
+function voicePathForRow(row: {
+  voiceRequested: boolean;
+  voiceState: "none" | "pending" | "ready" | "failed";
+  voiceRequestedAt: Date | null;
+  voiceClaimedAt: Date | null;
+  voiceCompletedAt: Date | null;
+  ttsStartedAt: Date | null;
+}): VoicePath {
+  if (!row.voiceRequested) return "none";
+  if (
+    row.voiceState === "ready" &&
+    row.voiceRequestedAt &&
+    row.voiceClaimedAt &&
+    row.voiceCompletedAt
+  )
+    return "insurance";
+  if (
+    row.voiceState === "ready" &&
+    row.ttsStartedAt &&
+    !row.voiceRequestedAt
+  )
+    return "daemon";
+  if (row.voiceState === "failed") return "device-fallback";
+  if (row.voiceState === "pending") return "pending";
+  return "unmeasured";
+}
 
 function talkTimings(
   row: TalkRequestRow,
@@ -1099,18 +1165,22 @@ function talkTimings(
     voiceCompletedAt: row.voiceCompletedAt
       ? row.voiceCompletedAt.toISOString()
       : null,
-    // Daemon route: there was no queue to wait in — the
-    // socket request was accepted as it was made — so the
-    // worker wait is definitionally 0 (not an estimate of a
-    // hidden span) and the generation time is the TTS span
-    // above. Insurance route: enqueue → first claim, measured.
+    // Daemon route (never enqueued): there was no queue to
+    // wait in — the socket request was accepted as it was
+    // made — so the worker wait is definitionally 0 (not an
+    // estimate of a hidden span) and the generation time is
+    // the TTS span above. Insurance route: enqueue → first
+    // claim, measured. An enqueued row with no claim yet
+    // shows "—", never 0: it really is still waiting.
     workerWaitMs:
       row.voiceRequestedAt && row.voiceClaimedAt
         ? Math.max(
             0,
             row.voiceClaimedAt.getTime() - row.voiceRequestedAt.getTime(),
           )
-        : row.ttsStartedAt && row.voiceState === "ready"
+        : row.ttsStartedAt &&
+            row.voiceState === "ready" &&
+            !row.voiceRequestedAt
           ? 0
           : null,
     workerGenerateMs:
@@ -1130,6 +1200,11 @@ function talkTimings(
     sendToSaveMs: span(sent, saved),
     saveToPlaybackMs:
       saved === null ? null : span(saved, started),
+    // Settled → playback: voiceCompletedAt is the settled
+    // stamp on both producing paths (daemon save / insurance
+    // write-back — see voicePathForRow), so this span keeps
+    // measuring client detection + audio load either way;
+    // a recorded failure settles at voiceUpdatedAt instead.
     voiceReadyToPlaybackMs: (() => {
       const settled =
         row.voiceCompletedAt?.getTime() ??
@@ -1180,17 +1255,10 @@ function talkTimings(
       row.voiceCacheClass ??
       (row.voiceRequested ? voiceCacheClassForRoute(route) : null),
     voiceCacheStatus: row.voiceCacheStatus ?? null,
-    voicePath: !row.voiceRequested
-      ? ("none" as const)
-      : row.voiceState === "ready" && row.voiceCompletedAt
-        ? ("insurance" as const)
-        : row.voiceState === "ready" && row.ttsStartedAt
-          ? ("daemon" as const)
-          : row.voiceState === "failed"
-            ? ("device-fallback" as const)
-            : row.voiceState === "pending"
-              ? ("pending" as const)
-              : ("unmeasured" as const),
+    // insurance only on enqueue → claim → complete; a daemon
+    // success (settled stamp, no queue stamps) reads daemon,
+    // including on rows stored before this judgement existed
+    voicePath: voicePathForRow(row),
   };
 }
 
@@ -1833,6 +1901,12 @@ async function saveTalkReplyOnce(
       voiceClaimExpiresAt: enqueueVoice ? null : row.voiceClaimExpiresAt,
       voiceClaimId: enqueueVoice ? null : row.voiceClaimId,
       voiceAttempts: enqueueVoice ? 0 : row.voiceAttempts,
+      // audio-settled stamp for the settled → playback span.
+      // Stamped here on a daemon success and by
+      // completeVoiceRequest on an insurance write-back, so
+      // it is not evidence either path ran; the path is read
+      // from the queue stamps (voicePathForRow). Kept on
+      // purpose — deleting it would lose the settled span.
       voiceCompletedAt: audio ? now : row.voiceCompletedAt,
       // measured stage stamps for the timings split; fields this
       // route did not measure stay null (never estimated)
@@ -2727,7 +2801,7 @@ export const Actions = {
 
   getTalkReply: defineAction({
     description:
-      "話しかけへの返答の状態（pending/done/failed）、許可カードが出る可能性のある操作の直前報告が立っているかどうか（awaitingApproval）、完了していれば返答文と一括生成音声（voice.chunks、全体で1件。本線は返答保存時の特権TTS＝常駐デーモン生成で同時保存され、失敗時だけ保険キューの生成待ち voice.state=pending になり、期限を過ぎれば worker-timeout として failed になる）、往復の計測内訳（timings：ルート名（推論直行／高速照明／選択経由／エージェント）と、送信・推論開始／完了またはエージェント起動／返答決定・選択表示／選択待ち／選択→保存・リアルジョブ開始／完了（未完了は未計測）・TTS開始／完了（デーモン経路。ワーカー待ちは0）・保険時の音声依頼保存／ワーカーclaim／音声書き戻し（ワーカー待ち・ワーカー生成の区間含む）・保存完了・音声確定→再生開始・再生開始の各実測、送信→保存・保存→再生開始・合計（音声オフ時は送信→保存）の各区間。音声キャッシュは voiceCacheClass（pinned=定型返答で無制限、transient=通常返答で既定200件上限）と voiceCacheStatus（pinned-hit／pinned-miss／transient-hit／transient-miss／bypass。未報告はnullでTTS時間から推測しない）で区別する。未計測はnullで推測しない）を返す。画面は [\"talkReply\", requestId] クエリを購読し、サーバー側の状態変化（返答保存・音声ready／failed・許可報告開始／取り下げ）でそのキーだけが無効化されて即再取得する（高頻度ポーリングはせず、低頻度の保険再取得だけ）。許可待ち報告（awaitingApprovalAt／serverNow でサーバー時刻基準）が猶予（通常の操作は5秒、awaitingApprovalLight=true の照明操作は15秒）を超えて続いたらメインチャット確認の案内ウィンドウを出す（許可不要で猶予内に終わった操作では出ず、開き直しで猶予はやり直さない）。音声オンの場合は音声が再生開始するまで「…」のみを表示する（音声生成中の案内は出さない）。音声が使えない・失敗した場合は voice.state=failed になり、クライアントが端末の声で読み上げる。所有者専用。",
+      "話しかけへの返答の状態（pending/done/failed）、許可カードが出る可能性のある操作の直前報告が立っているかどうか（awaitingApproval）、完了していれば返答文と一括生成音声（voice.chunks、全体で1件。本線は返答保存時の特権TTS＝常駐デーモン生成で同時保存され、失敗時だけ保険キューの生成待ち voice.state=pending になり、期限を過ぎれば worker-timeout として failed になる）、往復の計測内訳（timings：ルート名（推論直行／高速照明／選択経由／エージェント）と、送信・推論開始／完了またはエージェント起動／返答決定・選択表示／選択待ち／選択→保存・リアルジョブ開始／完了（未完了は未計測）・TTS開始／完了（デーモン経路。ワーカー待ちは0）・保険時の音声依頼保存／ワーカーclaim／音声書き戻し（ワーカー待ち・ワーカー生成の区間含む）・保存完了・音声確定→再生開始・再生開始の各実測、送信→保存・保存→再生開始・合計（音声オフ時は送信→保存）の各区間。音声経路 voicePath は保存状態から決定的に導出し、保険キューは音声依頼保存→claim→書き戻しが全て記録された行だけ、デーモンはTTS記録があり保険キューへ入っていない行だけとする（音声確定時刻はデーモン成功時にも保存されるため、それだけでは保険キューと判定しない。既存行も同じ判定で正しく読める）。音声キャッシュは voiceCacheClass（pinned=定型返答で無制限、transient=通常返答で既定200件上限）と voiceCacheStatus（pinned-hit／pinned-miss／transient-hit／transient-miss／bypass。未報告はnullでTTS時間から推測しない）で区別する。未計測はnullで推測しない）を返す。画面は [\"talkReply\", requestId] クエリを購読し、サーバー側の状態変化（返答保存・音声ready／failed・許可報告開始／取り下げ）でそのキーだけが無効化されて即再取得する（高頻度ポーリングはせず、低頻度の保険再取得だけ）。許可待ち報告（awaitingApprovalAt／serverNow でサーバー時刻基準）が猶予（通常の操作は5秒、awaitingApprovalLight=true の照明操作は15秒）を超えて続いたらメインチャット確認の案内ウィンドウを出す（許可不要で猶予内に終わった操作では出ず、開き直しで猶予はやり直さない）。音声オンの場合は音声が再生開始するまで「…」のみを表示する（音声生成中の案内は出さない）。音声が使えない・失敗した場合は voice.state=failed になり、クライアントが端末の声で読み上げる。所有者専用。",
     request: z.object({ requestId: z.number().int().positive() }),
     response: talkReplyOut,
     async handler(ctx, args): Promise<z.infer<typeof talkReplyOut>> {
@@ -3596,6 +3670,9 @@ export const Actions = {
           // reported cache outcome only; an omitted report
           // leaves whatever was recorded (normally null)
           voiceCacheStatus: args.cacheStatus ?? row.voiceCacheStatus,
+          // settled stamp; together with the enqueue + claim
+          // stamps already on the row this is what makes the
+          // readout call the path insurance (voicePathForRow)
           voiceCompletedAt: now,
           voiceUpdatedAt: now,
         })

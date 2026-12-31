@@ -180,9 +180,18 @@ export const talkRequests = sqliteTable("talk_requests", {
   // token-authenticated worker; it is never sent to the client,
   // shown on screen, logged, or written to git/README.
   // voice_attempts counts claims (bounded, so a repeatedly
-  // dying worker cannot hold the reply behind "…" forever) and
-  // voice_completed_at is when the worker's audio write-back
-  // landed (the generation span is completed − claimed).
+  // dying worker cannot hold the reply behind "…" forever).
+  // voice_completed_at is the audio-settled stamp on BOTH
+  // producing paths — the reply save on a daemon success,
+  // the worker's write-back on the insurance route (where
+  // the generation span is completed − claimed) — kept for
+  // the settled → playback span. It is therefore not
+  // insurance evidence on its own: the diagnostic voice
+  // path is insurance only when requested + claimed +
+  // completed all stand, and daemon when the TTS stamps
+  // stand with no queue entry (voicePathForRow in
+  // actions.ts; reading completed alone mislabelled daemon
+  // successes as insurance on device, 2026-12-31).
   voiceRequestedAt: integer("voice_requested_at", {
     mode: "timestamp_ms",
   }),
@@ -269,8 +278,10 @@ export const talkRequests = sqliteTable("talk_requests", {
   // completed,
   // and voice_started_at above
   // is when playback actually began on the client. On the
-  // daemon route the queue stamps stay null and the TTS
-  // stamps carry the generation span (worker wait = 0).
+  // daemon route the queue stamps (requested/claimed) stay
+  // null and the TTS stamps carry the generation span
+  // (worker wait = 0); voice_completed_at still stands as
+  // the settled stamp (see above).
   spawnedAt: integer("spawned_at", { mode: "timestamp_ms" }),
   // Direct-inference path stage stamps (null on the agent path,
   // and vice versa for spawned_at): inference start/done and the

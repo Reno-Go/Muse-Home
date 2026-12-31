@@ -76,6 +76,7 @@ import {
   diagNoteLightApproval,
   diagNoteLightFinish,
   diagNoteLightJobStart,
+  diagNoteLightLastResult,
   diagNoteLightOpStart,
   diagNoteRender,
   formatReloadDiag,
@@ -144,10 +145,13 @@ interface TalkTimings {
     | "transient-miss"
     | "bypass"
     | null;
-  // which voice path produced the audio (daemon = privileged
-  // TTS at reply save, insurance = queue worker write-back,
-  // device-fallback = generation failed), so a succeeding
-  // path stays traceable in the readout
+  // which voice path produced the audio, judged server-side
+  // from the stored stamps (daemon = privileged TTS at reply
+  // save and never enqueued, insurance = enqueued → claimed
+  // → written back, device-fallback = generation failed;
+  // the settled stamp alone is not insurance evidence — see
+  // voicePathForRow in server/src/actions.ts), so a
+  // succeeding path stays traceable in the readout
   voicePath:
     | "none"
     | "daemon"
@@ -1381,6 +1385,27 @@ const selectChatHistoryStable =
 const selectTaskStatusStable =
   makeStableSelect<Awaited<ReturnType<typeof api.getTaskStatus>>>();
 
+/**
+ * Reload-diagnostic label for a job first seen through the
+ * watcher (kind / circuit only — no names, no ids): used
+ * when this page never noted the operation start, e.g. the
+ * job was already running at boot after a same-session
+ * reboot, so the readout still names what was running.
+ */
+function lightJobDiagLabel(job: {
+  kind: "discover" | "set" | "sync";
+  circuit: RoomLightCircuit | null;
+  auto: boolean;
+}): string {
+  return job.kind === "set"
+    ? `${UI.lightJobTimingSet}:${job.circuit ?? "all"}`
+    : job.kind === "discover"
+      ? UI.lightJobTimingDiscover
+      : job.auto
+        ? UI.lightJobTimingAutoSync
+        : UI.lightJobTimingSync;
+}
+
 /** Seed the job query from a mutation result (no refetch). */
 function seedLightJobPending(
   queryClient: ReturnType<typeof useQueryClient>,
@@ -1470,13 +1495,28 @@ const LightJobWatcher = memo(function LightJobWatcher({
     onPendingChange(data.pending !== null);
     if (data.pending) {
       prevPendingRef.current = data.pending.requestId;
-      // reload-vs-redraw diagnostic stamps (ref sink, no render)
-      diagNoteLightJobStart(data.pending.requestId, data.pending.startedAt);
-      if (data.pending.awaitingApproval) {
+      // reload-vs-redraw diagnostic stamps (ref sink, no
+      // render). The label names the operation only when
+      // this page has no record of it (job already running
+      // at boot after a reboot); a restored record for this
+      // job is adopted with its operation start intact.
+      diagNoteLightJobStart(
+        data.pending.requestId,
+        data.pending.startedAt,
+        lightJobDiagLabel(data.pending),
+      );
+      // the report stamp is recorded for the diagnostic even
+      // after the agent cleared it (awaitingApprovalAt stays
+      // on the row): a reboot between report and clear must
+      // not lose when the report happened. The guidance
+      // window itself still follows awaitingApproval alone.
+      if (data.pending.awaitingApprovalAt) {
         diagNoteLightApproval(
           data.pending.requestId,
           data.pending.awaitingApprovalAt,
         );
+      }
+      if (data.pending.awaitingApproval) {
         onApproval(data.pending, data.serverNow);
       } else {
         // no report standing (not reported yet, or the agent
@@ -1488,7 +1528,30 @@ const LightJobWatcher = memo(function LightJobWatcher({
       return;
     }
     const finishedId = prevPendingRef.current;
-    if (finishedId === null) return;
+    if (finishedId === null) {
+      // Nothing was pending on this page, yet a finished job
+      // exists: either the page rebooted around its finish
+      // (the operation record restored from sessionStorage
+      // may still lack the finish, which only the server
+      // saw) or this boot's first fetch already found it
+      // done. Feed the server stamps to the reload
+      // diagnostic so the boot can be placed against the
+      // operation; it fills/backfills only, never clobbers
+      // a newer recorded operation, and the finished-job
+      // reactions below (note, room follow) deliberately do
+      // not replay for a job this page never watched.
+      if (data.lastResult) {
+        diagNoteLightLastResult({
+          requestId: data.lastResult.requestId,
+          label: lightJobDiagLabel(data.lastResult),
+          startedAtIso: data.lastResult.startedAt,
+          approvalAtIso: data.lastResult.approvalReportedAt,
+          finishedAtIso: data.lastResult.finishedAt ?? data.lastResult.at,
+          ok: data.lastResult.ok,
+        });
+      }
+      return;
+    }
     prevPendingRef.current = null;
     onApprovalDone(finishedId);
     if (data.lastResult && data.lastResult.requestId === finishedId) {

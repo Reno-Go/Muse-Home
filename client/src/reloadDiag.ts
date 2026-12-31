@@ -8,9 +8,11 @@
 // and App's diagnostic timer formats it into the readout only
 // while the measurement window is open, so measuring cannot
 // itself cause a re-render or a refetch. Nothing personal is
-// recorded: no names, no accessory ids, no location — only
-// counts, clock times, the job kind/circuit, and the WebGL
-// quality tier.
+// recorded: no names, no accessory ids, no location, and no
+// request id is shown or persisted — only counts, clock
+// times, the job kind/circuit label, and the WebGL quality
+// tier. (A job id is held in memory only, to dedupe stamps
+// for one job; it never reaches the readout or storage.)
 //
 // How to read it after a light operation that felt like a
 // reload:
@@ -20,6 +22,23 @@
 //   back/forward-cache return, not a fresh load.
 // - op start → job start → approval report → finished: where
 //   the operation spent its time, on the same clock line.
+// - boot relation: where this boot sits against that
+//   operation — before it, during it (started, not yet
+//   finished at boot), or after its finish — with the
+//   differences in seconds, so "the page re-read itself
+//   around the operation" is a measured statement, not a
+//   feeling. The latest operation record is kept in
+//   sessionStorage (label + stamps only) and restored on the
+//   next boot of the same session: measured on device
+//   2026-12-31, the page rebooted in the same session just
+//   after a chat light job finished (boot #8 seconds after
+//   the finish, nav=navigate, restore=0), and with the
+//   record only in memory every operation time was lost, so
+//   the reboot could be seen but not placed against the
+//   operation. If the finish itself was never seen on this
+//   page (reboot before the job watcher polled it), the
+//   server's last-result stamps fill it in
+//   (diagNoteLightLastResult) instead of leaving it blank.
 // - refetch counts: how many times each split query actually
 //   fetched (queryFn executions; shared observers dedupe).
 // - render counts: App / Hero / light window and its sections.
@@ -64,7 +83,7 @@ interface ReloadDiagState {
   // latest light operation (button / chat / discovery / sync):
   // client tap, server job start, approval report, finish.
   // requestId is kept only to dedupe stamps for one job and is
-  // never shown.
+  // never shown or persisted (see the header note).
   opLabel: string;
   opStartAt: number | null;
   jobRequestId: number | null;
@@ -72,6 +91,11 @@ interface ReloadDiagState {
   approvalAt: number | null;
   finishAt: number | null;
   finishOk: boolean | null;
+  // the operation record above was restored from
+  // sessionStorage at this boot (recorded before a reboot),
+  // not noted on this page yet; cleared when a new operation
+  // or a different job replaces it
+  opRestored: boolean;
   fetches: Record<ReloadDiagFetchName, number>;
   renders: Record<ReloadDiagRenderName, number>;
   qualityTier: number | null;
@@ -83,6 +107,7 @@ interface ReloadDiagState {
 
 const BOOT_COUNT_KEY = "home-boot-count";
 const BOOT_AT_KEY = "home-boot-at";
+const OP_KEY = "home-reload-diag-op";
 
 function readBoot(): { count: number; prevAt: number | null } {
   try {
@@ -113,7 +138,74 @@ function navigationType(): string {
   }
 }
 
+// The persisted latest-operation record: label + stamps only.
+// Deliberately no request id (not shown, not stored — the
+// restored record is matched back to a job by its stamps,
+// see diagNoteLightJobStart / diagNoteLightLastResult), no
+// names, no accessory ids, no location.
+interface PersistedOp {
+  label: string;
+  opStartAt: number | null;
+  jobStartAt: number | null;
+  approvalAt: number | null;
+  finishAt: number | null;
+  finishOk: boolean | null;
+}
+
+const stampOrNull = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+
+function readPersistedOp(): PersistedOp | null {
+  try {
+    const raw = sessionStorage.getItem(OP_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedOp>;
+    const op: PersistedOp = {
+      label:
+        typeof parsed.label === "string" && parsed.label
+          ? parsed.label.slice(0, 60)
+          : "-",
+      opStartAt: stampOrNull(parsed.opStartAt),
+      jobStartAt: stampOrNull(parsed.jobStartAt),
+      approvalAt: stampOrNull(parsed.approvalAt),
+      finishAt: stampOrNull(parsed.finishAt),
+      finishOk:
+        parsed.finishOk === true || parsed.finishOk === false
+          ? parsed.finishOk
+          : null,
+    };
+    // an all-empty record restores nothing
+    if (
+      op.opStartAt === null &&
+      op.jobStartAt === null &&
+      op.approvalAt === null &&
+      op.finishAt === null
+    )
+      return null;
+    return op;
+  } catch {
+    return null;
+  }
+}
+
+function persistOp(): void {
+  try {
+    const op: PersistedOp = {
+      label: reloadDiag.opLabel,
+      opStartAt: reloadDiag.opStartAt,
+      jobStartAt: reloadDiag.jobStartAt,
+      approvalAt: reloadDiag.approvalAt,
+      finishAt: reloadDiag.finishAt,
+      finishOk: reloadDiag.finishOk,
+    };
+    sessionStorage.setItem(OP_KEY, JSON.stringify(op));
+  } catch {
+    // storage is optional; the in-memory record still reports
+  }
+}
+
 const boot = readBoot();
+const restoredOp = readPersistedOp();
 
 export const reloadDiag: ReloadDiagState = {
   bootCount: boot.count,
@@ -122,13 +214,14 @@ export const reloadDiag: ReloadDiagState = {
   navType: navigationType(),
   restores: 0,
   lastRestoreAt: null,
-  opLabel: "-",
-  opStartAt: null,
+  opLabel: restoredOp?.label ?? "-",
+  opStartAt: restoredOp?.opStartAt ?? null,
   jobRequestId: null,
-  jobStartAt: null,
-  approvalAt: null,
-  finishAt: null,
-  finishOk: null,
+  jobStartAt: restoredOp?.jobStartAt ?? null,
+  approvalAt: restoredOp?.approvalAt ?? null,
+  finishAt: restoredOp?.finishAt ?? null,
+  finishOk: restoredOp?.finishOk ?? null,
+  opRestored: restoredOp !== null,
   fetches: { config: 0, room: 0, job: 0, history: 0, task: 0, talk: 0 },
   renders: {
     app: 0,
@@ -175,7 +268,9 @@ export function diagNoteFetch(name: ReloadDiagFetchName): void {
 /**
  * A light operation started on this device (lamp / all toggle,
  * discovery, manual sync, chat pick). Resets the job stamps so
- * the line always describes the latest operation.
+ * the line always describes the latest operation, and
+ * persists the record so a reboot during/just after the
+ * operation does not lose it.
  */
 export function diagNoteLightOpStart(label: string): void {
   reloadDiag.opLabel = label;
@@ -185,26 +280,97 @@ export function diagNoteLightOpStart(label: string): void {
   reloadDiag.approvalAt = null;
   reloadDiag.finishAt = null;
   reloadDiag.finishOk = null;
+  reloadDiag.opRestored = false;
+  persistOp();
 }
+
+const parseStamp = (iso: string | null): number | null => {
+  const at = iso ? Date.parse(iso) : Number.NaN;
+  return Number.isFinite(at) ? at : null;
+};
+
+// How close a server job-start stamp must be to the recorded
+// job start to be read as the same job when no id is held
+// (a restored record, whose id is deliberately not stored).
+// The recorded stamp is either the server stamp itself
+// (watcher poll, exact) or the client time a mutation result
+// seeded it (normally within a second or two of the server
+// creating the job); 15s covers a slow round trip without
+// reaching the next operation — a second job cannot start
+// while this one is unfinished (the server answers busy),
+// so an unfinished record this close can only be this job.
+const SAME_JOB_MS = 15_000;
+
+const hasOpRecord = (): boolean =>
+  reloadDiag.opStartAt !== null ||
+  reloadDiag.jobStartAt !== null ||
+  reloadDiag.approvalAt !== null ||
+  reloadDiag.finishAt !== null;
 
 /**
  * A real-light job exists (seeded from a mutation result or
  * first seen pending). The server start stamp wins over the
- * client sighting time when both arrive.
+ * client sighting time when both arrive. `label` (kind /
+ * circuit, from the watcher) names the operation only when
+ * this page has no operation record for it — e.g. the job
+ * was already running at boot after a reboot, or a chat job
+ * the watcher saw before the reply outcome landed; an
+ * operation noted on this page keeps its own label/start.
+ * A restored unfinished record whose job start matches is
+ * adopted as-is (operation start and approval report kept),
+ * so the reboot stays placed against the same operation.
  */
 export function diagNoteLightJobStart(
   requestId: number,
   startedAtIso: string | null,
+  label?: string,
 ): void {
-  if (reloadDiag.jobRequestId !== requestId) {
-    reloadDiag.jobRequestId = requestId;
-    reloadDiag.approvalAt = null;
-    reloadDiag.finishAt = null;
-    reloadDiag.finishOk = null;
-    reloadDiag.jobStartAt = Date.now();
+  const serverAt = parseStamp(startedAtIso);
+  if (reloadDiag.jobRequestId === requestId) {
+    if (serverAt !== null && reloadDiag.jobStartAt !== serverAt) {
+      reloadDiag.jobStartAt = serverAt;
+      persistOp();
+    }
+    return;
   }
-  const serverAt = startedAtIso ? Date.parse(startedAtIso) : Number.NaN;
-  if (Number.isFinite(serverAt)) reloadDiag.jobStartAt = serverAt;
+  const sameRestoredJob =
+    reloadDiag.jobRequestId === null &&
+    reloadDiag.finishAt === null &&
+    reloadDiag.jobStartAt !== null &&
+    serverAt !== null &&
+    Math.abs(serverAt - reloadDiag.jobStartAt) <= SAME_JOB_MS;
+  if (sameRestoredJob) {
+    reloadDiag.jobRequestId = requestId;
+    reloadDiag.jobStartAt = serverAt;
+    persistOp();
+    return;
+  }
+  // A different job than the recorded one. If the recorded
+  // operation already finished and this job started after
+  // that finish, it is a new operation this page did not
+  // note a start for (watcher-first sighting): its own
+  // start is unknown, never borrowed from the previous
+  // operation. Otherwise (the operation was noted on this
+  // page and this is its job, or a job superseding an
+  // unfinished one) the operation label/start stand and
+  // only the job stamps reset, as before.
+  const newOpAfterFinish =
+    reloadDiag.finishAt !== null &&
+    serverAt !== null &&
+    serverAt > reloadDiag.finishAt;
+  if (newOpAfterFinish) {
+    reloadDiag.opLabel = label ?? "-";
+    reloadDiag.opStartAt = null;
+    reloadDiag.opRestored = false;
+  } else if (!hasOpRecord() && label) {
+    reloadDiag.opLabel = label;
+  }
+  reloadDiag.jobRequestId = requestId;
+  reloadDiag.approvalAt = null;
+  reloadDiag.finishAt = null;
+  reloadDiag.finishOk = null;
+  reloadDiag.jobStartAt = serverAt ?? Date.now();
+  persistOp();
 }
 
 /** The agent reported that a permission card may be waiting. */
@@ -212,12 +378,19 @@ export function diagNoteLightApproval(
   requestId: number,
   reportedAtIso: string | null,
 ): void {
-  if (reloadDiag.jobRequestId !== requestId) {
+  if (
+    reloadDiag.jobRequestId !== null &&
+    reloadDiag.jobRequestId !== requestId
+  ) {
     diagNoteLightJobStart(requestId, null);
+  } else if (reloadDiag.jobRequestId === null) {
+    // first sighting on this page (e.g. restored record):
+    // adopt the job without wiping the recorded stamps
+    reloadDiag.jobRequestId = requestId;
   }
   if (reloadDiag.approvalAt !== null) return;
-  const serverAt = reportedAtIso ? Date.parse(reportedAtIso) : Number.NaN;
-  reloadDiag.approvalAt = Number.isFinite(serverAt) ? serverAt : Date.now();
+  reloadDiag.approvalAt = parseStamp(reportedAtIso) ?? Date.now();
+  persistOp();
 }
 
 /** The job's final result landed. */
@@ -226,13 +399,127 @@ export function diagNoteLightFinish(
   finishedAtIso: string | null,
   ok: boolean | null,
 ): void {
-  if (reloadDiag.jobRequestId !== requestId) {
+  if (
+    reloadDiag.jobRequestId !== null &&
+    reloadDiag.jobRequestId !== requestId
+  ) {
     diagNoteLightJobStart(requestId, null);
+  } else if (reloadDiag.jobRequestId === null) {
+    reloadDiag.jobRequestId = requestId;
   }
   if (reloadDiag.finishAt !== null) return;
-  const serverAt = finishedAtIso ? Date.parse(finishedAtIso) : Number.NaN;
-  reloadDiag.finishAt = Number.isFinite(serverAt) ? serverAt : Date.now();
+  reloadDiag.finishAt = parseStamp(finishedAtIso) ?? Date.now();
   reloadDiag.finishOk = ok;
+  persistOp();
+}
+
+// How stale a server last-result may be and still backfill an
+// empty operation record at boot. The point is a reboot
+// around the operation (finish just before this boot, or a
+// job that finished after boot before the watcher ever saw
+// it pending); a result from long before the boot is not
+// this boot's story and must not pose as the latest
+// operation. Ten minutes either side of the boot covers the
+// measured case (seconds) with room for a slow approval.
+const LAST_RESULT_FRESH_MS = 10 * 60 * 1000;
+
+/**
+ * The server's last finished job, seen with nothing pending
+ * (the watcher's first fetch after a boot, or a finish the
+ * watcher never saw pending because the page rebooted in
+ * between). Fills in what this page missed, never overwrites
+ * a newer/different recorded operation:
+ * - the recorded job (matched by id, or by stamps for a
+ *   restored record): approval/finish stamps fill in if
+ *   missing — this is the reboot-after-finish case, where
+ *   the operation start/report survived in sessionStorage
+ *   but the finish was only ever on the server;
+ * - no operation record at all: backfill job/approval/
+ *   finish from the server stamps (operation start stays
+ *   unknown — it was a client tap nobody recorded), but
+ *   only when the result is fresh against this boot;
+ * - anything else (an older job behind a newer recorded
+ *   operation): ignored.
+ */
+export function diagNoteLightLastResult(args: {
+  requestId: number;
+  label: string;
+  startedAtIso: string | null;
+  approvalAtIso: string | null;
+  finishedAtIso: string | null;
+  ok: boolean | null;
+}): void {
+  const jobStartAt = parseStamp(args.startedAtIso);
+  const approvalAt = parseStamp(args.approvalAtIso);
+  const finishAt = parseStamp(args.finishedAtIso);
+  if (finishAt === null && jobStartAt === null) return;
+  const fillMissing = () => {
+    let changed = false;
+    if (reloadDiag.jobStartAt === null && jobStartAt !== null) {
+      reloadDiag.jobStartAt = jobStartAt;
+      changed = true;
+    }
+    if (reloadDiag.approvalAt === null && approvalAt !== null) {
+      reloadDiag.approvalAt = approvalAt;
+      changed = true;
+    }
+    if (reloadDiag.finishAt === null && finishAt !== null) {
+      reloadDiag.finishAt = finishAt;
+      reloadDiag.finishOk = args.ok;
+      changed = true;
+    }
+    if (changed) persistOp();
+  };
+  if (reloadDiag.jobRequestId === args.requestId) {
+    fillMissing();
+    return;
+  }
+  if (hasOpRecord()) {
+    // restored (or noted) record with no id held: same job
+    // when the stamps line up — job start within the seed
+    // tolerance, or an identical approval report, or (job
+    // start never recorded, e.g. reboot between the tap and
+    // the mutation returning) a finish after the operation
+    // start with the job started no earlier than the tap
+    // minus a minute of chat-route head start (the job
+    // starts on the server before the reply outcome notes
+    // the operation; measured seconds). Anything else is a
+    // different, older job and must not clobber the record.
+    const sameJob =
+      reloadDiag.jobRequestId === null &&
+      ((reloadDiag.jobStartAt !== null &&
+        jobStartAt !== null &&
+        Math.abs(jobStartAt - reloadDiag.jobStartAt) <= SAME_JOB_MS) ||
+        (reloadDiag.approvalAt !== null &&
+          approvalAt !== null &&
+          approvalAt === reloadDiag.approvalAt) ||
+        (reloadDiag.jobStartAt === null &&
+          reloadDiag.opStartAt !== null &&
+          jobStartAt !== null &&
+          finishAt !== null &&
+          finishAt >= reloadDiag.opStartAt &&
+          jobStartAt >= reloadDiag.opStartAt - 60_000 &&
+          jobStartAt <= finishAt));
+    if (!sameJob) return;
+    reloadDiag.jobRequestId = args.requestId;
+    fillMissing();
+    return;
+  }
+  const freshAt = finishAt ?? jobStartAt;
+  if (
+    freshAt === null ||
+    freshAt < reloadDiag.bootAt - LAST_RESULT_FRESH_MS
+  )
+    return;
+  reloadDiag.opLabel = args.label;
+  reloadDiag.opStartAt = null;
+  reloadDiag.jobRequestId = args.requestId;
+  reloadDiag.jobStartAt = jobStartAt;
+  reloadDiag.approvalAt = approvalAt;
+  reloadDiag.finishAt = finishAt;
+  reloadDiag.finishOk = args.ok;
+  reloadDiag.opRestored = false;
+  persistOp();
 }
 
 /** WebGL quality tier (initial tier included; changes stamped). */
@@ -267,12 +554,56 @@ function verdict(s: ReloadDiagState): string {
   return UI.reloadDiagVerdictNavigate;
 }
 
+// Where this boot sits against the latest operation, with
+// the differences. The operation reference is the earliest
+// known start (a chat job can start on the server before
+// the client notes the operation from the reply), so a boot
+// between job start and operation note still reads as
+// during the operation, never as before it.
+function bootRelation(s: ReloadDiagState): string {
+  const starts = [s.opStartAt, s.jobStartAt].filter(
+    (v): v is number => v !== null,
+  );
+  const opAt = starts.length ? Math.min(...starts) : null;
+  if (opAt === null && s.finishAt === null)
+    return `${UI.reloadDiagRelation}: ${UI.reloadDiagNoOp}`;
+  const sec = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+  if (s.finishAt !== null && s.bootAt > s.finishAt) {
+    const parts = [
+      `${UI.reloadDiagFinishToBoot} +${sec(s.bootAt - s.finishAt)}`,
+    ];
+    if (opAt !== null)
+      parts.push(`${UI.reloadDiagOpToBoot} +${sec(s.bootAt - opAt)}`);
+    return `${UI.reloadDiagRelation}: ${UI.reloadDiagAfterFinish} (${parts.join(" / ")})`;
+  }
+  if (opAt !== null && s.bootAt >= opAt) {
+    const parts = [
+      `${UI.reloadDiagOpToBoot} +${sec(s.bootAt - opAt)}`,
+      s.finishAt !== null
+        ? `${UI.reloadDiagBootToFinish} +${sec(s.finishAt - s.bootAt)}`
+        : UI.reloadDiagUnfinished,
+    ];
+    return `${UI.reloadDiagRelation}: ${UI.reloadDiagDuringOp} (${parts.join(" / ")})`;
+  }
+  // boot before the operation (the ordinary case: this page
+  // started, then the operation ran on it)
+  const parts: string[] = [];
+  if (opAt !== null)
+    parts.push(`${UI.reloadDiagBootToOp} +${sec(opAt - s.bootAt)}`);
+  if (s.finishAt !== null)
+    parts.push(
+      `${UI.reloadDiagBootToFinish} +${sec(s.finishAt - s.bootAt)}`,
+    );
+  return `${UI.reloadDiagRelation}: ${UI.reloadDiagBeforeOp} (${parts.join(" / ")})`;
+}
+
 export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
   const f = s.fetches;
   const r = s.renders;
   return [
     `${UI.reloadDiagTitle}: ${UI.reloadDiagBoot}#${s.bootCount} ${clock(s.bootAt)} nav=${s.navType} ${verdict(s)} ${UI.reloadDiagPrevBoot} ${clock(s.prevBootAt)} restore=${s.restores}${s.lastRestoreAt ? ` ${clock(s.lastRestoreAt)}` : ""}`,
-    `${s.opLabel}: ${UI.reloadDiagOpStart} ${clock(s.opStartAt)} / ${UI.reloadDiagJobStart} ${clock(s.jobStartAt)} / ${UI.reloadDiagApproval} ${clock(s.approvalAt)} / ${UI.reloadDiagFinish} ${clock(s.finishAt)}${s.finishOk === null ? "" : s.finishOk ? " ok" : " ng"}`,
+    `${s.opLabel}: ${UI.reloadDiagOpStart} ${clock(s.opStartAt)} / ${UI.reloadDiagJobStart} ${clock(s.jobStartAt)} / ${UI.reloadDiagApproval} ${clock(s.approvalAt)} / ${UI.reloadDiagFinish} ${clock(s.finishAt)}${s.finishOk === null ? "" : s.finishOk ? " ok" : " ng"}${s.opRestored ? ` (${UI.reloadDiagRestored})` : ""}`,
+    bootRelation(s),
     `${UI.reloadDiagRefetch}: config=${f.config} room=${f.room} job=${f.job} history=${f.history} task=${f.task} talk=${f.talk}`,
     `${UI.reloadDiagRenders}: app=${r.app} hero=${r.hero} light=${r.lightWindow} hdr=${r.lightHeader} all=${r.lightAll} lamp=${r.lightLamp} link=${r.lightLinkRow} real=${r.lightRealLink} sync=${r.lightSync} note=${r.lightNote}`,
     `${UI.reloadDiagQuality}=${s.qualityTier ?? "-"} ${UI.reloadDiagQualityChanged} ${clock(s.qualityChangedAt)} / ${UI.reloadDiagContextLost}=${s.contextLostCount} ${clock(s.contextLostAt)}`,
