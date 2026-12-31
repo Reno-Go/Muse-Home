@@ -67,7 +67,7 @@
 //   arrived, so a host notification kind this diagnostic does
 //   not know about still shows in the pre-reboot sequence),
 //   alongside client
-//   invalidations (inv-config / inv-job / inv-task), actual
+//   invalidations (inv-config / inv-job / inv-task / inv-room), actual
 //   refetches (fetch-config / fetch-room / fetch-job /
 //   fetch-history / fetch-task / fetch-talk) and watcher
 //   sightings of a changed snapshot (talk-update /
@@ -378,6 +378,7 @@ export type ReloadDiagEventCode =
   | "inv-config"
   | "inv-job"
   | "inv-task"
+  | "inv-room"
   | "talk-update"
   | "job-update"
   | "bridge-inv"
@@ -401,7 +402,27 @@ export type ReloadDiagEventCode =
   | "exp-b-off"
   | "exp-b-hold"
   | "exp-c-on"
-  | "exp-c-off";
+  | "exp-c-off"
+  // manual three-way restart-isolation experiments (diag
+  // window buttons only, owner-pressed, never automatic;
+  // distinct from the exp-b/exp-c toggles above): A =
+  // foreground invalidation only, B = minimal background
+  // agent callback under none/min/current invalidation
+  // (start code, then the save-observed code), C =
+  // foreground DB write + current keys, no agent. Fixed
+  // codes + condition only; no ids or text. Experiment B
+  // deliberately stays out of the agent-lifecycle records
+  // so it never mixes with real light/chat/task runs.
+  | "exp-a-lights"
+  | "exp-a-chat-lights"
+  | "exp-a-task"
+  | "exp-b-none"
+  | "exp-b-min"
+  | "exp-b-current"
+  | "exp-b-save-none"
+  | "exp-b-save-min"
+  | "exp-b-save-current"
+  | "exp-c-save";
 
 const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "boot",
@@ -449,6 +470,7 @@ const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "inv-config",
   "inv-job",
   "inv-task",
+  "inv-room",
   "talk-update",
   "job-update",
   "bridge-inv",
@@ -467,6 +489,16 @@ const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "exp-b-hold",
   "exp-c-on",
   "exp-c-off",
+  "exp-a-lights",
+  "exp-a-chat-lights",
+  "exp-a-task",
+  "exp-b-none",
+  "exp-b-min",
+  "exp-b-current",
+  "exp-b-save-none",
+  "exp-b-save-min",
+  "exp-b-save-current",
+  "exp-c-save",
 ]);
 
 // Query-key first elements a bridge-inv entry may name: the
@@ -1387,13 +1419,17 @@ export function diagNoteFetch(name: ReloadDiagFetchName): void {
 
 /**
  * A client-side query invalidation, by domain only (config /
- * job / task — the only keys client code invalidates; the
- * request id inside a talkReply key is never recorded).
+ * job / task / room — the only keys client code invalidates;
+ * the request id inside a talkReply key is never recorded).
+ * inv-room / inv-config at a light-job finish are the local
+ * completion refreshes that replaced the server bridge
+ * invalidation, so the journal separates them from
+ * bridge-inv.
  * Journalled before the refetch it triggers, so the pair
  * reads inv-* → fetch-* in the sequence.
  */
 export function diagNoteInvalidate(
-  name: "config" | "job" | "task",
+  name: "config" | "job" | "task" | "room",
 ): void {
   diagNoteEvent(`inv-${name}` as ReloadDiagEventCode);
 }

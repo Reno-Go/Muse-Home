@@ -1675,12 +1675,23 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
  * Work running in the main chat / sub chats, right-aligned in
  * the card at the top of the right column. There is no API for
  * it, so the user's agent checks and saves a snapshot (see
- * actions.ts). Token use is bounded: an automatic check only
- * when the snapshot is over 10 minutes old (the server enforces
- * a 5-minute minimum interval between checks), tapping the card
- * checks manually, and while a check runs the client only
- * re-reads the saved snapshot. Hidden for non-owners, whose
- * getTaskStatus returns available=false.
+ * actions.ts). The check is manual only: tapping the card
+ * starts it (the server enforces a 5-minute minimum interval
+ * between checks), and while a check runs the client only
+ * re-reads the saved snapshot every 4 seconds — that poll is
+ * also how the completion is picked up, since saveTaskStatus
+ * no longer sends a server invalidation (the result can
+ * appear up to one poll interval after the save). There is
+ * deliberately no automatic check on open, however stale the
+ * snapshot is: opening the page used to spawn a background
+ * agent for this non-essential snapshot, and device restarts
+ * cluster after background-agent completion saves (unproven
+ * either way — an experiment in measures 1+2 scope, not a
+ * claimed root fix; see invalidateKeys in actions.ts). The
+ * card shows the saved snapshot with its as-of time and the
+ * existing tap-to-update wording, so the manual-only
+ * behaviour reads from the card itself. Hidden for
+ * non-owners, whose getTaskStatus returns available=false.
  */
 const TaskStatusCard = memo(function TaskStatusCard() {
   diagNoteRender("taskCard");
@@ -1698,9 +1709,10 @@ const TaskStatusCard = memo(function TaskStatusCard() {
     // without this the SDK mutation cache marks *every* query
     // stale on success, so the next window to mount refetched
     // unrelated domains (config/history/room) — a refetch wave
-    // with nothing to do with the task card, landing e.g.
-    // right after the automatic check on open, beside the
-    // automatic light sync
+    // with nothing to do with the task card. This local
+    // invalidation is also the only one for the check start:
+    // requestTaskStatus sends no server invalidation any
+    // more (it duplicated this one)
     meta: { skipAutoInvalidate: true },
     mutationFn: () => api.requestTaskStatus({ lang: LANG }),
     onSuccess: (result) => {
@@ -1723,20 +1735,6 @@ const TaskStatusCard = memo(function TaskStatusCard() {
       state: data.state,
       updatedAtIso: data.updatedAt,
     });
-  }, [taskStatus.data]);
-  const autoCheckedRef = useRef(false);
-  useEffect(() => {
-    const data = taskStatus.data;
-    if (!data?.available || autoCheckedRef.current) return;
-    if (data.state === "checking") return;
-    const staleMs = data.updatedAt
-      ? Date.now() - new Date(data.updatedAt).getTime()
-      : Number.POSITIVE_INFINITY;
-    if (staleMs > 10 * 60 * 1000) {
-      autoCheckedRef.current = true;
-      requestTaskCheck.mutate();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [taskStatus.data]);
   if (!taskStatus.data?.available) return null;
   return (
@@ -3176,6 +3174,70 @@ const DiagOverlay = memo(function DiagOverlay({
   onToggleExperiment: (which: "b" | "c") => void;
 }) {
   diagNoteRender("diagWindow");
+  // Manual three-way restart-isolation experiments (diag
+  // window only, owner-pressed, never automatic; distinct
+  // from the toggle experiments B/C above — see
+  // runDiagExperimentA in actions.ts for the reading).
+  // State lives in this leaf so App never re-renders for it.
+  const [isoStatus, setIsoStatus] = useState("");
+  const isoQueryClient = useQueryClient();
+  const isoB = useQuery({
+    queryKey: ["diagExperiment"],
+    queryFn: () => api.getDiagExperiment({}),
+    enabled: KEYBOARD_DIAG && diagOn,
+    refetchInterval: (query) =>
+      query.state.data?.state === "pending" ? 2000 : false,
+    notifyOnChangeProps: ["data"],
+  });
+  const isoBRunning = isoB.data?.state === "pending";
+  const isoBPrevStateRef = useRef<string | null>(null);
+  useEffect(() => {
+    const state = isoB.data?.state;
+    const condition = isoB.data?.condition;
+    if (!state) return;
+    if (
+      isoBPrevStateRef.current === "pending" &&
+      state === "done" &&
+      condition
+    ) {
+      diagNoteEvent(`exp-b-save-${condition}` as const);
+      setIsoStatus(UI.diagIsoDone);
+    }
+    isoBPrevStateRef.current = state;
+  }, [isoB.data]);
+  const [isoBusy, setIsoBusy] = useState(false);
+  const isoBusyRef = useRef(false);
+  const runIso = async (
+    code:
+      | "exp-a-lights"
+      | "exp-a-chat-lights"
+      | "exp-a-task"
+      | "exp-b-none"
+      | "exp-b-min"
+      | "exp-b-current"
+      | "exp-c-save",
+    run: () => Promise<boolean>,
+  ) => {
+    if (isoBusyRef.current || isoBRunning) return;
+    isoBusyRef.current = true;
+    setIsoBusy(true);
+    diagNoteEvent(code);
+    setIsoStatus(UI.diagIsoRunning);
+    try {
+      const ok = await run();
+      setIsoStatus(ok ? "" : UI.diagIsoFailed);
+      if (code.startsWith("exp-b-")) {
+        void isoQueryClient.invalidateQueries({
+          queryKey: ["diagExperiment"],
+        });
+      }
+    } catch {
+      setIsoStatus(UI.diagIsoFailed);
+    } finally {
+      isoBusyRef.current = false;
+      setIsoBusy(false);
+    }
+  };
   if (!KEYBOARD_DIAG) return null;
   return (
     <>
@@ -3238,6 +3300,92 @@ const DiagOverlay = memo(function DiagOverlay({
         </button>
       ))}
     </div>
+    {isoB.data?.available && (
+      <div className="px-2 pt-1 pr-9 font-mono text-[10px] leading-[1.4] text-white/85">
+        <div>{UI.diagIsoTitle}</div>
+        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+          <span>{UI.diagIsoA}:</span>
+          {(
+            [
+              ["lights", "exp-a-lights", UI.diagIsoALights],
+              ["chat-lights", "exp-a-chat-lights", UI.diagIsoAChatLights],
+              ["task", "exp-a-task", UI.diagIsoATask],
+            ] as const
+          ).map(([combo, code, label]) => (
+            <button
+              key={combo}
+              type="button"
+              tabIndex={-1}
+              aria-label={label}
+              disabled={isoBRunning || isoBusy}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                diagTapAtRef.current = Date.now();
+                void runIso(code, async () =>
+                  (await api.runDiagExperimentA({ combo })).ok,
+                );
+              }}
+              className="min-h-0 rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
+            >
+              {label}
+            </button>
+          ))}
+          <span className="text-white/60">{UI.diagIsoANote}</span>
+        </div>
+        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+          <span>{UI.diagIsoB}:</span>
+          {(
+            [
+              ["none", "exp-b-none", UI.diagIsoBNone],
+              ["min", "exp-b-min", UI.diagIsoBMin],
+              ["current", "exp-b-current", UI.diagIsoBCurrent],
+            ] as const
+          ).map(([condition, code, label]) => (
+            <button
+              key={condition}
+              type="button"
+              tabIndex={-1}
+              aria-label={label}
+              disabled={isoBRunning || isoBusy}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                diagTapAtRef.current = Date.now();
+                void runIso(code, async () =>
+                  (await api.startDiagExperimentB({ condition })).started,
+                );
+              }}
+              className="min-h-0 rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
+            >
+              {label}
+            </button>
+          ))}
+          {isoBRunning && <span>{UI.diagIsoRunning}</span>}
+        </div>
+        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label={UI.diagIsoC}
+            disabled={isoBRunning || isoBusy}
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              diagTapAtRef.current = Date.now();
+              void runIso("exp-c-save", async () =>
+                (await api.runDiagExperimentC({})).ok,
+              );
+            }}
+            className="min-h-0 rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
+          >
+            {UI.diagIsoC}
+          </button>
+          <span className="text-white/60">{UI.diagIsoCNote}</span>
+          {isoStatus && <span aria-live="polite">{isoStatus}</span>}
+        </div>
+      </div>
+    )}
     <pre
       ref={diagPreRef}
       aria-hidden
@@ -4699,6 +4847,24 @@ export function App() {
         if (last.note) setLightNote(last.note);
         return;
       }
+      // Completion refreshes are local now (restart
+      // experiment — see invalidateKeys in actions.ts): the
+      // watcher observed this finish through its 1-second
+      // job poll, and the completion save sent no server
+      // invalidation for it, so the one query the finish
+      // changes is invalidated here instead of over the
+      // bridge. A sync (manual or automatic) refreshes only
+      // the room circuits, which then follow the real state
+      // the sync saved; a discovery refreshes only the
+      // config (the accessory list). A set finish changes
+      // nothing the page has not already seeded/observed.
+      if (last.kind === "sync") {
+        diagNoteInvalidate("room");
+        void queryClient.invalidateQueries({ queryKey: LIGHT_ROOM_KEY });
+      } else if (last.kind === "discover") {
+        diagNoteInvalidate("config");
+        void queryClient.invalidateQueries({ queryKey: LIGHT_CONFIG_KEY });
+      }
       if (last.kind === "set") {
         // a single circuit, or every circuit at once (circuit null)
         const on = last.circuit
@@ -4710,7 +4876,7 @@ export function App() {
         );
       }
     },
-    [speakActivity],
+    [speakActivity, queryClient],
   );
   // greeting shortly after opening
   useEffect(() => {

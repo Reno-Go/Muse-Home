@@ -278,12 +278,30 @@ const LIGHT_CIRCUIT_LABEL: Record<LightCircuit, string> = {
 // lingers over unrelated work. Guidance display conditions
 // are unchanged (manual light 15s, ordinary 5s, never for
 // automatic sync).
+//
+// Automatic bidirectional sync is the one exception: the
+// page never shows the guidance window for it, so the
+// pre-report cannot guide anyone — it is a non-essential
+// callback, and device restarts cluster after background-
+// agent callbacks/completions (unproven either way; an
+// experiment in measures 1+2 scope, not a claimed root
+// fix). Its instruction therefore omits the report (and
+// any clear) entirely. Manual sync, light set, and
+// discovery keep the report exactly as before, including
+// the standing-permission omission condition. If an
+// automatic sync stalls on a permission card, the existing
+// handling is unchanged: no guidance window, the job times
+// out, and the next sync recovers.
 function lightApprovalInstruction(
   slug: string,
   nonce: string,
   requestId: number,
+  autoSync = false,
 ): string {
-  return `HomeKitコマンド（ペアリング済み端末のコマンド）を実行する場合は、そのコマンドの直前に必ず ${slug} スペースの reportLightAwaitingApproval を requestId=${requestId}、nonce="${nonce}" で呼んでから実行してください。許可カード待ちの間、あなたはそのコマンドの中で止まっていて報告できないため、事前報告がホーム画面へ案内を出す唯一の経路です（許可カードの選択をスペースへ通知するhooksやAPIはありません）。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけ案内ウィンドウを出すので、許可が不要・許可済みで猶予内に終わったジョブではウィンドウは出ません（5秒基準ではありません。だから可能性の段階で報告して構いません。画面が自動で始める双方向同期では案内ウィンドウ自体を表示しませんが、報告は同じように行ってください（取り下げは下記の原則通りです））。permissions.list_active 等で確認できる場合は、読み取り（home.accessories.list 等）と書き込み（home.accessory.set 等）の恒常許可を別々に確認してください：読み取りが許可済みでも書き込みが許可済みとは限らないため、該当する操作の恒常許可が確認できた場合だけ報告を省略し、不明・未確認なら従来通り報告すること。コマンドが戻ったら（許可された・断られた・失敗した、いずれでも）、次のアクションが結果保存（saveLightResult / saveDiscoveredAccessories / saveLightSync）になる場合は clear=true の取り下げを呼ばず、そのまま結果保存へ進んでください。結果保存の時点で報告は自動で閉じます（完了保存直後にページが同一セッションで再起動する実機記録があるため、完了前後の余分な往復を減らす原則です）。結果保存以外の作業へ移る場合だけ、移る前に reportLightAwaitingApproval を requestId=${requestId}、nonce="${nonce}"、clear=true で呼んで報告を取り下げてください。取り下げないと、許可済みの状態でも案内ウィンドウが出続けてしまいます。連続するコマンドは1回の報告でまとめて構いませんが、後でまたコマンドを実行する時は改めて報告してください。対象の照明が複数ある場合は、照明ごとにコマンドを分けず、home.accessory.set の steps 配列等で可能な限り1回のまとめた呼び出しで操作し、状態確認も必要最小限にまとめてください（コマンド往復の回数がそのままジョブの遅さになるためです）。結果の保存も1回だけにしてください。`;
+  if (autoSync) {
+    return `このジョブは画面が自動で始める双方向同期のため、許可案内ウィンドウは表示されません。reportLightAwaitingApproval の事前報告も clear=true の取り下げも行わないでください（報告しても案内は出ず、往復が増えるだけです）。HomeKitコマンドはそのまま実行し、対象が複数ある場合は照明ごとにコマンドを分けず、可能な限り1回のまとめた呼び出しで確認し、状態確認も必要最小限にまとめてください。結果の保存も1回だけにしてください。`;
+  }
+  return `HomeKitコマンド（ペアリング済み端末のコマンド）を実行する場合は、そのコマンドの直前に必ず ${slug} スペースの reportLightAwaitingApproval を requestId=${requestId}、nonce="${nonce}" で呼んでから実行してください。許可カード待ちの間、あなたはそのコマンドの中で止まっていて報告できないため、事前報告がホーム画面へ案内を出す唯一の経路です（許可カードの選択をスペースへ通知するhooksやAPIはありません）。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけ案内ウィンドウを出すので、許可が不要・許可済みで猶予内に終わったジョブではウィンドウは出ません（5秒基準ではありません。だから可能性の段階で報告して構いません。画面が自動で始める双方向同期はこの指示の対象外で、そちらでは報告自体を省略させます）。permissions.list_active 等で確認できる場合は、読み取り（home.accessories.list 等）と書き込み（home.accessory.set 等）の恒常許可を別々に確認してください：読み取りが許可済みでも書き込みが許可済みとは限らないため、該当する操作の恒常許可が確認できた場合だけ報告を省略し、不明・未確認なら従来通り報告すること。コマンドが戻ったら（許可された・断られた・失敗した、いずれでも）、次のアクションが結果保存（saveLightResult / saveDiscoveredAccessories / saveLightSync）になる場合は clear=true の取り下げを呼ばず、そのまま結果保存へ進んでください。結果保存の時点で報告は自動で閉じます（完了保存直後にページが同一セッションで再起動する実機記録があるため、完了前後の余分な往復を減らす原則です）。結果保存以外の作業へ移る場合だけ、移る前に reportLightAwaitingApproval を requestId=${requestId}、nonce="${nonce}"、clear=true で呼んで報告を取り下げてください。取り下げないと、許可済みの状態でも案内ウィンドウが出続けてしまいます。連続するコマンドは1回の報告でまとめて構いませんが、後でまたコマンドを実行する時は改めて報告してください。対象の照明が複数ある場合は、照明ごとにコマンドを分けず、home.accessory.set の steps 配列等で可能な限り1回のまとめた呼び出しで操作し、状態確認も必要最小限にまとめてください（コマンド往復の回数がそのままジョブの遅さになるためです）。結果の保存も1回だけにしてください。`;
 }
 
 
@@ -426,6 +444,10 @@ export function lightSyncPrompt(args: {
   slug: string;
   nonce: string;
   requestId: number;
+  // automatic (page-started) sync omits the approval
+  // pre-report; manual sync keeps it (see
+  // lightApprovalInstruction)
+  auto?: boolean;
   circuits: {
     circuit: LightCircuit;
     targets: LightTarget[];
@@ -445,7 +467,12 @@ export function lightSyncPrompt(args: {
     sections,
     "",
     "## 進め方",
-    lightApprovalInstruction(args.slug, args.nonce, args.requestId),
+    lightApprovalInstruction(
+      args.slug,
+      args.nonce,
+      args.requestId,
+      args.auto === true,
+    ),
     "ペアリング済みiPhoneのHomeKitコマンド（home.accessories.list など、利用できるもの）で状態を取得してください。accessory_id が付いた対象はそのIDで直接確認し、ID未保存の対象だけ名前と部屋名で特定すること。確認は可能な限り1回のまとめた呼び出しにし、照明ごとにコマンドを分けないこと。",
     LIGHT_ID_FALLBACK,
     "状態を変更する操作は一切しないでください（確認だけ）。見つからない・到達できない照明は、その回路の states に含めないでください（推測で埋めないこと）。",
@@ -484,5 +511,24 @@ export function taskStatusCheckPrompt(
     linesInstruction,
     partialInstruction,
     `確認できたら、${slug} スペースの saveTaskStatus アクションを nonce="${nonce}" と lines（文字列の配列）で呼んで保存してください。チャットへの報告は不要です。`,
+  ].join("\n");
+}
+
+/**
+ * Instruction for the minimal background agent of the manual
+ * three-way restart-isolation experiment B (diagnostic
+ * window only, owner-pressed). The agent does exactly one
+ * thing — call the diagnostic callback once and finish — so
+ * its completion can be compared across invalidation
+ * conditions (none / minimal key / current keys, chosen
+ * server-side at save time; the agent is not told which).
+ * No HomeKit operation, no approval report, no chat reply,
+ * no task check, no other round trip.
+ */
+export function diagExperimentPrompt(slug: string, nonce: string): string {
+  return [
+    `これは再起動切り分けの診断実験です。次の1回だけを実行して終了してください。`,
+    `${slug} スペースの saveDiagExperiment アクションを nonce="${nonce}" で1回だけ呼んでください。`,
+    "それ以外のことは一切しないでください：HomeKit操作、許可報告、チャットへの返信、作業確認、他のアクション呼び出しはすべて不要です。呼び出しが終わったら、そのまま終了してください。",
   ].join("\n");
 }

@@ -143,15 +143,22 @@
 //    — config (settings / links / accessories), room (circuit
 //    on/off), job (running job + approval report + last result)
 //    — so a running job polls only the small job payload and no
-//    intermediate state invalidates the whole window; only
-//    final results invalidate the parts they changed.
+//    intermediate state invalidates the whole window, and final
+//    light results no longer invalidate from the server at all
+//    (except a chat job's talkReply key): the client's job
+//    watcher polls while a job runs and applies the room/config
+//    refresh locally when it observes the finish (see
+//    invalidateKeys).
 //  - task status (beside the clock, right-aligned): what is running
 //    in the main chat / sub chats. There is no API for that, so the
 //    user's own agent (ctx.agent.spawnTask) checks and writes the
 //    snapshot back via saveTaskStatus. To bound token use the check
-//    is throttled server-side (one spawn per 5 minutes at most); the
-//    client asks automatically only when the snapshot is over
-//    10 minutes old, and tapping the area asks manually.
+//    is throttled server-side (one spawn per 5 minutes at most) and
+//    the client asks only when the user taps the area — there is
+//    no automatic check on open (see TaskStatusCard in App.tsx:
+//    a non-essential background-agent callback on every stale
+//    open was removed in the restart experiment, so opening the
+//    page never spawns this agent by itself).
 //
 // The display language (ja/en, from the device's language setting)
 // is decided on the client (client/src/i18n.ts) and passed in as
@@ -175,6 +182,7 @@ import {
 import { contracts } from "@space/privileged";
 import {
   agentTalkPrompt,
+  diagExperimentPrompt,
   directTalkPrompt,
   lightDiscoverPrompt,
   lightSetAllPrompt,
@@ -255,20 +263,45 @@ function invalidateTalkReply(ctx: Ctx, requestId: number): void {
 // events on top of whatever the host is doing: stampTalkLightJobDone used to invalidate the
 // talkReply key on its own and the completion handler then
 // invalidated lights/job (discover: lights/config+job,
-// sync: lights/room+job) as a second event. Now the stamp
-// only records and hands its keys back, and each completion
-// handler sends talkReply + its lights keys as ONE event
-// through here. The SDK accepts a batch ({ queryKeys }), so
-// every same-moment multi-key invalidation goes through here
-// as a single event: the affected leaves refetch together and
-// paint once. Invalidations that are deliberately separated
-// in time (the room flip before voice generation on the chat
-// routes, the user message at send) stay separate — those are
-// distinct partial updates, not one completion.
+// sync: lights/room+job) as a second event; folding those
+// into one batched event was the first step. Device evidence
+// since then clusters same-session restarts after background-
+// agent completion saves in general (task-status save, auto
+// sync, light finish), while the send-time chatHistory+
+// lights+talkReply invalidation has not restarted the page,
+// so neither "the invalidation keys" nor "the agent
+// completion itself" is established as the cause — this is
+// an experiment, not a claimed root fix, and there is no
+// official backing for either reading. The experiment
+// (measures 1+2 scope only) removes every completion-save
+// server invalidation that existing client polling plus a
+// local update already covers: the LightJobWatcher polls
+// getLightJob every second while a job runs, so the job key
+// needs no server event; a sync finish refreshes lights/room
+// locally in the watcher callback, a discovery finish
+// refreshes lights/config locally, and a set finish needs
+// nothing beyond the watcher's own observation (failure
+// note / reaction line). What remains on the server is only
+// the talkReply key of a chat-started job (its timings span
+// closes there); with no such key a completion save sends
+// no invalidation at all, which the diagnostic journal then
+// shows as light-finish with no following bridge-inv — the
+// reading that separates "invalidation notification" from
+// "agent completion itself" if restarts continue or stop.
+// The SDK accepts a batch ({ queryKeys }), so every
+// same-moment multi-key invalidation still goes through
+// here as a single event: the affected leaves refetch
+// together and paint once. Invalidations that are
+// deliberately separated in time (the room flip before
+// voice generation on the chat routes, the user message at
+// send) stay separate — those are distinct partial updates,
+// not one completion. An empty key list must send nothing:
+// the SDK treats an empty queryKeys as invalidate-all.
 function invalidateKeys(
   ctx: Ctx,
   queryKeys: readonly (readonly (string | number)[])[],
 ): void {
+  if (queryKeys.length === 0) return;
   ctx.invalidateQueries({ queryKeys });
 }
 
@@ -278,6 +311,9 @@ function invalidateTalkReplyAndHistory(ctx: Ctx, requestId: number): void {
 }
 
 const TASK_CHECK_MIN_INTERVAL_MS = 5 * 60 * 1000;
+// Manual diag experiment B: one at a time, buttons recover
+// after this long even if the agent never calls back.
+const DIAG_EXPERIMENT_TIMEOUT_MS = 3 * 60 * 1000;
 const TASK_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
 
 // Messages shown on screen (task-status note / request result),
@@ -2318,7 +2354,12 @@ async function executeChatLight(
       .set({ ...circuitUpdate(args.target, args.on), updatedAt: new Date() })
       .where(eq(schema.lightSettings.id, 1));
   }
-  ctx.invalidateQueries({ queryKey: ["lights", "room"] });
+  // No server lights/room invalidation here: the action
+  // result carries the room snapshot and the client seeds
+  // its room query from it (applyChatLightOutcome), on both
+  // the fast and the choice route, so the room flips at
+  // once without a bridge event (restart experiment: drop
+  // foreground invalidations a local seed already covers).
   const { realStatus, requestId: lightJobRequestId } =
     await spawnRealLightJob(ctx, {
       settings,
@@ -4292,6 +4333,7 @@ export const Actions = {
             nonce,
             requestId: id,
             circuits,
+            auto: args.auto,
           }),
       });
       return {
@@ -4303,7 +4345,7 @@ export const Actions = {
 
   reportLightAwaitingApproval: defineAction({
     description:
-      "背景エージェントがHomeKitコマンドの直前に呼ぶコールバック。許可カード待ちの間エージェントはコマンドの中で止まっていて報告できないため、事前報告が唯一の経路。コマンドが戻ったら（許可・拒否・失敗いずれでも）、次のアクションが結果保存（saveLightResult / saveDiscoveredAccessories / saveLightSync）になる場合は clear=true の取り下げを呼ばず結果保存へ進むこと（保存時点で報告は自動で閉じる。完了保存直後にページが同一セッションで再起動する実機記録があるため、完了前後の余分な往復を減らす原則）。結果保存以外の作業に移る場合だけ、移る前に clear=true で報告を取り下げ、許可済みの状態で案内ウィンドウが出続けないようにすること。連続するコマンドは1回の報告でまとめてよいが、後でまたコマンドを実行する時は改めて報告する。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけメインチャット確認の案内ウィンドウを出すので、許可不要・許可済みで猶予内に終わったジョブでは出ない（5秒基準ではない。画面が自動で始める双方向同期では、起動直後に案内が出ないよう表示自体をしない）。requestId と nonce が一致する呼び出しだけを受け付ける。",
+      "背景エージェントがHomeKitコマンドの直前に呼ぶコールバック。許可カード待ちの間エージェントはコマンドの中で止まっていて報告できないため、事前報告が唯一の経路。コマンドが戻ったら（許可・拒否・失敗いずれでも）、次のアクションが結果保存（saveLightResult / saveDiscoveredAccessories / saveLightSync）になる場合は clear=true の取り下げを呼ばず結果保存へ進むこと（保存時点で報告は自動で閉じる。完了保存直後にページが同一セッションで再起動する実機記録があるため、完了前後の余分な往復を減らす原則）。結果保存以外の作業に移る場合だけ、移る前に clear=true で報告を取り下げ、許可済みの状態で案内ウィンドウが出続けないようにすること。連続するコマンドは1回の報告でまとめてよいが、後でまたコマンドを実行する時は改めて報告する。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけメインチャット確認の案内ウィンドウを出すので、許可不要・許可済みで猶予内に終わったジョブでは出ない（5秒基準ではない。画面が自動で始める双方向同期では、起動直後に案内が出ないよう表示自体をしないため、そのジョブの指示文では事前報告自体を省略させる。手動同期・照明操作・一覧取得では従来どおり報告必須で、恒常許可が確認できた場合の省略条件も従来どおり）。requestId と nonce が一致する呼び出しだけを受け付ける。",
     request: z.object({
       requestId: z.number().int().positive(),
       nonce: z.string().min(1).max(100),
@@ -4452,14 +4494,17 @@ export const Actions = {
         })
         .where(eq(schema.lightRequests.id, row.id));
       const talkKeys = await stampTalkLightJobDone(ctx, row.id, true, now);
-      // final result: only the parts that changed, as ONE
-      // invalidation event (talkReply keys folded in — see
-      // invalidateKeys)
-      invalidateKeys(ctx, [
-        ...talkKeys,
-        ["lights", "config"],
-        ["lights", "job"],
-      ]);
+      // No lights/config or lights/job server invalidation
+      // (restart experiment — see invalidateKeys): the
+      // LightJobWatcher's 1-second job poll observes the
+      // finish and the client then invalidates lights/config
+      // locally, so the accessory list refreshes without a
+      // bridge event at the completion save. If the page was
+      // closed while this completed, the next open fetches
+      // the config query fresh, so the list is current then
+      // too. Only a chat-started job's talkReply key (not
+      // expected for discovery) would still be sent.
+      invalidateKeys(ctx, talkKeys);
       return { ok: true };
     },
   }),
@@ -4555,22 +4600,22 @@ export const Actions = {
         args.ok,
         now,
       );
-      // Final result: ONE invalidation event carrying the
-      // talkReply keys (if a chat route started this job) and
-      // only the small job query the watcher polls — see
+      // Final result: no lights/job (or config) server
+      // invalidation (restart experiment — see
       // invalidateKeys for the same-session page restart
-      // recorded ~1.6s after a two-event completion save.
-      // Config is still not invalidated here: that refetched
-      // the whole settings/accessory list and re-rendered the
-      // near-fullscreen frosted light window (backdrop
-      // recomposite over the animated room) at the exact
-      // moment the operation finished — the whole-screen
-      // flash that read as a reload after every HomeKit
-      // operation. Confirmed accessory states ride along on
-      // the next discovery/sync/open refresh instead; the
-      // operating label and failure note come from the job
-      // result, which is all the completion needs to show.
-      invalidateKeys(ctx, [...talkKeys, ["lights", "job"]]);
+      // recorded ~1.6s after a completion save and why this
+      // is an experiment, not a claimed root fix). The
+      // LightJobWatcher's 1-second poll observes the finish;
+      // the failure note and reaction line come from that
+      // observation, exactly as before. Config was already
+      // not invalidated here (it refetched the whole
+      // settings/accessory list and re-rendered the
+      // near-fullscreen frosted light window at the finish
+      // moment); confirmed accessory states ride along on
+      // the next discovery/sync/open refresh. Only a
+      // chat-started job's talkReply key is still sent;
+      // without one this save sends no invalidation at all.
+      invalidateKeys(ctx, talkKeys);
       return { ok: true };
     },
   }),
@@ -4678,19 +4723,23 @@ export const Actions = {
         })
         .where(eq(schema.lightRequests.id, row.id));
       const talkKeys = await stampTalkLightJobDone(ctx, row.id, true, now);
-      // Final result: ONE invalidation event with the
-      // talkReply keys folded into room circuits + job only
-      // (see saveLightResult for why config is not
-      // invalidated at completion — it re-rendered the whole
-      // frosted window and flashed the screen like a reload;
-      // see invalidateKeys for the one-event rule). Sync
-      // time / accessory states refresh on the next
-      // open/discovery.
-      invalidateKeys(ctx, [
-        ...talkKeys,
-        ["lights", "room"],
-        ["lights", "job"],
-      ]);
+      // Final result: no lights/room or lights/job server
+      // invalidation (restart experiment — see
+      // invalidateKeys). The room circuits saved above reach
+      // the page through the client instead: the
+      // LightJobWatcher's 1-second poll observes the finish
+      // (manual and automatic sync alike) and the client
+      // invalidates lights/room locally, so the room still
+      // follows the real state, without a bridge event at
+      // the completion save. The guard above (a newer manual
+      // toggle is never rolled back by an older sync result)
+      // is unchanged. Config is still not invalidated at
+      // completion (see saveLightResult); sync time /
+      // accessory states refresh on the next open/discovery.
+      // Only a chat-started job's talkReply key (not
+      // expected for sync) would still be sent; normally
+      // this save sends no invalidation at all.
+      invalidateKeys(ctx, talkKeys);
       return { ok: true };
     },
   }),
@@ -4793,7 +4842,10 @@ export const Actions = {
         taskStatusCheckPrompt(SPACE_SLUG, nonce, args.lang),
         { expectsAction: "saveTaskStatus", dedupeKey: `${SPACE_SLUG}-task-${nonce}` },
       );
-      ctx.invalidateQueries({ queryKey: ["taskStatus"] });
+      // No server taskStatus invalidation: the client's
+      // mutation invalidates the same key locally on success
+      // (and on error), so a bridge event here was a
+      // duplicate (restart experiment — see invalidateKeys).
       if (!spawned.ok) {
         await db
           .update(schema.taskStatus)
@@ -4839,8 +4891,211 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.taskStatus.id, 1));
-      ctx.invalidateQueries({ queryKey: ["taskStatus"] });
+      // No server taskStatus invalidation (restart
+      // experiment — see invalidateKeys): while a check is
+      // running the client re-reads the snapshot every
+      // 4 seconds, so the completion is picked up by that
+      // existing poll; the result can therefore appear up
+      // to one poll interval (4s) later than the save.
       return { ok: true };
+    },
+  }),
+
+
+  // ---- Manual three-way restart-isolation experiments ----
+  // Diagnostic-window buttons only, owner-pressed, never
+  // automatic (measures 1+2 scope; not measures 3-5). Device
+  // restarts cluster after background-agent completion saves,
+  // but whether the trigger is (i) the server invalidation
+  // notification / refetch-render wave, (ii) the background
+  // agent completion / expectsAction callback itself, or
+  // (iii) the DB update + invalidation without an agent is
+  // unproven — no official backing for any reading; these
+  // three foreground/background probes separate them:
+  //   A: foreground action, invalidation only, no DB write,
+  //      no agent (runDiagExperimentA).
+  //   B: minimal background agent whose only act is the
+  //      saveDiagExperiment callback, under three
+  //      invalidation conditions (none / lights-job only /
+  //      lights room+job as one event).
+  //   C: foreground action, a sync-completion-like DB write
+  //      (light_settings.lastSyncAt only; room circuits
+  //      unchanged) plus the current key set, no agent
+  //      (runDiagExperimentC).
+  // Reading: A restarts -> invalidation/refetch wave is
+  // likely; B-none restarts -> agent completion itself is
+  // likely; only B-current restarts -> invalidation is
+  // likely; C does not restart but B does -> the agent
+  // completion path, not the DB write or invalidation, is
+  // the prime suspect. Journal codes are fixed
+  // (exp-a-*/exp-b-*/exp-c-save in reloadDiag.ts); no ids,
+  // names, or text are recorded. Experiment B is kept out
+  // of the agent-lifecycle records (its own exp-b-* codes),
+  // so it never mixes with real light/chat/task runs.
+
+  runDiagExperimentA: defineAction({
+    description:
+      "再起動切り分け実験A（計測ウィンドウのボタンで所有者が押した時だけ）：前景アクションから、完了時と同等のキー組み合わせを1イベントで無効化するだけ。DB更新も背景エージェント起動もしない。組み合わせは lights（room+job）／chatHistory+lights（room+job。実在しないrequestIdを使わないためtalkReplyは含めない）／taskStatus。所有者専用。",
+    request: z.object({
+      combo: z.enum(["lights", "chat-lights", "task"]),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) return { ok: false };
+      const keys =
+        args.combo === "lights"
+          ? [
+              ["lights", "room"],
+              ["lights", "job"],
+            ]
+          : args.combo === "chat-lights"
+            ? [
+                ["chatHistory"],
+                ["lights", "room"],
+                ["lights", "job"],
+              ]
+            : [["taskStatus"]];
+      invalidateKeys(ctx, keys);
+      return { ok: true };
+    },
+  }),
+
+  runDiagExperimentC: defineAction({
+    description:
+      "再起動切り分け実験C（計測ウィンドウのボタンで所有者が押した時だけ）：背景エージェントを使わず、前景アクションで同期完了と同等のDB更新（light_settingsのlastSyncAt更新のみ。部屋回路のオン／オフは変えない）と現行相当キー（lights/room+lights/job、1イベント）の無効化を行う。lastSyncAtが更新されるため、次回自動同期は設定間隔分遅れる可能性がある。所有者専用。",
+    request: z.object({}),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx) {
+      if (!isOwnerViewer(ctx)) return { ok: false };
+      const db = ctx.db<typeof schema>();
+      await loadLightSettings(ctx);
+      await db
+        .update(schema.lightSettings)
+        .set({ lastSyncAt: new Date() })
+        .where(eq(schema.lightSettings.id, 1));
+      invalidateKeys(ctx, [
+        ["lights", "room"],
+        ["lights", "job"],
+      ]);
+      return { ok: true };
+    },
+  }),
+
+  startDiagExperimentB: defineAction({
+    description:
+      "再起動切り分け実験B開始（計測ウィンドウのボタンで所有者が押した時だけ）：最小の背景エージェントを1回起動し、専用コールバック saveDiagExperiment を1回呼んで終了させる。条件は無効化なし／最小キー（lights/jobのみ）／現行相当キー（lights/room+lights/jobを1イベント）で、無効化はコールバック保存時に条件どおり行う。同時に1つまで（実行中は started=false、3分でタイムアウト復帰）。HomeKit操作・許可報告・チャット返答・作業確認はさせない。所有者専用。",
+    request: z.object({
+      condition: z.enum(["none", "min", "current"]),
+    }),
+    response: z.object({ started: z.boolean() }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) return { started: false };
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.diagExperiment);
+      const row = rows[0];
+      const now = new Date();
+      if (
+        row?.state === "pending" &&
+        row.createdAt &&
+        now.getTime() - row.createdAt.getTime() < DIAG_EXPERIMENT_TIMEOUT_MS
+      ) {
+        return { started: false };
+      }
+      const nonce = crypto.randomUUID();
+      const values = {
+        id: 1,
+        nonce,
+        condition: args.condition,
+        state: "pending" as const,
+        createdAt: now,
+        finishedAt: null,
+      };
+      if (row) {
+        await db
+          .update(schema.diagExperiment)
+          .set(values)
+          .where(eq(schema.diagExperiment.id, 1));
+      } else {
+        await db.insert(schema.diagExperiment).values(values);
+      }
+      const spawned = await ctx.agent.spawnTask(
+        diagExperimentPrompt(SPACE_SLUG, nonce),
+        {
+          expectsAction: "saveDiagExperiment",
+          dedupeKey: `${SPACE_SLUG}-diag-exp-${nonce}`,
+        },
+      );
+      if (!spawned.ok) {
+        await db
+          .update(schema.diagExperiment)
+          .set({ state: "idle", nonce: null })
+          .where(eq(schema.diagExperiment.id, 1));
+        return { started: false };
+      }
+      return { started: true };
+    },
+  }),
+
+  saveDiagExperiment: defineAction({
+    description:
+      "再起動切り分け実験Bの専用コールバック。startDiagExperimentB が発行した nonce が一致する呼び出しだけを受け付け、条件どおりの無効化（なし／lights/jobのみ／lights/room+lights/jobを1イベント）をして終了する。冪等（完了済みへの再呼び出しは何もしない）。",
+    request: z.object({ nonce: z.string().min(1).max(100) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (ctx.viewer && !isOwnerViewer(ctx)) return { ok: false };
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.diagExperiment);
+      const row = rows[0];
+      if (!row || !row.nonce || row.nonce !== args.nonce) {
+        return { ok: false };
+      }
+      if (row.state === "done") return { ok: true };
+      await db
+        .update(schema.diagExperiment)
+        .set({ state: "done", finishedAt: new Date() })
+        .where(eq(schema.diagExperiment.id, 1));
+      if (row.condition === "min") {
+        invalidateKeys(ctx, [["lights", "job"]]);
+      } else if (row.condition === "current") {
+        invalidateKeys(ctx, [
+          ["lights", "room"],
+          ["lights", "job"],
+        ]);
+      }
+      // condition "none": deliberately no invalidation at
+      // all — that absence is the experiment.
+      return { ok: true };
+    },
+  }),
+
+  getDiagExperiment: defineAction({
+    description:
+      "再起動切り分け実験Bの状態（条件・実行中／完了／タイムアウト）を返す。計測ウィンドウが実行中だけポーリングして完了観測をジャーナルへ記録するために使う。所有者以外には available=false。",
+    request: z.object({}),
+    response: z.object({
+      available: z.boolean(),
+      state: z.enum(["idle", "pending", "done", "timeout"]),
+      condition: z.enum(["none", "min", "current"]).nullable(),
+    }),
+    async handler(ctx) {
+      if (!isOwnerViewer(ctx)) {
+        return { available: false, state: "idle" as const, condition: null };
+      }
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.diagExperiment);
+      const row = rows[0];
+      if (!row) {
+        return { available: true, state: "idle" as const, condition: null };
+      }
+      const timedOut =
+        row.state === "pending" &&
+        row.createdAt !== null &&
+        Date.now() - row.createdAt.getTime() >= DIAG_EXPERIMENT_TIMEOUT_MS;
+      return {
+        available: true,
+        state: timedOut ? ("timeout" as const) : row.state,
+        condition: row.condition,
+      };
     },
   }),
 

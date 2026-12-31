@@ -498,3 +498,25 @@ export const taskStatus = sqliteTable("task_status", {
   requestedAt: integer("requested_at", { mode: "timestamp_ms" }),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }),
 });
+
+// Single row (id=1): the manual three-way restart-isolation
+// experiment B (diagnostic window only, owner-pressed, never
+// automatic). A minimal background agent is spawned and calls
+// saveDiagExperiment once; `condition` selects what that
+// callback invalidates (none / lights-job only / lights
+// room+job), so an agent completion with no invalidation can
+// be compared against one with the current key set. Kept in
+// its own table so no real job/task row is ever mixed with a
+// diagnostic run. Only the fixed condition code and times
+// are stored; the nonce authenticates the callback and is
+// never shown, logged, or written to git.
+export const diagExperiment = sqliteTable("diag_experiment", {
+  id: integer("id").primaryKey(),
+  nonce: text("nonce"),
+  condition: text("condition", { enum: ["none", "min", "current"] }),
+  state: text("state", { enum: ["idle", "pending", "done"] })
+    .notNull()
+    .default("idle"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }),
+  finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+});
