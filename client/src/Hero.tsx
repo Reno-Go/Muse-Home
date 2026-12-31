@@ -28,6 +28,7 @@ import {
 } from "./scene";
 import { INTERACTION_LINES } from "./lines";
 import { UI } from "./i18n";
+import { diagNoteRender } from "./reloadDiag";
 
 export interface HeroWeather {
   kind: Exclude<WeatherKind, null>;
@@ -278,6 +279,7 @@ export const Hero = memo(
   { now, weather, weatherState, onReloadWeather, speech, onSpeak, onActivitySpeak, onInteract, hintVisible, hintRaised, anchorScreenY, floorScreenY, fullHeight, lights, onToggleLight },
   ref,
 ) {
+  diagNoteRender("hero");
   const mountRef = useRef<HTMLDivElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   const roomRef = useRef<RoomScene | null>(null);

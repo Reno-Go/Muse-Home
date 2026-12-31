@@ -1013,6 +1013,27 @@ const talkTimingsOut = z.object({
       "bypass",
     ])
     .nullable(),
+  // Which voice path actually produced (or will produce) the
+  // audio, derived deterministically from the stored state —
+  // never guessed from spans: "daemon" = the privileged TTS
+  // call at reply save (resident daemon socket, or its HTTP /
+  // wrapper legs) saved the audio, "insurance" = the
+  // authenticated queue's worker wrote it back,
+  // "device-fallback" = generation failed and the client
+  // reads with the device voice, "pending" = insurance queue
+  // still trying, "none" = voice was off, "unmeasured" =
+  // audio exists but its producing leg was not recorded
+  // (older rows / supplied audio). Kept in the diagnostic
+  // readout so a succeeding voice path stays traceable and
+  // is never mistaken for an unused one.
+  voicePath: z.enum([
+    "none",
+    "daemon",
+    "insurance",
+    "device-fallback",
+    "pending",
+    "unmeasured",
+  ]),
 });
 
 function talkTimings(
@@ -1159,6 +1180,17 @@ function talkTimings(
       row.voiceCacheClass ??
       (row.voiceRequested ? voiceCacheClassForRoute(route) : null),
     voiceCacheStatus: row.voiceCacheStatus ?? null,
+    voicePath: !row.voiceRequested
+      ? ("none" as const)
+      : row.voiceState === "ready" && row.voiceCompletedAt
+        ? ("insurance" as const)
+        : row.voiceState === "ready" && row.ttsStartedAt
+          ? ("daemon" as const)
+          : row.voiceState === "failed"
+            ? ("device-fallback" as const)
+            : row.voiceState === "pending"
+              ? ("pending" as const)
+              : ("unmeasured" as const),
   };
 }
 

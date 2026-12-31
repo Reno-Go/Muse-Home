@@ -71,6 +71,15 @@ import {
   diagUpdate,
   formatKeyboardDiag,
 } from "./keyboardDiag";
+import {
+  diagNoteFetch,
+  diagNoteLightApproval,
+  diagNoteLightFinish,
+  diagNoteLightJobStart,
+  diagNoteLightOpStart,
+  diagNoteRender,
+  formatReloadDiag,
+} from "./reloadDiag";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import wavesUrl from "./assets/waves.mp3";
@@ -135,6 +144,17 @@ interface TalkTimings {
     | "transient-miss"
     | "bypass"
     | null;
+  // which voice path produced the audio (daemon = privileged
+  // TTS at reply save, insurance = queue worker write-back,
+  // device-fallback = generation failed), so a succeeding
+  // path stays traceable in the readout
+  voicePath:
+    | "none"
+    | "daemon"
+    | "insurance"
+    | "device-fallback"
+    | "pending"
+    | "unmeasured";
 }
 
 function formatTalkTimings(
@@ -214,7 +234,20 @@ function formatTalkTimings(
         : timings.voiceCacheClass
           ? `${timings.voiceCacheClass === "pinned" ? UI.talkTimingCachePinned : UI.talkTimingCacheTransient}・${UI.talkTimingCacheUnmeasured}`
           : UI.talkTimingCacheUnmeasured;
+  const voicePathLabel =
+    timings.voicePath === "daemon"
+      ? UI.talkTimingVoiceDaemon
+      : timings.voicePath === "insurance"
+        ? UI.talkTimingVoiceInsurance
+        : timings.voicePath === "device-fallback"
+          ? UI.talkTimingVoiceDevice
+          : timings.voicePath === "pending"
+            ? UI.talkTimingVoicePending
+            : timings.voicePath === "none"
+              ? UI.talkTimingVoiceNone
+              : UI.talkTimingCacheUnmeasured;
   parts.push(
+    `${UI.talkTimingVoicePath} ${voicePathLabel}`,
     `${UI.talkTimingTts} ${sec(timings.ttsMs)}`,
     ...(cacheLabel
       ? [`${UI.talkTimingVoiceCache} ${cacheLabel}`]
@@ -1131,8 +1164,9 @@ function sideButtonClass(on: boolean): string {
   }`;
 }
 
-/** Glass toggle switch used by the light window. */
-function LightSwitch({
+/** Glass toggle switch used by the light window. Memoised so a
+ * section re-render does not redraw switches that did not move. */
+const LightSwitch = memo(function LightSwitch({
   checked,
   mixed,
   label,
@@ -1175,7 +1209,7 @@ function LightSwitch({
       />
     </button>
   );
-}
+});
 
 
 // ---------- partial-update leaf components ----------
@@ -1352,6 +1386,8 @@ function seedLightJobPending(
   queryClient: ReturnType<typeof useQueryClient>,
   pending: LightJobPending,
 ) {
+  // reload-vs-redraw diagnostic stamp (ref sink, no render)
+  diagNoteLightJobStart(pending.requestId, pending.startedAt);
   queryClient.setQueryData<LightJobData>(LIGHT_JOB_KEY, (old) =>
     old
       ? { ...old, pending }
@@ -1399,7 +1435,7 @@ const LightJobWatcher = memo(function LightJobWatcher({
 }) {
   const job = useQuery({
     queryKey: LIGHT_JOB_KEY,
-    queryFn: () => api.getLightJob({}),
+    queryFn: () => { diagNoteFetch("job"); return api.getLightJob({}); },
     select: selectLightJobView,
     refetchInterval: (query) => (query.state.data?.pending ? 1000 : false),
     notifyOnChangeProps: ["data"],
@@ -1434,7 +1470,13 @@ const LightJobWatcher = memo(function LightJobWatcher({
     onPendingChange(data.pending !== null);
     if (data.pending) {
       prevPendingRef.current = data.pending.requestId;
+      // reload-vs-redraw diagnostic stamps (ref sink, no render)
+      diagNoteLightJobStart(data.pending.requestId, data.pending.startedAt);
       if (data.pending.awaitingApproval) {
+        diagNoteLightApproval(
+          data.pending.requestId,
+          data.pending.awaitingApprovalAt,
+        );
         onApproval(data.pending, data.serverNow);
       } else {
         // no report standing (not reported yet, or the agent
@@ -1450,6 +1492,17 @@ const LightJobWatcher = memo(function LightJobWatcher({
     prevPendingRef.current = null;
     onApprovalDone(finishedId);
     if (data.lastResult && data.lastResult.requestId === finishedId) {
+      if (data.lastResult.approvalReportedAt) {
+        diagNoteLightApproval(
+          data.lastResult.requestId,
+          data.lastResult.approvalReportedAt,
+        );
+      }
+      diagNoteLightFinish(
+        data.lastResult.requestId,
+        data.lastResult.finishedAt ?? data.lastResult.at,
+        data.lastResult.ok,
+      );
       onFinished(data.lastResult);
     }
   }, [data, onApproval, onApprovalDone, onFinished, onPendingChange, onTimings]);
@@ -1479,7 +1532,7 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
 }) {
   const query = useQuery({
     queryKey: ["talkReply", requestId ?? 0],
-    queryFn: () => api.getTalkReply({ requestId: requestId as number }),
+    queryFn: () => { diagNoteFetch("talk"); return api.getTalkReply({ requestId: requestId as number }); },
     enabled: requestId !== null,
     staleTime: Number.POSITIVE_INFINITY,
     refetchInterval: (q) =>
@@ -1508,7 +1561,7 @@ const TaskStatusCard = memo(function TaskStatusCard() {
   const queryClient = useQueryClient();
   const taskStatus = useQuery({
     queryKey: ["taskStatus"],
-    queryFn: () => api.getTaskStatus({ lang: LANG }),
+    queryFn: () => { diagNoteFetch("task"); return api.getTaskStatus({ lang: LANG }); },
     select: selectTaskStatusStable,
     refetchInterval: (query) =>
       query.state.data?.state === "checking" ? 4000 : false,
@@ -1698,7 +1751,7 @@ const ChatHistoryWindow = memo(function ChatHistoryWindow({
 }) {
   const chatHistory = useQuery({
     queryKey: ["chatHistory"],
-    queryFn: () => api.getChatHistory({}),
+    queryFn: () => { diagNoteFetch("history"); return api.getChatHistory({}); },
     select: selectChatHistoryStable,
     notifyOnChangeProps: ["data", "isPending", "isError"],
   });
@@ -1810,6 +1863,550 @@ const ChatHistoryWindow = memo(function ChatHistoryWindow({
 });
 
 /**
+ * Light window sections, split so a job/config change
+ * re-renders only the section that shows it. The window is
+ * near-fullscreen frosted glass: re-rendering the whole tree
+ * (and recompositing its backdrop blur over the animated
+ * room) on every job transition — start, approval report,
+ * finish — was a stacked wave that read as the screen
+ * reloading after a light operation. Each section below is
+ * memoised and receives only primitives or stable callbacks
+ * (the expanded lamp row alone receives the accessory/link
+ * lists it displays), so e.g. a "set" job for one circuit
+ * moves that lamp row, the header's disabled state, and the
+ * sync button's disabled state, and nothing else. Design,
+ * placement, wording, link dropdowns, and disabled states
+ * are unchanged from the single-component window.
+ */
+type LightAccessory = LightConfigData["accessories"][number];
+type LightLink = LightConfigData["circuits"][number]["links"][number];
+const EMPTY_ACCESSORIES: LightAccessory[] = [];
+const EMPTY_LINKS: LightLink[] = [];
+const EMPTY_CIRCUITS: LightConfigData["circuits"] = [];
+
+const LightWindowHeader = memo(function LightWindowHeader({
+  discoverDisabled,
+  discovering,
+  onDiscover,
+  onClose,
+}: {
+  discoverDisabled: boolean;
+  discovering: boolean;
+  onDiscover: () => void;
+  onClose: () => void;
+}) {
+  diagNoteRender("lightHeader");
+  return (
+          <div className="flex shrink-0 items-center justify-between gap-2 py-2 pl-4 pr-2">
+            {/* Window title as a real header: slightly larger
+                and heavier than the "全部" row below it
+                (14px normal), so the hierarchy reads
+                title > all > lamps instead of the title
+                shrinking to a caption. It truncates
+                (min-w-0) while the buttons keep their size
+                (shrink-0), so on a phone the title never
+                overlaps "HomeKitを反映" or the close button. */}
+            <h2 className="min-w-0 truncate text-[15px] font-medium tracking-[0.08em] text-white">
+              {UI.lightTitle}
+            </h2>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onDiscover}
+                disabled={discoverDisabled}
+                className="flex items-center gap-1.5 rounded-full border border-white/40 bg-white/15 px-3 py-1.5 text-[12px] font-light tracking-[0.05em] text-white transition-colors hover:bg-white/25 disabled:opacity-50"
+              >
+                <RefreshCw
+                  size={12}
+                  strokeWidth={1.5}
+                  aria-hidden
+                  className={discovering ? "animate-spin" : ""}
+                />
+                {UI.lightReflectHomeKit}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={UI.lightWindowCloseAria}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/20"
+              >
+                <X size={16} strokeWidth={1.5} aria-hidden />
+              </button>
+            </div>
+          </div>
+  );
+});
+
+const LightAllRow = memo(function LightAllRow({
+  allLightsOn,
+  anyLightOn,
+  operating,
+  onToggleAll,
+}: {
+  allLightsOn: boolean;
+  anyLightOn: boolean;
+  operating: boolean;
+  onToggleAll: () => void;
+}) {
+  diagNoteRender("lightAll");
+  return (
+                  <div className="flex items-center justify-between gap-3 border-b border-white/20 bg-white/16 px-3.5 py-3">
+                    <div className="min-w-0">
+                      <p className="text-[14px] font-normal tracking-[0.05em]">
+                        {UI.lightAll}
+                      </p>
+                      {operating && (
+                          <p className="mt-0.5 text-[11px] font-light tracking-[0.04em] text-white/65">
+                            {UI.lightOperating}
+                          </p>
+                        )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-12 whitespace-nowrap text-right text-[11px] font-light tracking-[0.06em] text-white/75">
+                        {allLightsOn
+                          ? UI.lightOn
+                          : anyLightOn
+                            ? UI.lightSomeOn
+                            : UI.lightOff}
+                      </span>
+                      <LightSwitch
+                        checked={allLightsOn}
+                        mixed={!allLightsOn && anyLightOn}
+                        label={UI.lightToggleAria(UI.lightAll)}
+                        onToggle={onToggleAll}
+                      />
+                    </div>
+                  </div>
+  );
+});
+
+/** One HomeKit candidate inside an expanded lamp row. */
+const LightLinkRow = memo(function LightLinkRow({
+  circuit,
+  circuitLabel,
+  name,
+  room,
+  isOn,
+  reachable,
+  linkId,
+  disabledReason,
+  linkPending,
+  onAddLink,
+  onRemoveLink,
+}: {
+  circuit: RoomLightCircuit;
+  circuitLabel: string;
+  name: string;
+  room: string | null;
+  isOn: boolean | null;
+  reachable: boolean | null;
+  linkId: number | null;
+  disabledReason: string | null;
+  linkPending: boolean;
+  onAddLink: (
+    circuit: RoomLightCircuit,
+    accessoryName: string,
+    roomName: string | null,
+  ) => void;
+  onRemoveLink: (linkId: number) => void;
+}) {
+  diagNoteRender("lightLinkRow");
+  const handleToggle = useCallback(() => {
+    if (linkId !== null) onRemoveLink(linkId);
+    else onAddLink(circuit, name, room);
+  }, [circuit, linkId, name, onAddLink, onRemoveLink, room]);
+  const accessoryState =
+    reachable === false
+      ? UI.lightAccessoryUnreachable
+      : isOn === true
+        ? UI.lightAccessoryOn
+        : isOn === false
+          ? UI.lightAccessoryOff
+          : "";
+  return (
+                                    <li
+                                      className={`flex items-center justify-between gap-3 border-b border-white/10 px-3 py-2 last:border-b-0 ${
+                                        disabledReason ? "opacity-55" : ""
+                                      }`}
+                                    >
+                                      <span className="min-w-0">
+                                        <span className="block truncate text-[12.5px] font-light tracking-[0.04em]">
+                                          {room
+                                            ? `${name}（${room}）`
+                                            : name}
+                                        </span>
+                                        <span className="mt-0.5 block text-[11px] font-light tracking-[0.04em] text-white/60">
+                                          {[
+                                            disabledReason,
+                                            accessoryState,
+                                          ]
+                                            .filter(Boolean)
+                                            .join("・")}
+                                        </span>
+                                      </span>
+                                      <LightSwitch
+                                        checked={linkId !== null}
+                                        disabled={
+                                          disabledReason !== null ||
+                                          linkPending
+                                        }
+                                        label={
+                                          disabledReason
+                                            ? `${UI.lightLinkToggleAria(name, circuitLabel)}（${disabledReason}）`
+                                            : UI.lightLinkToggleAria(
+                                                name,
+                                                circuitLabel,
+                                              )
+                                        }
+                                        onToggle={handleToggle}
+                                      />
+                                    </li>
+  );
+});
+
+/**
+ * One lamp row (plus its expanded link list). Collapsed, it
+ * receives only primitives, so a job/config change elsewhere
+ * in the window does not re-render it; expanded, it also
+ * receives the accessory/link lists it shows.
+ */
+const LightLampRow = memo(function LightLampRow({
+  circuit,
+  label,
+  on,
+  linkCount,
+  operating,
+  expanded,
+  available,
+  accessories,
+  links,
+  circuits,
+  linkPending,
+  onToggleExpanded,
+  onToggleLight,
+  onAddLink,
+  onRemoveLink,
+}: {
+  circuit: RoomLightCircuit;
+  label: string;
+  on: boolean;
+  linkCount: number;
+  operating: boolean;
+  expanded: boolean;
+  available: boolean;
+  accessories: LightAccessory[] | null;
+  links: LightLink[] | null;
+  circuits: LightConfigData["circuits"] | null;
+  linkPending: boolean;
+  onToggleExpanded: (circuit: RoomLightCircuit) => void;
+  onToggleLight: (circuit: RoomLightCircuit) => void;
+  onAddLink: (
+    circuit: RoomLightCircuit,
+    accessoryName: string,
+    roomName: string | null,
+  ) => void;
+  onRemoveLink: (linkId: number) => void;
+}) {
+  diagNoteRender("lightLamp");
+  const handleExpand = useCallback(
+    () => onToggleExpanded(circuit),
+    [circuit, onToggleExpanded],
+  );
+  const handleToggle = useCallback(
+    () => onToggleLight(circuit),
+    [circuit, onToggleLight],
+  );
+  // circuit labels by key, for the linked-elsewhere disabled reason
+  // ("already linked to the bed light") in the expanded list
+  const circuitLabels: Record<RoomLightCircuit, string> = {
+    bed: UI.lightBed,
+    sofa: UI.lightSofa,
+    floor: UI.lightFloor,
+    main: UI.lightMain,
+  };
+  const accessoryList = accessories ?? EMPTY_ACCESSORIES;
+  const linkList = links ?? EMPTY_LINKS;
+  return (
+                      <div className="relative border-b border-white/10 last:border-b-0">
+                        <span
+                          aria-hidden
+                          className="absolute left-0 top-[1.65rem] h-px w-2.5 bg-white/30"
+                        />
+                        <div className="flex items-center justify-between gap-3 py-2.5 pl-3.5 pr-3.5">
+                          <button
+                            type="button"
+                            aria-expanded={expanded}
+                            aria-label={UI.lightLinkListAria(label)}
+                            onClick={handleExpand}
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            <span className="min-w-0">
+                              <span className="block text-[13.5px] font-light tracking-[0.05em]">
+                                {label}
+                              </span>
+                              <span className="mt-0.5 block text-[11px] font-light tracking-[0.04em] text-white/65">
+                                {operating
+                                  ? UI.lightOperating
+                                  : linkCount > 0
+                                    ? UI.lightLinkedCount(linkCount)
+                                    : UI.lightNoLink}
+                              </span>
+                            </span>
+                            <ChevronDown
+                              size={15}
+                              strokeWidth={1.6}
+                              aria-hidden
+                              className={`shrink-0 text-white/70 transition-transform ${expanded ? "rotate-180" : ""}`}
+                            />
+                          </button>
+                          <div className="flex items-center gap-2">
+                            <span className="w-7 text-right text-[11px] font-light tracking-[0.06em] text-white/75">
+                              {on ? UI.lightOn : UI.lightOff}
+                            </span>
+                            <LightSwitch
+                              checked={on}
+                              label={UI.lightToggleAria(label)}
+                              onToggle={handleToggle}
+                            />
+                          </div>
+                        </div>
+                        {expanded && (
+                          <div className="pb-3 pl-3.5 pr-3.5">
+                            {!available ? (
+                              <p className="text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
+                                {UI.lightNoLink}
+                                <span className="mt-0.5 block text-white/60">
+                                  {UI.lightOwnerOnly}
+                                </span>
+                              </p>
+                            ) : accessoryList.length === 0 ? (
+                              <p className="text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
+                                {UI.lightNoLink}
+                                <span className="mt-0.5 block text-white/60">
+                                  {UI.lightNoAccessories}
+                                </span>
+                              </p>
+                            ) : (
+                              <ul className="overflow-hidden rounded-2xl border border-white/12 bg-white/[0.08]">
+                                {accessoryList.map((a) => {
+                                  const link = linkList.find(
+                                    (l) =>
+                                      l.name === a.name && l.room === a.room,
+                                  );
+                                  // A circuit may link several
+                                  // lights, but one light belongs
+                                  // to one circuit only: a
+                                  // candidate already linked to
+                                  // another circuit is disabled
+                                  // with the reason shown (the
+                                  // server refuses it too). Rows
+                                  // linked to this circuit stay
+                                  // enabled so they can be
+                                  // unlinked, which makes the
+                                  // light selectable elsewhere.
+                                  const linkedElsewhere = link
+                                    ? undefined
+                                    : (circuits ?? EMPTY_CIRCUITS).find(
+                                        (c) =>
+                                          c.circuit !== circuit &&
+                                          c.links.some(
+                                            (l) =>
+                                              l.name === a.name &&
+                                              l.room === a.room,
+                                          ),
+                                      );
+                                  const disabledReason =
+                                    !link && linkedElsewhere
+                                      ? UI.lightLinkedTo(
+                                          circuitLabels[
+                                            linkedElsewhere.circuit
+                                          ],
+                                        )
+                                      : null;
+                                  return (
+                                    <LightLinkRow
+                                      key={a.id}
+                                      circuit={circuit}
+                                      circuitLabel={label}
+                                      name={a.name}
+                                      room={a.room}
+                                      isOn={a.isOn}
+                                      reachable={a.reachable}
+                                      linkId={link?.id ?? null}
+                                      disabledReason={disabledReason}
+                                      linkPending={linkPending}
+                                      onAddLink={onAddLink}
+                                      onRemoveLink={onRemoveLink}
+                                    />
+                                  );
+                                })}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </div>
+  );
+});
+
+const LightRealLinkSection = memo(function LightRealLinkSection({
+  available,
+  realLink,
+  pending,
+  onSetRealLink,
+}: {
+  available: boolean;
+  realLink: boolean;
+  pending: boolean;
+  onSetRealLink: (enabled: boolean) => void;
+}) {
+  diagNoteRender("lightRealLink");
+  const handleToggle = useCallback(
+    () => onSetRealLink(!realLink),
+    [onSetRealLink, realLink],
+  );
+  return (
+                <div className="flex items-start justify-between gap-3 pb-1 pt-4">
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-light tracking-[0.05em]">
+                      {UI.lightRealLink}
+                    </p>
+                    <p className="mt-0.5 text-[11px] font-light leading-relaxed tracking-[0.04em] text-white/65">
+                      {UI.lightRealLinkHint}
+                    </p>
+                  </div>
+                  <LightSwitch
+                    checked={realLink}
+                    label={UI.lightToggleAria(UI.lightRealLink)}
+                    disabled={!available || pending}
+                    onToggle={handleToggle}
+                  />
+                </div>
+  );
+});
+
+const LightSyncSection = memo(function LightSyncSection({
+  syncIntervalMin,
+  lastSyncAt,
+  realLink,
+  jobRunning,
+  syncPending,
+  intervalPending,
+  onSetSyncInterval,
+  onSyncNow,
+}: {
+  syncIntervalMin: number;
+  lastSyncAt: string | null;
+  realLink: boolean;
+  jobRunning: boolean;
+  syncPending: boolean;
+  intervalPending: boolean;
+  onSetSyncInterval: (minutes: number) => void;
+  onSyncNow: () => void;
+}) {
+  diagNoteRender("lightSync");
+  return (
+                <div className="pb-1 pt-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-[12px] font-light tracking-[0.06em] text-white/85">
+                      {UI.lightSyncInterval}
+                    </p>
+                    <select
+                      aria-label={UI.lightSyncInterval}
+                      value={syncIntervalMin}
+                      disabled={intervalPending}
+                      onChange={(e) =>
+                        onSetSyncInterval(Number(e.target.value))
+                      }
+                      className="rounded-full border border-white/30 bg-white/85 px-3 py-1.5 text-[12px] font-light tracking-[0.03em] text-[#2c4f73] outline-none disabled:opacity-50"
+                    >
+                      {[0, 1, 3, 5, 10, 30].map((n) => (
+                        <option key={n} value={n}>
+                          {n === 0
+                            ? UI.lightSyncOff
+                            : UI.lightSyncMinutes(n)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="mt-1 text-[11px] font-light leading-relaxed tracking-[0.04em] text-white/65">
+                    {UI.lightSyncIntervalHint}
+                  </p>
+                  <div className="mt-2 flex items-center justify-between gap-3">
+                    <p className="min-w-0 text-[11px] font-light tracking-[0.04em] text-white/60">
+                      {lastSyncAt
+                        ? UI.lightLastSync(
+                            formatTime(new Date(lastSyncAt)),
+                          )
+                        : UI.lightNotSynced}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onSyncNow}
+                      disabled={syncPending || jobRunning || !realLink}
+                      className="shrink-0 rounded-full border border-white/40 bg-white/15 px-3.5 py-1.5 text-[12px] font-light tracking-[0.05em] text-white transition-colors hover:bg-white/25 disabled:opacity-50"
+                    >
+                      {UI.lightSyncNow}
+                    </button>
+                  </div>
+                </div>
+  );
+});
+
+/** Operating / failure note plus the owner-only and
+ * nothing-fetched-yet lines at the foot of the window. */
+const LightNoteSection = memo(function LightNoteSection({
+  noteText,
+  available,
+  accessoriesEmpty,
+}: {
+  noteText: string;
+  available: boolean;
+  accessoriesEmpty: boolean;
+}) {
+  diagNoteRender("lightNote");
+  return (
+    <>
+                {noteText && (
+                  <p
+                    role="status"
+                    className="mb-1 rounded-2xl border border-white/20 bg-[rgba(36,64,96,0.45)] px-3 py-2 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/85"
+                  >
+                    {noteText}
+                  </p>
+                )}
+
+                {!available ? (
+                  <p className="pt-2 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/75">
+                    {UI.lightOwnerOnly}
+                  </p>
+                ) : (
+                  <>
+                    {/* bottom of the window: only, while
+                        nothing has been fetched yet, the note
+                        pointing at the header's
+                        "HomeKitを反映" button. There is no
+                        "list as of …" label: the list has no
+                        area of its own any more (candidates
+                        live inside each lamp row), so an as-of
+                        line at the bottom named nothing. The
+                        last-sync time is a different thing and
+                        stays in the sync area above. No
+                        explanatory paragraph about linking
+                        here, and no sync button — that lives
+                        in the sync area under the real-link
+                        toggle. */}
+                    {accessoriesEmpty && (
+                      <p className="mt-2.5 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
+                        {UI.lightNoAccessories}
+                      </p>
+                    )}
+                  </>
+                )}
+    </>
+  );
+});
+
+/**
  * Light window: near-fullscreen overlay (a small margin and the
  * safe areas remain), outside the right-hand button column so
  * opening it never moves the buttons. The room's four circuits
@@ -1826,7 +2423,9 @@ const ChatHistoryWindow = memo(function ChatHistoryWindow({
  * the "operating" labels (polling is driven by the
  * LightJobWatcher leaf; this observer receives the same
  * updates), so accessory/link/job changes re-render this
- * window alone. No open animation: an update must never look
+ * window alone — and inside it, only the memoised section
+ * that shows the change (see the section components above).
+ * No open animation: an update must never look
  * like the window — or the page — reloading.
  */
 const LightWindow = memo(function LightWindow({
@@ -1848,6 +2447,7 @@ const LightWindow = memo(function LightWindow({
   onToggleAll: () => void;
   onClose: () => void;
 }) {
+  diagNoteRender("lightWindow");
   const queryClient = useQueryClient();
   // Only the config part is ever refreshed from here (a link
   // added/removed); toggles and job starts seed their queries
@@ -1857,14 +2457,14 @@ const LightWindow = memo(function LightWindow({
   }, [queryClient]);
   const configQuery = useQuery({
     queryKey: LIGHT_CONFIG_KEY,
-    queryFn: () => api.getLightConfig({}),
+    queryFn: () => { diagNoteFetch("config"); return api.getLightConfig({}); },
     select: selectLightConfigStable,
     notifyOnChangeProps: ["data", "isPending", "isError"],
   });
   const configData = configQuery.data;
   const jobQuery = useQuery({
     queryKey: LIGHT_JOB_KEY,
-    queryFn: () => api.getLightJob({}),
+    queryFn: () => { diagNoteFetch("job"); return api.getLightJob({}); },
     select: selectLightJobView,
     notifyOnChangeProps: ["data"],
   });
@@ -1936,7 +2536,10 @@ const LightWindow = memo(function LightWindow({
     // marking every query stale on success (that made the next
     // observer mount refetch unrelated windows)
     meta: { skipAutoInvalidate: true },
-    mutationFn: () => api.discoverAccessories({}),
+    mutationFn: () => {
+      diagNoteLightOpStart(UI.lightJobTimingDiscover);
+      return api.discoverAccessories({});
+    },
     onSuccess: (result) => {
       if (result.status === "pending" && result.requestId !== null) {
         seedLightJobPending(queryClient, {
@@ -1964,7 +2567,10 @@ const LightWindow = memo(function LightWindow({
     // marking every query stale on success (that made the next
     // observer mount refetch unrelated windows)
     meta: { skipAutoInvalidate: true },
-    mutationFn: () => api.requestLightSync({ auto: false }),
+    mutationFn: () => {
+      diagNoteLightOpStart(UI.lightJobTimingSync);
+      return api.requestLightSync({ auto: false });
+    },
     onSuccess: (result) => {
       if (result.status === "pending" && result.requestId !== null) {
         seedLightJobPending(queryClient, {
@@ -1993,14 +2599,47 @@ const LightWindow = memo(function LightWindow({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
-  // circuit labels by key, for the linked-elsewhere disabled reason
-  // ("already linked to the bed light") in each lamp's list
-  const circuitLabels: Record<RoomLightCircuit, string> = {
-    bed: UI.lightBed,
-    sofa: UI.lightSofa,
-    floor: UI.lightFloor,
-    main: UI.lightMain,
-  };
+  // Stable callbacks for the memoised sections: a section
+  // re-renders only when a value it shows actually changed,
+  // never because a handler closure was recreated.
+  const discover = discoverMut.mutate;
+  const onDiscover = useCallback(() => discover(), [discover]);
+  const setRealLink = realLinkMut.mutate;
+  const onSetRealLink = useCallback(
+    (enabled: boolean) => setRealLink(enabled),
+    [setRealLink],
+  );
+  const setSyncInterval = syncIntervalMut.mutate;
+  const onSetSyncInterval = useCallback(
+    (minutes: number) => setSyncInterval(minutes),
+    [setSyncInterval],
+  );
+  const addLink = addLinkMut.mutate;
+  const onAddLink = useCallback(
+    (
+      circuit: RoomLightCircuit,
+      accessoryName: string,
+      roomName: string | null,
+    ) => addLink({ circuit, accessoryName, roomName }),
+    [addLink],
+  );
+  const removeLink = removeLinkMut.mutate;
+  const onRemoveLink = useCallback(
+    (linkId: number) => removeLink(linkId),
+    [removeLink],
+  );
+  const syncNow = syncNowMut.mutate;
+  const onSyncNow = useCallback(() => syncNow(), [syncNow]);
+  const onToggleExpanded = useCallback((circuit: RoomLightCircuit) => {
+    setExpandedCircuit((prev) => (prev === circuit ? null : circuit));
+  }, []);
+  const linkPending = addLinkMut.isPending || removeLinkMut.isPending;
+  const noteText =
+    jobPending?.kind === "discover"
+      ? UI.lightDiscovering
+      : jobPending?.kind === "sync"
+        ? UI.lightSyncing
+        : lightNote;
   return (
         <section
           role="dialog"
@@ -2032,49 +2671,16 @@ const LightWindow = memo(function LightWindow({
               moves when content expands. Disabled while a
               job runs or for non-owners (discovery is
               owner-only). */}
-          <div className="flex shrink-0 items-center justify-between gap-2 py-2 pl-4 pr-2">
-            {/* Window title as a real header: slightly larger
-                and heavier than the "全部" row below it
-                (14px normal), so the hierarchy reads
-                title > all > lamps instead of the title
-                shrinking to a caption. It truncates
-                (min-w-0) while the buttons keep their size
-                (shrink-0), so on a phone the title never
-                overlaps "HomeKitを反映" or the close button. */}
-            <h2 className="min-w-0 truncate text-[15px] font-medium tracking-[0.08em] text-white">
-              {UI.lightTitle}
-            </h2>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => discoverMut.mutate()}
-                disabled={
-                  discoverMut.isPending ||
-                  jobPending !== null ||
-                  !configData?.available
-                }
-                className="flex items-center gap-1.5 rounded-full border border-white/40 bg-white/15 px-3 py-1.5 text-[12px] font-light tracking-[0.05em] text-white transition-colors hover:bg-white/25 disabled:opacity-50"
-              >
-                <RefreshCw
-                  size={12}
-                  strokeWidth={1.5}
-                  aria-hidden
-                  className={
-                    jobPending?.kind === "discover" ? "animate-spin" : ""
-                  }
-                />
-                {UI.lightReflectHomeKit}
-              </button>
-              <button
-                type="button"
-                onClick={() => onClose()}
-                aria-label={UI.lightWindowCloseAria}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/20"
-              >
-                <X size={16} strokeWidth={1.5} aria-hidden />
-              </button>
-            </div>
-          </div>
+          <LightWindowHeader
+            discoverDisabled={
+              discoverMut.isPending ||
+              jobPending !== null ||
+              !configData?.available
+            }
+            discovering={jobPending?.kind === "discover"}
+            onDiscover={onDiscover}
+            onClose={onClose}
+          />
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-5 sm:px-6 [&>*]:mx-auto [&>*]:w-full [&>*]:max-w-3xl">
             {configQuery.isPending ? (
               <p className="pt-4 text-center text-[12px] font-light tracking-[0.06em] text-white/80">
@@ -2112,34 +2718,15 @@ const LightWindow = memo(function LightWindow({
                   aria-label={UI.lightAll}
                   className="mt-1 overflow-hidden rounded-2xl border border-white/20 bg-white/10"
                 >
-                  <div className="flex items-center justify-between gap-3 border-b border-white/20 bg-white/16 px-3.5 py-3">
-                    <div className="min-w-0">
-                      <p className="text-[14px] font-normal tracking-[0.05em]">
-                        {UI.lightAll}
-                      </p>
-                      {jobPending?.kind === "set" &&
-                        jobPending.circuit === null && (
-                          <p className="mt-0.5 text-[11px] font-light tracking-[0.04em] text-white/65">
-                            {UI.lightOperating}
-                          </p>
-                        )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="w-12 whitespace-nowrap text-right text-[11px] font-light tracking-[0.06em] text-white/75">
-                        {allLightsOn
-                          ? UI.lightOn
-                          : anyLightOn
-                            ? UI.lightSomeOn
-                            : UI.lightOff}
-                      </span>
-                      <LightSwitch
-                        checked={allLightsOn}
-                        mixed={!allLightsOn && anyLightOn}
-                        label={UI.lightToggleAria(UI.lightAll)}
-                        onToggle={onToggleAll}
-                      />
-                    </div>
-                  </div>
+                  <LightAllRow
+                    allLightsOn={allLightsOn}
+                    anyLightOn={anyLightOn}
+                    operating={
+                      jobPending?.kind === "set" &&
+                      jobPending.circuit === null
+                    }
+                    onToggleAll={onToggleAll}
+                  />
                   {/* the four lamps, indented under "all" along a
                       guide line so the parent/child relation reads
                       at a glance. Each row expands (chevron) to the
@@ -2157,180 +2744,39 @@ const LightWindow = memo(function LightWindow({
                   ).map(([circuit, label]) => {
                     const links =
                       configData?.circuits.find((c) => c.circuit === circuit)
-                        ?.links ?? [];
-                    const accessories = configData?.accessories ?? [];
+                        ?.links ?? EMPTY_LINKS;
                     const expanded = expandedCircuit === circuit;
                     const operating =
                       jobPending?.kind === "set" &&
                       (jobPending.circuit === circuit ||
                         jobPending.circuit === null);
                     return (
-                      <div
+                      <LightLampRow
                         key={circuit}
-                        className="relative border-b border-white/10 last:border-b-0"
-                      >
-                        <span
-                          aria-hidden
-                          className="absolute left-0 top-[1.65rem] h-px w-2.5 bg-white/30"
-                        />
-                        <div className="flex items-center justify-between gap-3 py-2.5 pl-3.5 pr-3.5">
-                          <button
-                            type="button"
-                            aria-expanded={expanded}
-                            aria-label={UI.lightLinkListAria(label)}
-                            onClick={() =>
-                              setExpandedCircuit(expanded ? null : circuit)
-                            }
-                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                          >
-                            <span className="min-w-0">
-                              <span className="block text-[13.5px] font-light tracking-[0.05em]">
-                                {label}
-                              </span>
-                              <span className="mt-0.5 block text-[11px] font-light tracking-[0.04em] text-white/65">
-                                {operating
-                                  ? UI.lightOperating
-                                  : links.length > 0
-                                    ? UI.lightLinkedCount(links.length)
-                                    : UI.lightNoLink}
-                              </span>
-                            </span>
-                            <ChevronDown
-                              size={15}
-                              strokeWidth={1.6}
-                              aria-hidden
-                              className={`shrink-0 text-white/70 transition-transform ${expanded ? "rotate-180" : ""}`}
-                            />
-                          </button>
-                          <div className="flex items-center gap-2">
-                            <span className="w-7 text-right text-[11px] font-light tracking-[0.06em] text-white/75">
-                              {roomLights[circuit] ? UI.lightOn : UI.lightOff}
-                            </span>
-                            <LightSwitch
-                              checked={roomLights[circuit]}
-                              label={UI.lightToggleAria(label)}
-                              onToggle={() => onToggleLight(circuit)}
-                            />
-                          </div>
-                        </div>
-                        {expanded && (
-                          <div className="pb-3 pl-3.5 pr-3.5">
-                            {!configData?.available ? (
-                              <p className="text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
-                                {UI.lightNoLink}
-                                <span className="mt-0.5 block text-white/60">
-                                  {UI.lightOwnerOnly}
-                                </span>
-                              </p>
-                            ) : accessories.length === 0 ? (
-                              <p className="text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
-                                {UI.lightNoLink}
-                                <span className="mt-0.5 block text-white/60">
-                                  {UI.lightNoAccessories}
-                                </span>
-                              </p>
-                            ) : (
-                              <ul className="overflow-hidden rounded-2xl border border-white/12 bg-white/[0.08]">
-                                {accessories.map((a) => {
-                                  const link = links.find(
-                                    (l) =>
-                                      l.name === a.name && l.room === a.room,
-                                  );
-                                  // A circuit may link several
-                                  // lights, but one light belongs
-                                  // to one circuit only: a
-                                  // candidate already linked to
-                                  // another circuit is disabled
-                                  // with the reason shown (the
-                                  // server refuses it too). Rows
-                                  // linked to this circuit stay
-                                  // enabled so they can be
-                                  // unlinked, which makes the
-                                  // light selectable elsewhere.
-                                  const linkedElsewhere = link
-                                    ? undefined
-                                    : configData?.circuits.find(
-                                        (c) =>
-                                          c.circuit !== circuit &&
-                                          c.links.some(
-                                            (l) =>
-                                              l.name === a.name &&
-                                              l.room === a.room,
-                                          ),
-                                      );
-                                  const disabledReason =
-                                    !link && linkedElsewhere
-                                      ? UI.lightLinkedTo(
-                                          circuitLabels[
-                                            linkedElsewhere.circuit
-                                          ],
-                                        )
-                                      : null;
-                                  const accessoryState =
-                                    a.reachable === false
-                                      ? UI.lightAccessoryUnreachable
-                                      : a.isOn === true
-                                        ? UI.lightAccessoryOn
-                                        : a.isOn === false
-                                          ? UI.lightAccessoryOff
-                                          : "";
-                                  return (
-                                    <li
-                                      key={a.id}
-                                      className={`flex items-center justify-between gap-3 border-b border-white/10 px-3 py-2 last:border-b-0 ${
-                                        disabledReason ? "opacity-55" : ""
-                                      }`}
-                                    >
-                                      <span className="min-w-0">
-                                        <span className="block truncate text-[12.5px] font-light tracking-[0.04em]">
-                                          {a.room
-                                            ? `${a.name}（${a.room}）`
-                                            : a.name}
-                                        </span>
-                                        <span className="mt-0.5 block text-[11px] font-light tracking-[0.04em] text-white/60">
-                                          {[
-                                            disabledReason,
-                                            accessoryState,
-                                          ]
-                                            .filter(Boolean)
-                                            .join("・")}
-                                        </span>
-                                      </span>
-                                      <LightSwitch
-                                        checked={link !== undefined}
-                                        disabled={
-                                          disabledReason !== null ||
-                                          addLinkMut.isPending ||
-                                          removeLinkMut.isPending
-                                        }
-                                        label={
-                                          disabledReason
-                                            ? `${UI.lightLinkToggleAria(a.name, label)}（${disabledReason}）`
-                                            : UI.lightLinkToggleAria(
-                                                a.name,
-                                                label,
-                                              )
-                                        }
-                                        onToggle={() => {
-                                          if (link) {
-                                            removeLinkMut.mutate(link.id);
-                                          } else {
-                                            addLinkMut.mutate({
-                                              circuit,
-                                              accessoryName: a.name,
-                                              roomName: a.room,
-                                            });
-                                          }
-                                        }}
-                                      />
-                                    </li>
-                                  );
-                                })}
-                              </ul>
-                            )}
-                          </div>
-                        )}
-                      </div>
+                        circuit={circuit}
+                        label={label}
+                        on={roomLights[circuit]}
+                        linkCount={links.length}
+                        operating={operating}
+                        expanded={expanded}
+                        available={configData?.available ?? false}
+                        accessories={
+                          expanded
+                            ? (configData?.accessories ?? EMPTY_ACCESSORIES)
+                            : null
+                        }
+                        links={expanded ? links : null}
+                        circuits={
+                          expanded
+                            ? (configData?.circuits ?? EMPTY_CIRCUITS)
+                            : null
+                        }
+                        linkPending={linkPending}
+                        onToggleExpanded={onToggleExpanded}
+                        onToggleLight={onToggleLight}
+                        onAddLink={onAddLink}
+                        onRemoveLink={onRemoveLink}
+                      />
                     );
                   })}
                   </div>
@@ -2342,24 +2788,12 @@ const LightWindow = memo(function LightWindow({
                     is on, so the two belong together instead of
                     the interval sitting at the bottom under the
                     discovery settings. */}
-                <div className="flex items-start justify-between gap-3 pb-1 pt-4">
-                  <div className="min-w-0">
-                    <p className="text-[14px] font-light tracking-[0.05em]">
-                      {UI.lightRealLink}
-                    </p>
-                    <p className="mt-0.5 text-[11px] font-light leading-relaxed tracking-[0.04em] text-white/65">
-                      {UI.lightRealLinkHint}
-                    </p>
-                  </div>
-                  <LightSwitch
-                    checked={configData?.realLink ?? false}
-                    label={UI.lightToggleAria(UI.lightRealLink)}
-                    disabled={!configData?.available || realLinkMut.isPending}
-                    onToggle={() =>
-                      realLinkMut.mutate(!(configData?.realLink ?? false))
-                    }
-                  />
-                </div>
+                <LightRealLinkSection
+                  available={configData?.available ?? false}
+                  realLink={configData?.realLink ?? false}
+                  pending={realLinkMut.isPending}
+                  onSetRealLink={onSetRealLink}
+                />
 
                 {configData?.available && (
                 <>
@@ -2369,99 +2803,26 @@ const LightWindow = memo(function LightWindow({
                     button together here — not in the header,
                     whose button fetches the HomeKit light
                     list instead (see the header comment) */}
-                <div className="pb-1 pt-2">
-                  <div className="flex items-center justify-between gap-3">
-                    <p className="text-[12px] font-light tracking-[0.06em] text-white/85">
-                      {UI.lightSyncInterval}
-                    </p>
-                    <select
-                      aria-label={UI.lightSyncInterval}
-                      value={configData.syncIntervalMin}
-                      disabled={syncIntervalMut.isPending}
-                      onChange={(e) =>
-                        syncIntervalMut.mutate(Number(e.target.value))
-                      }
-                      className="rounded-full border border-white/30 bg-white/85 px-3 py-1.5 text-[12px] font-light tracking-[0.03em] text-[#2c4f73] outline-none disabled:opacity-50"
-                    >
-                      {[0, 1, 3, 5, 10, 30].map((n) => (
-                        <option key={n} value={n}>
-                          {n === 0
-                            ? UI.lightSyncOff
-                            : UI.lightSyncMinutes(n)}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <p className="mt-1 text-[11px] font-light leading-relaxed tracking-[0.04em] text-white/65">
-                    {UI.lightSyncIntervalHint}
-                  </p>
-                  <div className="mt-2 flex items-center justify-between gap-3">
-                    <p className="min-w-0 text-[11px] font-light tracking-[0.04em] text-white/60">
-                      {configData.lastSyncAt
-                        ? UI.lightLastSync(
-                            formatTime(new Date(configData.lastSyncAt)),
-                          )
-                        : UI.lightNotSynced}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => syncNowMut.mutate()}
-                      disabled={
-                        syncNowMut.isPending ||
-                        jobPending !== null ||
-                        !configData.realLink
-                      }
-                      className="shrink-0 rounded-full border border-white/40 bg-white/15 px-3.5 py-1.5 text-[12px] font-light tracking-[0.05em] text-white transition-colors hover:bg-white/25 disabled:opacity-50"
-                    >
-                      {UI.lightSyncNow}
-                    </button>
-                  </div>
-                </div>
+                <LightSyncSection
+                  syncIntervalMin={configData.syncIntervalMin}
+                  lastSyncAt={configData.lastSyncAt}
+                  realLink={configData.realLink}
+                  jobRunning={jobPending !== null}
+                  syncPending={syncNowMut.isPending}
+                  intervalPending={syncIntervalMut.isPending}
+                  onSetSyncInterval={onSetSyncInterval}
+                  onSyncNow={onSyncNow}
+                />
                 </>
                 )}
 
-                {(lightNote ||
-                  jobPending?.kind === "discover" ||
-                  jobPending?.kind === "sync") && (
-                  <p
-                    role="status"
-                    className="mb-1 rounded-2xl border border-white/20 bg-[rgba(36,64,96,0.45)] px-3 py-2 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/85"
-                  >
-                    {jobPending?.kind === "discover"
-                      ? UI.lightDiscovering
-                      : jobPending?.kind === "sync"
-                        ? UI.lightSyncing
-                        : lightNote}
-                  </p>
-                )}
-
-                {!configData?.available ? (
-                  <p className="pt-2 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/75">
-                    {UI.lightOwnerOnly}
-                  </p>
-                ) : (
-                  <>
-                    {/* bottom of the window: only, while
-                        nothing has been fetched yet, the note
-                        pointing at the header's
-                        "HomeKitを反映" button. There is no
-                        "list as of …" label: the list has no
-                        area of its own any more (candidates
-                        live inside each lamp row), so an as-of
-                        line at the bottom named nothing. The
-                        last-sync time is a different thing and
-                        stays in the sync area above. No
-                        explanatory paragraph about linking
-                        here, and no sync button — that lives
-                        in the sync area under the real-link
-                        toggle. */}
-                    {configData.accessories.length === 0 && (
-                      <p className="mt-2.5 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
-                        {UI.lightNoAccessories}
-                      </p>
-                    )}
-                  </>
-                )}
+                <LightNoteSection
+                  noteText={noteText}
+                  available={configData?.available ?? false}
+                  accessoriesEmpty={
+                    (configData?.accessories.length ?? 0) === 0
+                  }
+                />
               </>
             )}
           </div>
@@ -2640,6 +3001,7 @@ const LightChoiceWindow = memo(function LightChoiceWindow({
 });
 
 export function App() {
+  diagNoteRender("app");
   const heroRef = useRef<HeroHandle>(null);
   const [now, setNow] = useState(() => new Date());
   const [hintVisible, setHintVisible] = useState(true);
@@ -2930,7 +3292,7 @@ export function App() {
     async (requestId: number): Promise<TalkReplyData> => {
       const data = await queryClient.fetchQuery({
         queryKey: ["talkReply", requestId],
-        queryFn: () => api.getTalkReply({ requestId }),
+        queryFn: () => { diagNoteFetch("talk"); return api.getTalkReply({ requestId }); },
         // always read the server's latest state (the watcher's
         // staleTime Infinity must not serve a cached snapshot
         // here); an in-flight watcher refetch is deduped by
@@ -3033,14 +3395,14 @@ export function App() {
   // leaves alone instead of the whole page.
   const lightConfigQuery = useQuery({
     queryKey: LIGHT_CONFIG_KEY,
-    queryFn: () => api.getLightConfig({}),
+    queryFn: () => { diagNoteFetch("config"); return api.getLightConfig({}); },
     select: selectLightConfigForApp,
     notifyOnChangeProps: ["data"],
   });
   const lightConfig = lightConfigQuery.data;
   const lightRoomQuery = useQuery({
     queryKey: LIGHT_ROOM_KEY,
-    queryFn: () => api.getLightRoom({}),
+    queryFn: () => { diagNoteFetch("room"); return api.getLightRoom({}); },
     select: selectLightRoomForApp,
     notifyOnChangeProps: ["data"],
   });
@@ -3123,6 +3485,7 @@ export function App() {
     onError: () => setLightNote(UI.lightStartFailed),
   });
   const toggleLightImpl = (circuit: RoomLightCircuit) => {
+    diagNoteLightOpStart(`${UI.lightJobTimingSet}:${circuit}`);
     const on = !roomLightsRef.current[circuit];
     lastLocalLightAtRef.current = Date.now();
     setRoomLights((prev) => ({ ...prev, [circuit]: on }));
@@ -3176,6 +3539,7 @@ export function App() {
   const anyLightOn =
     roomLights.bed || roomLights.sofa || roomLights.floor || roomLights.main;
   const toggleAllLightsImpl = () => {
+    diagNoteLightOpStart(`${UI.lightJobTimingSet}:all`);
     const on = !allLightsOn;
     lastLocalLightAtRef.current = Date.now();
     setRoomLights({ bed: on, sofa: on, floor: on, main: on });
@@ -3205,6 +3569,9 @@ export function App() {
     lightJobRequestId: number | null;
     lightJobCircuit: RoomLightCircuit | null;
   }) => {
+    diagNoteLightOpStart(
+      `${UI.lightJobTimingSet}:chat:${outcome.lightJobCircuit ?? "all"}`,
+    );
     if (outcome.room) {
       lastLocalLightAtRef.current = Date.now();
       setRoomLights(outcome.room);
@@ -3307,6 +3674,7 @@ export function App() {
         .requestLightSync({ auto: true })
         .then((result) => {
           if (result.status === "pending" && result.requestId !== null) {
+            diagNoteLightOpStart(UI.lightJobTimingAutoSync);
             seedLightJobPending(queryClient, {
               requestId: result.requestId,
               kind: "sync",
@@ -3596,7 +3964,9 @@ export function App() {
           talkClientTotalMsRef.current,
         ) +
         "\n" +
-        formatLightJobTimings(lightJobTimingsRef.current);
+        formatLightJobTimings(lightJobTimingsRef.current) +
+        "\n" +
+        formatReloadDiag();
       const el = diagPreRef.current;
       if (el && text !== lastText) {
         lastText = text;

@@ -26,6 +26,11 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { pickIdleLine, type IdlePlace, type WeatherKind } from "./scene";
 import { INTERACTION_LINES } from "./lines";
+import {
+  diagNoteContextLost,
+  diagNoteContextRestored,
+  diagNoteQuality,
+} from "./reloadDiag";
 // NOTE (publishing): assets/character.glb and the space icon (icon.webp)
 // are included only because the room needs them to run. Their
 // redistribution rights are unconfirmed, so exclude both when
@@ -931,6 +936,7 @@ export class RoomScene {
     const rendererName = probe && dbg ? String(probe.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "";
     const softwareGL = /swiftshader|llvmpipe|software/i.test(rendererName);
     if (softwareGL) this.qualityTier = 3;
+    diagNoteQuality(this.qualityTier);
     this.renderer = new THREE.WebGLRenderer({ antialias: !softwareGL, alpha: false, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(softwareGL ? 1 : Math.min(window.devicePixelRatio || 1, 1.25));
     this.renderer.shadowMap.enabled = !softwareGL;
@@ -1203,11 +1209,13 @@ export class RoomScene {
   private onContextLost = (e: Event) => {
     e.preventDefault();
     this.contextLost = true;
+    diagNoteContextLost();
     this.stop();
   };
 
   private onContextRestored = () => {
     this.contextLost = false;
+    diagNoteContextRestored();
     // force the renderer size to be re-applied on the new context
     this.appliedW = 0;
     this.appliedH = 0;
@@ -4027,6 +4035,7 @@ export class RoomScene {
     if (this.slowTime < 5) return;
     this.slowTime = 0;
     this.qualityTier++;
+    diagNoteQuality(this.qualityTier);
     this.applyFurVisibility();
     if (this.qualityTier === 1) {
       // one gentle step (1.25 → 1.1), never an increase
