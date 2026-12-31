@@ -138,6 +138,7 @@ const ClockWeather = memo(function ClockWeather({
   weatherState: WeatherState;
   onReloadWeather: () => void;
 }) {
+  diagNoteRender("heroClock");
   const WeatherIcon = weather ? WEATHER_ICON[weather.kind] : CloudSun;
   const dateLabel = `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
   const timeLabel = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
@@ -213,6 +214,7 @@ const SpeechBubble = memo(function SpeechBubble({
   text: string | null;
   bubbleRef: RefObject<HTMLDivElement | null>;
 }) {
+  diagNoteRender("heroBubble");
   if (!text) return null;
   return (
         <div
@@ -234,6 +236,7 @@ const HintStrip = memo(function HintStrip({
   visible: boolean;
   raised: boolean;
 }) {
+  diagNoteRender("heroHint");
   if (!visible) return null;
   return (
         <div

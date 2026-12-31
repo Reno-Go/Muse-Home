@@ -261,12 +261,29 @@ const LIGHT_CIRCUIT_LABEL: Record<LightCircuit, string> = {
   main: "照明",
 };
 
+// Approval-report protocol for light jobs. The report goes
+// in before the HomeKit command (the agent is stuck inside
+// the command while a permission card waits, so it cannot
+// report then). When the command returns and the result
+// save is the agent's next action, the agent must NOT call
+// clear=true first: the completion save closes the report
+// itself, and device recordings (2026-12-31 16:44 / 16:46)
+// show the page restarting in the same session right after
+// a completion save. Restarts can happen at other times
+// too, so this is a mitigation, not a claimed root fix:
+// the completion path keeps its round trips and
+// invalidation events to the minimum (one save, one
+// invalidation event — see invalidateKeys in actions.ts). Clear is only for moving on to work other
+// than the result save, so the guidance window never
+// lingers over unrelated work. Guidance display conditions
+// are unchanged (manual light 15s, ordinary 5s, never for
+// automatic sync).
 function lightApprovalInstruction(
   slug: string,
   nonce: string,
   requestId: number,
 ): string {
-  return `HomeKitコマンド（ペアリング済み端末のコマンド）を実行する場合は、そのコマンドの直前に必ず ${slug} スペースの reportLightAwaitingApproval を requestId=${requestId}、nonce="${nonce}" で呼んでから実行してください。許可カード待ちの間、あなたはそのコマンドの中で止まっていて報告できないため、事前報告がホーム画面へ案内を出す唯一の経路です（許可カードの選択をスペースへ通知するhooksやAPIはありません）。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけ案内ウィンドウを出すので、許可が不要・許可済みで猶予内に終わったジョブではウィンドウは出ません（5秒基準ではありません。だから可能性の段階で報告して構いません。画面が自動で始める双方向同期では案内ウィンドウ自体を表示しませんが、報告と取り下げは同じように行ってください）。permissions.list_active 等で確認できる場合は、読み取り（home.accessories.list 等）と書き込み（home.accessory.set 等）の恒常許可を別々に確認してください：読み取りが許可済みでも書き込みが許可済みとは限らないため、該当する操作の恒常許可が確認できた場合だけ報告を省略し、不明・未確認なら従来通り報告すること。コマンドが戻ったら（許可された・断られた・失敗した、いずれでも）結果保存より前に速やかに reportLightAwaitingApproval を requestId=${requestId}、nonce="${nonce}"、clear=true で呼んで報告を取り下げてください。取り下げないと、許可済みの状態でも案内ウィンドウが出続けてしまいます。連続するコマンドは1回の報告でまとめて構いませんが、結果保存以外の作業に移る前には必ず clear し、後でまたコマンドを実行する時は改めて報告してください。最終結果の保存がすぐ次に来る場合だけ clear を省略して構いません（保存時点で自動で閉じます）。対象の照明が複数ある場合は、照明ごとにコマンドを分けず、home.accessory.set の steps 配列等で可能な限り1回のまとめた呼び出しで操作し、状態確認も必要最小限にまとめてください（コマンド往復の回数がそのままジョブの遅さになるためです）。結果の保存も1回だけにしてください。`;
+  return `HomeKitコマンド（ペアリング済み端末のコマンド）を実行する場合は、そのコマンドの直前に必ず ${slug} スペースの reportLightAwaitingApproval を requestId=${requestId}、nonce="${nonce}" で呼んでから実行してください。許可カード待ちの間、あなたはそのコマンドの中で止まっていて報告できないため、事前報告がホーム画面へ案内を出す唯一の経路です（許可カードの選択をスペースへ通知するhooksやAPIはありません）。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけ案内ウィンドウを出すので、許可が不要・許可済みで猶予内に終わったジョブではウィンドウは出ません（5秒基準ではありません。だから可能性の段階で報告して構いません。画面が自動で始める双方向同期では案内ウィンドウ自体を表示しませんが、報告は同じように行ってください（取り下げは下記の原則通りです））。permissions.list_active 等で確認できる場合は、読み取り（home.accessories.list 等）と書き込み（home.accessory.set 等）の恒常許可を別々に確認してください：読み取りが許可済みでも書き込みが許可済みとは限らないため、該当する操作の恒常許可が確認できた場合だけ報告を省略し、不明・未確認なら従来通り報告すること。コマンドが戻ったら（許可された・断られた・失敗した、いずれでも）、次のアクションが結果保存（saveLightResult / saveDiscoveredAccessories / saveLightSync）になる場合は clear=true の取り下げを呼ばず、そのまま結果保存へ進んでください。結果保存の時点で報告は自動で閉じます（完了保存直後にページが同一セッションで再起動する実機記録があるため、完了前後の余分な往復を減らす原則です）。結果保存以外の作業へ移る場合だけ、移る前に reportLightAwaitingApproval を requestId=${requestId}、nonce="${nonce}"、clear=true で呼んで報告を取り下げてください。取り下げないと、許可済みの状態でも案内ウィンドウが出続けてしまいます。連続するコマンドは1回の報告でまとめて構いませんが、後でまたコマンドを実行する時は改めて報告してください。対象の照明が複数ある場合は、照明ごとにコマンドを分けず、home.accessory.set の steps 配列等で可能な限り1回のまとめた呼び出しで操作し、状態確認も必要最小限にまとめてください（コマンド往復の回数がそのままジョブの遅さになるためです）。結果の保存も1回だけにしてください。`;
 }
 
 

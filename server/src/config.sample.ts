@@ -10,28 +10,31 @@ export const USER_NAME = "{{userName}}";
 export const CHARACTER_NAME = "{{characterName}}";
 export const SPACE_SLUG = "{{spaceSlug}}";
 
-// Optional VM-side TTS (see README "Voice"): the voice name,
-// reading instructions, and model sent to the resident local
-// TTS service's speech endpoint, reached over a Unix socket
-// (HOME_TTS_SOCKET, main route — a resident daemon you run on
-// the VM accepts the request at once and returns the audio on
-// the same socket) or explicitly configured HTTP
-// (HOME_TTS_URL). Empty means the field is omitted and the
-// service's own default applies. Put your real voice /
-// instructions / model only in the gitignored config.ts, never
-// in this sample; HOME_TTS_VOICE / HOME_TTS_INSTRUCTIONS /
-// HOME_TTS_MODEL environment variables override these when set.
-// TTS_HTTP_LANGS lists the reply languages the resident
-// service (socket / HTTP routes) serves; other languages use
-// the wrapper command / device voice instead (narrow it if
-// your service speaks one language).
+// Optional VM-side TTS (see README "VM-side install"): the
+// voice name, reading instructions, and model sent to the
+// resident daemon you run on the VM, reached over a Unix
+// socket only (HOME_TTS_SOCKET — the daemon accepts the
+// request at once and returns the audio on the same socket;
+// there is no HTTP or wrapper-command route to configure).
+// Empty means the field is omitted and the daemon's own
+// default applies. Put your real voice / instructions / model
+// only in the gitignored config.ts, never in this sample;
+// HOME_TTS_VOICE / HOME_TTS_INSTRUCTIONS / HOME_TTS_MODEL
+// environment variables override these when set.
+// TTS_DAEMON_LANGS lists the reply languages the daemon
+// serves; other languages fall through to the insurance queue
+// / device voice instead (narrow it if your daemon speaks one
+// language). An existing real config still carrying the legacy
+// TTS_HTTP_LANGS name is honoured as the same setting, so it
+// keeps working untouched.
 export const TTS_VOICE = "";
 export const TTS_INSTRUCTIONS = "";
 export const TTS_MODEL = "";
-export const TTS_HTTP_LANGS: readonly string[] = ["ja", "en"];
+export const TTS_DAEMON_LANGS: readonly string[] = ["ja", "en"];
 
 // Optional authenticated insurance voice worker (see README
-// "Voice"): the daemon route above is always tried first at
+// "VM-side install"): the daemon route above is always tried
+// first at
 // reply-save time. Only when it fails and this holds the
 // SHA-256 hex digest of a token you generated for your
 // VM-side worker is the reply enqueued for that worker, which

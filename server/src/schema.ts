@@ -212,14 +212,12 @@ export const talkRequests = sqliteTable("talk_requests", {
   // worker-supplied worker-* code) when both legs failed.
   // While the insurance queue is still pending the daemon
   // codes are recorded here but not exposed as a final
-  // failure (see talkTimings in actions.ts). Handler codes: the
-  // Unix socket leg (socket-unreachable / socket-error /
-  // socket-timeout / socket-invalid-audio), the HTTP leg
-  // (http-unreachable / http-error / http-timeout /
-  // http-invalid-audio), and the wrapper leg (no-command /
-  // not-accessible / spawn-error / exit-nonzero / no-output /
-  // invalid-audio / timeout / error), joined with "+" when
-  // several legs failed — shown in
+  // failure (see talkTimings in actions.ts). Handler codes
+  // are the Unix-socket daemon route's (socket-unreachable /
+  // socket-error / socket-timeout / socket-invalid-audio /
+  // socket-disabled / socket-lang-unsupported); rows saved
+  // before the unused HTTP/wrapper legs were removed may
+  // still hold those legs' codes. Shown in
   // the diagnostic readout so a silent fallback can be told
   // apart from a playback failure. Null when audio was saved
   // or voice was off. Never carries reply text or paths.
@@ -239,12 +237,12 @@ export const talkRequests = sqliteTable("talk_requests", {
     enum: ["pinned", "transient"],
   }),
   // What the cache actually did for this reply, reported by
-  // the daemon (x-home-voice-cache header), the wrapper (its
-  // stdout status line), or the insurance agent on complete:
-  // pinned-hit / pinned-miss / transient-hit /
-  // transient-miss, or "bypass" when no cache sat on the leg
-  // that produced the audio (direct HTTP, cache disabled,
-  // pre-two-class wrapper). Null when unmeasured (old daemon
+  // the daemon (x-home-voice-cache header) or the insurance
+  // agent on complete (from the VM-side wrapper's stdout
+  // status line): pinned-hit / pinned-miss / transient-hit /
+  // transient-miss, or "bypass" when no cache sat on the
+  // generation (cache disabled, pre-two-class setup). Null
+  // when unmeasured (old daemon
   // without the header, supplied audio, insurance agent did
   // not report, voice off/failed) — a hit is never inferred
   // from a short TTS span. Shown in the diagnostic readout
@@ -461,8 +459,12 @@ export const lightRequests = sqliteTable("light_requests", {
   awaitingApprovalAt: integer("awaiting_approval_at", {
     mode: "timestamp_ms",
   }),
-  // When the agent cleared the approval report (the HomeKit
-  // command returned) and when the final result was saved,
+  // When the approval report was cleared — by the agent's
+  // clear=true when it moves on to other work, or by the
+  // completion save itself when the save is the agent's
+  // next action after the command returns (the agent does
+  // not clear first in that case; see prompts.ts) — and
+  // when the final result was saved,
   // for the diagnostic light-job round trip (job start →
   // approval report → command return → result save): the
   // button route is not a conversation, but its write is

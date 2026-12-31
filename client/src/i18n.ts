@@ -152,6 +152,9 @@ const ja = {
   reloadDiagQuality: "画質段階",
   reloadDiagQualityChanged: "変更",
   reloadDiagContextLost: "GL喪失",
+  reloadDiagJournal: "直近イベント",
+  reloadDiagLastAlive: "最終生存",
+  reloadDiagPrevAlive: "前回ページ",
   // running-work card
   taskCheckAria: "メインチャットとサブチャットで実行中の作業を確認する",
   taskTitle: "実行中の作業",
@@ -381,6 +384,9 @@ const en: typeof ja = {
   reloadDiagQuality: "quality tier",
   reloadDiagQualityChanged: "changed",
   reloadDiagContextLost: "GL lost",
+  reloadDiagJournal: "recent events",
+  reloadDiagLastAlive: "last alive",
+  reloadDiagPrevAlive: "prev page",
   taskCheckAria:
     "Check the work running in the main chat and sub chats",
   taskTitle: "Running work",

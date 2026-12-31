@@ -49,12 +49,45 @@
 //   step reallocates the drawing buffer (whole-room flicker),
 //   and a lost context blanks the canvas; both are stamped so
 //   they can be matched against the operation times.
+// - event journal: the last 24 events before/after this boot
+//   (fixed event codes + clock times only, kept in
+//   sessionStorage as a ring buffer), so after a same-session
+//   reboot the sequence that led into it — light finish,
+//   visibility change, blur, resize, error, window open/close,
+//   chat send, reply shown, voice start/blocked/end, then
+//   boot — can be read in order with each event's offset from
+//   this boot. The reboot itself is a host-side event; this
+//   journal does not suppress it and is not a root-cause fix
+//   for any one trigger (a reboot can also happen away from a
+//   light finish) — it only makes the moments before it
+//   traceable. Consecutive repeats of one code (resize storms,
+//   error repeats) coalesce into one entry with a count, and
+//   coalesced updates persist at most once a second, so the
+//   journal cannot turn into a storage-write storm. No
+//   personal data, location, accessory id, request id, chat
+//   text, or error message/stack is ever recorded: codes are
+//   a fixed allow-list, validated again on restore.
+// - last alive: the previous page's last known-alive time
+//   (updated by journal events and by App's existing 20-second
+//   clock timer — no new polling, no extra render), so the
+//   gap between "the old page was certainly alive" and this
+//   boot bounds when the reboot happened.
 
 import { UI } from "./i18n";
 
 export type ReloadDiagRenderName =
   | "app"
   | "hero"
+  | "heroClock"
+  | "heroBubble"
+  | "heroHint"
+  | "sideButtons"
+  | "taskCard"
+  | "historyWindow"
+  | "approvalWindow"
+  | "choiceWindow"
+  | "jobWatcher"
+  | "talkWatcher"
   | "lightWindow"
   | "lightHeader"
   | "lightAll"
@@ -63,6 +96,91 @@ export type ReloadDiagRenderName =
   | "lightRealLink"
   | "lightSync"
   | "lightNote";
+
+// Fixed journal event codes (see the header note). Producers
+// pass only one of these; nothing free-form can enter the
+// journal, so no text/id can leak into storage or the readout.
+export type ReloadDiagEventCode =
+  | "boot"
+  | "visibility-hidden"
+  | "visibility-visible"
+  | "pagehide"
+  | "pageshow"
+  | "pageshow-persisted"
+  | "blur"
+  | "focus"
+  | "online"
+  | "offline"
+  | "freeze"
+  | "resume"
+  | "resize"
+  | "vv-resize"
+  | "error"
+  | "unhandledrejection"
+  | "win-light-open"
+  | "win-light-close"
+  | "win-history-open"
+  | "win-history-close"
+  | "win-approval-open"
+  | "win-approval-close"
+  | "win-choice-open"
+  | "win-choice-close"
+  | "win-diag-open"
+  | "win-diag-close"
+  | "chat-send"
+  | "reply-shown"
+  | "voice-start"
+  | "voice-blocked"
+  | "voice-end"
+  | "light-op"
+  | "light-job"
+  | "light-approval"
+  | "light-finish";
+
+const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
+  "boot",
+  "visibility-hidden",
+  "visibility-visible",
+  "pagehide",
+  "pageshow",
+  "pageshow-persisted",
+  "blur",
+  "focus",
+  "online",
+  "offline",
+  "freeze",
+  "resume",
+  "resize",
+  "vv-resize",
+  "error",
+  "unhandledrejection",
+  "win-light-open",
+  "win-light-close",
+  "win-history-open",
+  "win-history-close",
+  "win-approval-open",
+  "win-approval-close",
+  "win-choice-open",
+  "win-choice-close",
+  "win-diag-open",
+  "win-diag-close",
+  "chat-send",
+  "reply-shown",
+  "voice-start",
+  "voice-blocked",
+  "voice-end",
+  "light-op",
+  "light-job",
+  "light-approval",
+  "light-finish",
+]);
+
+interface JournalEntry {
+  code: ReloadDiagEventCode;
+  at: number;
+  /** coalesced repeats of this code (1 = single occurrence) */
+  n: number;
+}
 
 export type ReloadDiagFetchName =
   | "config"
@@ -103,20 +221,40 @@ interface ReloadDiagState {
   contextLostCount: number;
   contextLostAt: number | null;
   contextRestoredAt: number | null;
+  // event journal (ring buffer, oldest first) and last-alive
+  // stamps: prevLastAliveAt is the previous page's final
+  // known-alive time as read at this boot (null on the first
+  // boot of a session), lastAliveAt is this page's latest.
+  journal: JournalEntry[];
+  prevLastAliveAt: number | null;
+  lastAliveAt: number;
 }
 
 const BOOT_COUNT_KEY = "home-boot-count";
 const BOOT_AT_KEY = "home-boot-at";
 const OP_KEY = "home-reload-diag-op";
+const JOURNAL_KEY = "home-reload-diag-journal";
+const ALIVE_KEY = "home-reload-diag-alive";
 
-function readBoot(): { count: number; prevAt: number | null } {
+// Journal bounds: the last 24 entries are kept; consecutive
+// repeats of one code within the coalesce window fold into
+// the last entry (count + latest time), and a coalesced
+// update is written to storage at most once a second — a
+// resize/error storm therefore costs neither ring slots nor
+// a write per event, while a distinct event always persists
+// at once (it may be the last thing before a reboot).
+const JOURNAL_MAX = 24;
+const JOURNAL_COALESCE_MS = 2000;
+const JOURNAL_PERSIST_MIN_MS = 1000;
+
+function readBoot(now: number): { count: number; prevAt: number | null } {
   try {
     const prevCount = Number(sessionStorage.getItem(BOOT_COUNT_KEY));
     const prevAt = Number(sessionStorage.getItem(BOOT_AT_KEY));
     const count =
       Number.isFinite(prevCount) && prevCount > 0 ? prevCount + 1 : 1;
     sessionStorage.setItem(BOOT_COUNT_KEY, String(count));
-    sessionStorage.setItem(BOOT_AT_KEY, String(Date.now()));
+    sessionStorage.setItem(BOOT_AT_KEY, String(now));
     return {
       count,
       prevAt: Number.isFinite(prevAt) && prevAt > 0 ? prevAt : null,
@@ -204,12 +342,84 @@ function persistOp(): void {
   }
 }
 
-const boot = readBoot();
+// Persisted journal: [code, atMs, count] tuples only. Codes
+// are re-validated against the allow-list on restore, so
+// nothing but a known code + times can ever be displayed.
+function readPersistedJournal(): JournalEntry[] {
+  try {
+    const raw = sessionStorage.getItem(JOURNAL_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const entries: JournalEntry[] = [];
+    for (const item of parsed) {
+      if (!Array.isArray(item)) continue;
+      const [code, at, n] = item as [unknown, unknown, unknown];
+      if (typeof code !== "string" || !EVENT_CODES.has(code)) continue;
+      if (typeof at !== "number" || !Number.isFinite(at) || at <= 0)
+        continue;
+      entries.push({
+        code: code as ReloadDiagEventCode,
+        at,
+        n:
+          typeof n === "number" && Number.isFinite(n) && n >= 1
+            ? Math.floor(n)
+            : 1,
+      });
+    }
+    return entries.slice(-JOURNAL_MAX);
+  } catch {
+    return [];
+  }
+}
+
+let journalPersistedAt = 0;
+let journalDirty = false;
+
+function persistJournal(force: boolean): void {
+  const now = Date.now();
+  if (!force && now - journalPersistedAt < JOURNAL_PERSIST_MIN_MS) {
+    journalDirty = true;
+    return;
+  }
+  try {
+    sessionStorage.setItem(
+      JOURNAL_KEY,
+      JSON.stringify(
+        reloadDiag.journal.map((e) => [e.code, e.at, e.n]),
+      ),
+    );
+    journalPersistedAt = now;
+    journalDirty = false;
+  } catch {
+    // storage is optional; the in-memory journal still reports
+  }
+}
+
+function persistAlive(): void {
+  try {
+    sessionStorage.setItem(ALIVE_KEY, String(reloadDiag.lastAliveAt));
+  } catch {
+    // storage is optional
+  }
+}
+
+const bootAtMs = Date.now();
+const boot = readBoot(bootAtMs);
 const restoredOp = readPersistedOp();
+const restoredJournal = readPersistedJournal();
+const prevLastAliveAt = ((): number | null => {
+  try {
+    const at = Number(sessionStorage.getItem(ALIVE_KEY));
+    return Number.isFinite(at) && at > 0 && at <= bootAtMs ? at : null;
+  } catch {
+    return null;
+  }
+})();
 
 export const reloadDiag: ReloadDiagState = {
   bootCount: boot.count,
-  bootAt: Date.now(),
+  bootAt: bootAtMs,
   prevBootAt: boot.prevAt,
   navType: navigationType(),
   restores: 0,
@@ -226,6 +436,16 @@ export const reloadDiag: ReloadDiagState = {
   renders: {
     app: 0,
     hero: 0,
+    heroClock: 0,
+    heroBubble: 0,
+    heroHint: 0,
+    sideButtons: 0,
+    taskCard: 0,
+    historyWindow: 0,
+    approvalWindow: 0,
+    choiceWindow: 0,
+    jobWatcher: 0,
+    talkWatcher: 0,
     lightWindow: 0,
     lightHeader: 0,
     lightAll: 0,
@@ -240,17 +460,121 @@ export const reloadDiag: ReloadDiagState = {
   contextLostCount: 0,
   contextLostAt: null,
   contextRestoredAt: null,
+  journal: restoredJournal,
+  prevLastAliveAt,
+  lastAliveAt: bootAtMs,
 };
 
-// A back/forward-cache restore brings the same page back
-// without re-running this module: count it separately so it is
-// never mistaken for a reload (boot count does not move).
+/**
+ * Record one journal event (fixed code + time only). `atMs`
+ * is for stamps learned after the fact (a light job's server
+ * start/approval/finish times): the entry keeps that time so
+ * the sequence stays chronological even when this page only
+ * saw the result after a reboot; an identical code+time
+ * already journalled is not duplicated. Consecutive repeats
+ * of one code coalesce (see JOURNAL_COALESCE_MS). Writing
+ * here touches no React state, so recording cannot itself
+ * cause a render or a refetch.
+ */
+export function diagNoteEvent(
+  code: ReloadDiagEventCode,
+  atMs?: number,
+): void {
+  const at =
+    atMs !== undefined && Number.isFinite(atMs) && atMs > 0
+      ? atMs
+      : Date.now();
+  if (at > reloadDiag.lastAliveAt && at <= Date.now()) {
+    reloadDiag.lastAliveAt = at;
+  }
+  const journal = reloadDiag.journal;
+  const last = journal[journal.length - 1];
+  if (
+    code !== "boot" &&
+    atMs !== undefined &&
+    journal.some((e) => e.code === code && Math.abs(at - e.at) <= 1000)
+  ) {
+    // the same server-stamped event seen again (watcher poll /
+    // last-result backfill after a reboot): already in the
+    // sequence at that time, wherever the boot entry sits
+    return;
+  }
+  if (
+    code !== "boot" &&
+    last &&
+    last.code === code &&
+    at >= last.at &&
+    at - last.at <= JOURNAL_COALESCE_MS
+  ) {
+    last.at = at;
+    last.n += 1;
+    persistJournal(false);
+    return;
+  }
+  journal.push({ code, at, n: 1 });
+  if (journal.length > JOURNAL_MAX) {
+    journal.splice(0, journal.length - JOURNAL_MAX);
+  }
+  persistJournal(true);
+  persistAlive();
+}
+
+/**
+ * This page is still alive: advance the last-alive stamp and
+ * flush any coalesced journal update that was throttled.
+ * Called from App's existing 20-second clock timer (and the
+ * journal events above), so it adds no polling and no render;
+ * after a reboot, prevLastAliveAt bounds when the old page
+ * was last certainly running.
+ */
+export function diagNoteAlive(): void {
+  reloadDiag.lastAliveAt = Date.now();
+  persistAlive();
+  if (journalDirty) persistJournal(true);
+}
+
+// This boot is itself the journal's anchor: everything
+// restored before it is the pre-reboot sequence, everything
+// after it happened on this page.
+diagNoteEvent("boot", bootAtMs);
+
+// Lifecycle listeners: the moments around a host-side reboot
+// (permission-card round trip, webview reclaim, keyboard
+// resize) show up here even when no app code ran. Codes
+// only — an error's message/stack is never read.
 try {
+  // A back/forward-cache restore brings the same page back
+  // without re-running this module: count it separately so it
+  // is never mistaken for a reload (boot count does not move).
   window.addEventListener("pageshow", (e) => {
+    diagNoteEvent(e.persisted ? "pageshow-persisted" : "pageshow");
     if (!e.persisted) return;
     reloadDiag.restores += 1;
     reloadDiag.lastRestoreAt = Date.now();
   });
+  window.addEventListener("pagehide", () => diagNoteEvent("pagehide"));
+  document.addEventListener("visibilitychange", () =>
+    diagNoteEvent(
+      document.visibilityState === "hidden"
+        ? "visibility-hidden"
+        : "visibility-visible",
+    ),
+  );
+  window.addEventListener("blur", () => diagNoteEvent("blur"));
+  window.addEventListener("focus", () => diagNoteEvent("focus"));
+  window.addEventListener("online", () => diagNoteEvent("online"));
+  window.addEventListener("offline", () => diagNoteEvent("offline"));
+  window.addEventListener("resize", () => diagNoteEvent("resize"));
+  window.visualViewport?.addEventListener("resize", () =>
+    diagNoteEvent("vv-resize"),
+  );
+  window.addEventListener("error", () => diagNoteEvent("error"));
+  window.addEventListener("unhandledrejection", () =>
+    diagNoteEvent("unhandledrejection"),
+  );
+  // Page Lifecycle API, where the host exposes it
+  document.addEventListener("freeze", () => diagNoteEvent("freeze"));
+  document.addEventListener("resume", () => diagNoteEvent("resume"));
 } catch {
   // no window (should not happen in the client bundle)
 }
@@ -282,6 +606,7 @@ export function diagNoteLightOpStart(label: string): void {
   reloadDiag.finishOk = null;
   reloadDiag.opRestored = false;
   persistOp();
+  diagNoteEvent("light-op", reloadDiag.opStartAt ?? undefined);
 }
 
 const parseStamp = (iso: string | null): number | null => {
@@ -343,6 +668,7 @@ export function diagNoteLightJobStart(
     reloadDiag.jobRequestId = requestId;
     reloadDiag.jobStartAt = serverAt;
     persistOp();
+    if (serverAt !== null) diagNoteEvent("light-job", serverAt);
     return;
   }
   // A different job than the recorded one. If the recorded
@@ -371,6 +697,7 @@ export function diagNoteLightJobStart(
   reloadDiag.finishOk = null;
   reloadDiag.jobStartAt = serverAt ?? Date.now();
   persistOp();
+  diagNoteEvent("light-job", reloadDiag.jobStartAt);
 }
 
 /** The agent reported that a permission card may be waiting. */
@@ -391,6 +718,7 @@ export function diagNoteLightApproval(
   if (reloadDiag.approvalAt !== null) return;
   reloadDiag.approvalAt = parseStamp(reportedAtIso) ?? Date.now();
   persistOp();
+  diagNoteEvent("light-approval", reloadDiag.approvalAt);
 }
 
 /** The job's final result landed. */
@@ -411,6 +739,7 @@ export function diagNoteLightFinish(
   reloadDiag.finishAt = parseStamp(finishedAtIso) ?? Date.now();
   reloadDiag.finishOk = ok;
   persistOp();
+  diagNoteEvent("light-finish", reloadDiag.finishAt);
 }
 
 // How stale a server last-result may be and still backfill an
@@ -458,15 +787,18 @@ export function diagNoteLightLastResult(args: {
     if (reloadDiag.jobStartAt === null && jobStartAt !== null) {
       reloadDiag.jobStartAt = jobStartAt;
       changed = true;
+      diagNoteEvent("light-job", jobStartAt);
     }
     if (reloadDiag.approvalAt === null && approvalAt !== null) {
       reloadDiag.approvalAt = approvalAt;
       changed = true;
+      diagNoteEvent("light-approval", approvalAt);
     }
     if (reloadDiag.finishAt === null && finishAt !== null) {
       reloadDiag.finishAt = finishAt;
       reloadDiag.finishOk = args.ok;
       changed = true;
+      diagNoteEvent("light-finish", finishAt);
     }
     if (changed) persistOp();
   };
@@ -520,6 +852,9 @@ export function diagNoteLightLastResult(args: {
   reloadDiag.finishOk = args.ok;
   reloadDiag.opRestored = false;
   persistOp();
+  if (jobStartAt !== null) diagNoteEvent("light-job", jobStartAt);
+  if (approvalAt !== null) diagNoteEvent("light-approval", approvalAt);
+  if (finishAt !== null) diagNoteEvent("light-finish", finishAt);
 }
 
 /** WebGL quality tier (initial tier included; changes stamped). */
@@ -597,6 +932,35 @@ function bootRelation(s: ReloadDiagState): string {
   return `${UI.reloadDiagRelation}: ${UI.reloadDiagBeforeOp} (${parts.join(" / ")})`;
 }
 
+// The journal in chronological order (entries learned after
+// the fact carry their server stamp, so insertion order is
+// not always time order), each with its offset from this
+// boot: negative before the reboot, positive on this page.
+// A coalesced entry shows its repeat count.
+function formatJournal(s: ReloadDiagState): string {
+  if (s.journal.length === 0) return `${UI.reloadDiagJournal}: -`;
+  const parts = [...s.journal]
+    .sort((a, b) => a.at - b.at)
+    .map((e) => {
+      const deltaSec = Math.round(((e.at - s.bootAt) / 1000) * 10) / 10;
+      const delta =
+        e.code === "boot" && e.at === s.bootAt
+          ? ""
+          : ` (${deltaSec > 0 ? "+" : deltaSec < 0 ? "-" : ""}${Math.abs(deltaSec).toFixed(1)}s)`;
+      const count = e.n > 1 ? ` x${e.n}` : "";
+      return `${clock(e.at)} ${e.code}${count}${delta}`;
+    });
+  return `${UI.reloadDiagJournal}: ${parts.join(" → ")}`;
+}
+
+function formatLastAlive(s: ReloadDiagState): string {
+  const prev =
+    s.prevLastAliveAt === null
+      ? "-"
+      : `${clock(s.prevLastAliveAt)} (${UI.reloadDiagBoot}-${((s.bootAt - s.prevLastAliveAt) / 1000).toFixed(1)}s)`;
+  return `${UI.reloadDiagLastAlive}: ${UI.reloadDiagPrevAlive} ${prev} / ${clock(s.lastAliveAt)}`;
+}
+
 export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
   const f = s.fetches;
   const r = s.renders;
@@ -604,8 +968,10 @@ export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
     `${UI.reloadDiagTitle}: ${UI.reloadDiagBoot}#${s.bootCount} ${clock(s.bootAt)} nav=${s.navType} ${verdict(s)} ${UI.reloadDiagPrevBoot} ${clock(s.prevBootAt)} restore=${s.restores}${s.lastRestoreAt ? ` ${clock(s.lastRestoreAt)}` : ""}`,
     `${s.opLabel}: ${UI.reloadDiagOpStart} ${clock(s.opStartAt)} / ${UI.reloadDiagJobStart} ${clock(s.jobStartAt)} / ${UI.reloadDiagApproval} ${clock(s.approvalAt)} / ${UI.reloadDiagFinish} ${clock(s.finishAt)}${s.finishOk === null ? "" : s.finishOk ? " ok" : " ng"}${s.opRestored ? ` (${UI.reloadDiagRestored})` : ""}`,
     bootRelation(s),
+    formatJournal(s),
+    formatLastAlive(s),
     `${UI.reloadDiagRefetch}: config=${f.config} room=${f.room} job=${f.job} history=${f.history} task=${f.task} talk=${f.talk}`,
-    `${UI.reloadDiagRenders}: app=${r.app} hero=${r.hero} light=${r.lightWindow} hdr=${r.lightHeader} all=${r.lightAll} lamp=${r.lightLamp} link=${r.lightLinkRow} real=${r.lightRealLink} sync=${r.lightSync} note=${r.lightNote}`,
+    `${UI.reloadDiagRenders}: app=${r.app} hero=${r.hero} clock=${r.heroClock} bubble=${r.heroBubble} hint=${r.heroHint} side=${r.sideButtons} task=${r.taskCard} hist=${r.historyWindow} appr=${r.approvalWindow} choice=${r.choiceWindow} jobW=${r.jobWatcher} talkW=${r.talkWatcher} light=${r.lightWindow} hdr=${r.lightHeader} all=${r.lightAll} lamp=${r.lightLamp} link=${r.lightLinkRow} real=${r.lightRealLink} sync=${r.lightSync} note=${r.lightNote}`,
     `${UI.reloadDiagQuality}=${s.qualityTier ?? "-"} ${UI.reloadDiagQualityChanged} ${clock(s.qualityChangedAt)} / ${UI.reloadDiagContextLost}=${s.contextLostCount} ${clock(s.contextLostAt)}`,
   ].join("\n");
 }

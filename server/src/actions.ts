@@ -233,11 +233,32 @@ function invalidateTalkReply(ctx: Ctx, requestId: number): void {
 // refetch/render waves a beat apart, which over the animated
 // room and the frosted windows read as the whole screen
 // switching/reloading after every light operation. There is
-// no page reload anywhere in this space (no location.reload;
-// the room canvas, buttons, and windows are memoised leaves
-// that never remount on a status change); the reload feel was
-// these stacked waves plus the lamp/quality effects already
-// held elsewhere. The SDK accepts a batch ({ queryKeys }), so
+// no page reload anywhere in this space's own code (no
+// location.reload; the room canvas, buttons, and windows are
+// memoised leaves that never remount on a status change),
+// yet device screen recordings (2026-12-31 16:44 and 16:46)
+// show the page itself restarting in the same session right
+// after a light job's completion save: in the 16:46 choice-
+// route run the job started 16:46:58, the approval report
+// landed 16:47:04, the job finished ok at 16:47:08, and
+// about 1.6s later (16:47:10, +12.2s from the operation) a
+// new boot (nav=navigate, same session) replaced the page —
+// after it, refetches were config=1 room=1 job=1 history=0
+// task=1 talk=0, renders app=6 hero=3 light=0, quality
+// tier 0, GL loss 0. The 16:44 run likewise restarted right
+// after completion. That is a page restart following the
+// completion save, not a mere re-render. Restarts are not
+// limited to light-job completions — they can happen at
+// other times too — so this is not claimed as a root fix
+// for the restart itself; it is a mitigation that stops
+// the completion moment from stacking separate invalidation
+// events on top of whatever the host is doing: stampTalkLightJobDone used to invalidate the
+// talkReply key on its own and the completion handler then
+// invalidated lights/job (discover: lights/config+job,
+// sync: lights/room+job) as a second event. Now the stamp
+// only records and hands its keys back, and each completion
+// handler sends talkReply + its lights keys as ONE event
+// through here. The SDK accepts a batch ({ queryKeys }), so
 // every same-moment multi-key invalidation goes through here
 // as a single event: the affected leaves refetch together and
 // paint once. Invalidations that are deliberately separated
@@ -750,6 +771,15 @@ async function loadPendingLight(
     .where(eq(schema.lightRequests.state, "pending"))
     .orderBy(desc(schema.lightRequests.id));
   let current: LightRequestRow | null = null;
+  // Talk keys of every job this sweep fails, invalidated as
+  // ONE event after the loop (see invalidateKeys: the
+  // 2026-12-31 recordings show the page restarting right
+  // after a completion, so a sweep failing several jobs must
+  // not fire one invalidation per job/talk). Only the
+  // talkReply keys: the job key itself is not invalidated
+  // here — this load is the job query's own read, so its
+  // result already carries the swept state.
+  const sweptTalkKeys: (readonly [string, number])[] = [];
   for (const row of pendingRows) {
     if (isLightTimedOut(row)) {
       const failedAt = new Date();
@@ -763,11 +793,14 @@ async function loadPendingLight(
         })
         .where(eq(schema.lightRequests.id, row.id));
       // close the talk-side HomeKit span as failed, measured
-      await stampTalkLightJobDone(ctx, row.id, false, failedAt);
+      sweptTalkKeys.push(
+        ...(await stampTalkLightJobDone(ctx, row.id, false, failedAt)),
+      );
     } else if (current === null) {
       current = row;
     }
   }
+  if (sweptTalkKeys.length > 0) invalidateKeys(ctx, sweptTalkKeys);
   await db
     .update(schema.lightRequests)
     .set({ awaitingApproval: false })
@@ -858,29 +891,37 @@ async function spawnLightJob(
 // A real-light job's result landed: stamp its completion
 // back onto the talk that started it (chat fast/choice
 // route), so that talk's timings close the HomeKit span at
-// the measured finish instead of at the earlier reply save,
-// and invalidate only that talk's reply query so the
-// readout updates in place (partial update, no reload).
-// Jobs started from the light button have no talk row and
-// simply match nothing here.
+// the measured finish instead of at the earlier reply save.
+// This only records (done time + ok) and returns the
+// affected talkReply keys — it does NOT invalidate. The
+// caller folds those keys into its own single completion
+// invalidation event (see invalidateKeys for the device
+// recordings behind this: the page restarted in the same
+// session ~1.6s after a completion save that fired the
+// talkReply invalidation and the lights invalidation as two
+// separate events). Jobs started from the light button have
+// no talk row, match nothing here, and return no keys, so
+// the caller's event carries just its usual lights keys.
 async function stampTalkLightJobDone(
   ctx: Ctx,
   jobId: number,
   ok: boolean | null,
   at: Date,
-): Promise<void> {
+): Promise<(readonly [string, number])[]> {
   const db = ctx.db<typeof schema>();
   const talks = await db
     .select({ id: schema.talkRequests.id })
     .from(schema.talkRequests)
     .where(eq(schema.talkRequests.lightJobId, jobId));
+  const keys: (readonly [string, number])[] = [];
   for (const talk of talks) {
     await db
       .update(schema.talkRequests)
       .set({ lightJobDoneAt: at, lightJobOk: ok })
       .where(eq(schema.talkRequests.id, talk.id));
-    invalidateTalkReply(ctx, talk.id);
+    keys.push(["talkReply", talk.id]);
   }
+  return keys;
 }
 
 // Round-trip timings for one talk request, split so a slow reply
@@ -1024,7 +1065,8 @@ const talkTimingsOut = z.object({
   // audio, derived deterministically from the stored state —
   // never guessed from spans (voicePathForRow below):
   // "daemon" = the privileged TTS call at reply save
-  // (resident daemon socket, or its HTTP / wrapper legs)
+  // (the resident daemon over its Unix socket — the only
+  // privileged-TTS route)
   // saved the audio and the row never entered the insurance
   // queue, "insurance" = the row actually went through the
   // authenticated queue (enqueued, claimed, and written
@@ -1721,7 +1763,7 @@ async function generateReplyVoice(
         failReason = "invalid-audio";
       }
     } else {
-      // keep the stage code(s) (http-unreachable+no-command / …) so
+      // keep the stage code (socket-unreachable / …) so
       // the diagnostic readout can tell a generation failure
       // apart from a playback failure instead of guessing
       failReason = result.detail ?? result.reason;
@@ -4261,7 +4303,7 @@ export const Actions = {
 
   reportLightAwaitingApproval: defineAction({
     description:
-      "背景エージェントがHomeKitコマンドの直前に呼ぶコールバック。許可カード待ちの間エージェントはコマンドの中で止まっていて報告できないため、事前報告が唯一の経路。コマンドが戻ったら（許可・拒否・失敗いずれでも）速やかに clear=true で報告を取り下げ、許可済みの状態で案内ウィンドウが出続けないようにすること。連続するコマンドは1回の報告でまとめてよいが、結果保存以外の作業に移る前には必ず clear し、後でまたコマンドを実行する時は改めて報告する。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけメインチャット確認の案内ウィンドウを出すので、許可不要・許可済みで猶予内に終わったジョブでは出ない（5秒基準ではない。画面が自動で始める双方向同期では、起動直後に案内が出ないよう表示自体をしない）。最終結果が保存されると自動で閉じる。requestId と nonce が一致する呼び出しだけを受け付ける。",
+      "背景エージェントがHomeKitコマンドの直前に呼ぶコールバック。許可カード待ちの間エージェントはコマンドの中で止まっていて報告できないため、事前報告が唯一の経路。コマンドが戻ったら（許可・拒否・失敗いずれでも）、次のアクションが結果保存（saveLightResult / saveDiscoveredAccessories / saveLightSync）になる場合は clear=true の取り下げを呼ばず結果保存へ進むこと（保存時点で報告は自動で閉じる。完了保存直後にページが同一セッションで再起動する実機記録があるため、完了前後の余分な往復を減らす原則）。結果保存以外の作業に移る場合だけ、移る前に clear=true で報告を取り下げ、許可済みの状態で案内ウィンドウが出続けないようにすること。連続するコマンドは1回の報告でまとめてよいが、後でまたコマンドを実行する時は改めて報告する。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけメインチャット確認の案内ウィンドウを出すので、許可不要・許可済みで猶予内に終わったジョブでは出ない（5秒基準ではない。画面が自動で始める双方向同期では、起動直後に案内が出ないよう表示自体をしない）。requestId と nonce が一致する呼び出しだけを受け付ける。",
     request: z.object({
       requestId: z.number().int().positive(),
       nonce: z.string().min(1).max(100),
@@ -4397,13 +4439,24 @@ export const Actions = {
           ok: true,
           note: null,
           awaitingApproval: false,
+          // the result save itself closes a standing approval
+          // report (the agent no longer clears first when the
+          // save is its next action — see prompts.ts); stamp
+          // that closing so the report→clear span stays
+          // measured instead of going null
+          ...(row.awaitingApproval && !row.approvalClearedAt
+            ? { approvalClearedAt: now }
+            : {}),
           finishedAt: now,
           updatedAt: now,
         })
         .where(eq(schema.lightRequests.id, row.id));
-      await stampTalkLightJobDone(ctx, row.id, true, now);
-      // final result: only the parts that changed
+      const talkKeys = await stampTalkLightJobDone(ctx, row.id, true, now);
+      // final result: only the parts that changed, as ONE
+      // invalidation event (talkReply keys folded in — see
+      // invalidateKeys)
       invalidateKeys(ctx, [
+        ...talkKeys,
         ["lights", "config"],
         ["lights", "job"],
       ]);
@@ -4487,14 +4540,28 @@ export const Actions = {
           ok: args.ok,
           note: args.note ?? null,
           awaitingApproval: false,
+          // result save closes a standing approval report;
+          // stamp the closing (see saveDiscoveredAccessories)
+          ...(row.awaitingApproval && !row.approvalClearedAt
+            ? { approvalClearedAt: now }
+            : {}),
           finishedAt: now,
           updatedAt: now,
         })
         .where(eq(schema.lightRequests.id, row.id));
-      await stampTalkLightJobDone(ctx, row.id, args.ok, now);
-      // Final result: invalidate only the small job query the
-      // watcher polls. Invalidating config here refetched the
-      // whole settings/accessory list and re-rendered the
+      const talkKeys = await stampTalkLightJobDone(
+        ctx,
+        row.id,
+        args.ok,
+        now,
+      );
+      // Final result: ONE invalidation event carrying the
+      // talkReply keys (if a chat route started this job) and
+      // only the small job query the watcher polls — see
+      // invalidateKeys for the same-session page restart
+      // recorded ~1.6s after a two-event completion save.
+      // Config is still not invalidated here: that refetched
+      // the whole settings/accessory list and re-rendered the
       // near-fullscreen frosted light window (backdrop
       // recomposite over the animated room) at the exact
       // moment the operation finished — the whole-screen
@@ -4503,7 +4570,7 @@ export const Actions = {
       // the next discovery/sync/open refresh instead; the
       // operating label and failure note come from the job
       // result, which is all the completion needs to show.
-      ctx.invalidateQueries({ queryKey: ["lights", "job"] });
+      invalidateKeys(ctx, [...talkKeys, ["lights", "job"]]);
       return { ok: true };
     },
   }),
@@ -4601,17 +4668,26 @@ export const Actions = {
           ok: true,
           note: null,
           awaitingApproval: false,
+          // result save closes a standing approval report;
+          // stamp the closing (see saveDiscoveredAccessories)
+          ...(row.awaitingApproval && !row.approvalClearedAt
+            ? { approvalClearedAt: now }
+            : {}),
           finishedAt: now,
           updatedAt: now,
         })
         .where(eq(schema.lightRequests.id, row.id));
-      await stampTalkLightJobDone(ctx, row.id, true, now);
-      // Final result: room circuits + job only (see
-      // saveLightResult for why config is not invalidated at
-      // completion — it re-rendered the whole frosted window
-      // and flashed the screen like a reload). Sync time /
-      // accessory states refresh on the next open/discovery.
+      const talkKeys = await stampTalkLightJobDone(ctx, row.id, true, now);
+      // Final result: ONE invalidation event with the
+      // talkReply keys folded into room circuits + job only
+      // (see saveLightResult for why config is not
+      // invalidated at completion — it re-rendered the whole
+      // frosted window and flashed the screen like a reload;
+      // see invalidateKeys for the one-event rule). Sync
+      // time / accessory states refresh on the next
+      // open/discovery.
       invalidateKeys(ctx, [
+        ...talkKeys,
         ["lights", "room"],
         ["lights", "job"],
       ]);

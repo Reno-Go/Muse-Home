@@ -72,6 +72,8 @@ import {
   formatKeyboardDiag,
 } from "./keyboardDiag";
 import {
+  diagNoteAlive,
+  diagNoteEvent,
   diagNoteFetch,
   diagNoteLightApproval,
   diagNoteLightFinish,
@@ -1458,6 +1460,7 @@ const LightJobWatcher = memo(function LightJobWatcher({
   // (running job, else the last finished one)
   onTimings: (timings: LightJobTimings | null) => void;
 }) {
+  diagNoteRender("jobWatcher");
   const job = useQuery({
     queryKey: LIGHT_JOB_KEY,
     queryFn: () => { diagNoteFetch("job"); return api.getLightJob({}); },
@@ -1593,6 +1596,7 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
   requestId: number | null;
   onData: (requestId: number, data: TalkReplyData) => void;
 }) {
+  diagNoteRender("talkWatcher");
   const query = useQuery({
     queryKey: ["talkReply", requestId ?? 0],
     queryFn: () => { diagNoteFetch("talk"); return api.getTalkReply({ requestId: requestId as number }); },
@@ -1621,6 +1625,7 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
  * getTaskStatus returns available=false.
  */
 const TaskStatusCard = memo(function TaskStatusCard() {
+  diagNoteRender("taskCard");
   const queryClient = useQueryClient();
   const taskStatus = useQuery({
     queryKey: ["taskStatus"],
@@ -1736,6 +1741,7 @@ const SideButtons = memo(function SideButtons({
   onToggleHistory: () => void;
   onToggleLightWindow: () => void;
 }) {
+  diagNoteRender("sideButtons");
   return (
     <>
       {/* wave BGM toggle: small glass button under the task card,
@@ -1812,6 +1818,7 @@ const ChatHistoryWindow = memo(function ChatHistoryWindow({
   talkPending: boolean;
   onClose: () => void;
 }) {
+  diagNoteRender("historyWindow");
   const chatHistory = useQuery({
     queryKey: ["chatHistory"],
     queryFn: () => { diagNoteFetch("history"); return api.getChatHistory({}); },
@@ -2911,6 +2918,7 @@ const ApprovalWindow = memo(function ApprovalWindow({
 }: {
   onDismiss: () => void;
 }) {
+  diagNoteRender("approvalWindow");
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onDismiss();
@@ -2996,6 +3004,7 @@ const LightChoiceWindow = memo(function LightChoiceWindow({
   error: string;
   onChoose: (choice: LightChoicePick) => void;
 }) {
+  diagNoteRender("choiceWindow");
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onChoose("cancel");
@@ -3438,6 +3447,45 @@ export function App() {
       // storage is optional
     }
   }, [lightOpen, historyOpen]);
+  // Reload-diagnostic journal: window open/close transitions
+  // (codes + times only, see reloadDiag.ts). Watching the
+  // states here catches every path — toggle, auto-close on
+  // send/finish, restored-then-closed — without touching the
+  // leaves' props; the initial (possibly restored) state is
+  // the baseline, not an event. No state is written, so this
+  // cannot itself cause a render.
+  const journalWindowsRef = useRef({
+    light: lightOpen,
+    history: historyOpen,
+    approval: approvalWindow !== null,
+    choice: lightChoice !== null,
+    diag: diagOn,
+  });
+  useEffect(() => {
+    const prev = journalWindowsRef.current;
+    const next = {
+      light: lightOpen,
+      history: historyOpen,
+      approval: approvalWindow !== null,
+      choice: lightChoice !== null,
+      diag: diagOn,
+    };
+    if (next.light !== prev.light)
+      diagNoteEvent(next.light ? "win-light-open" : "win-light-close");
+    if (next.history !== prev.history)
+      diagNoteEvent(
+        next.history ? "win-history-open" : "win-history-close",
+      );
+    if (next.approval !== prev.approval)
+      diagNoteEvent(
+        next.approval ? "win-approval-open" : "win-approval-close",
+      );
+    if (next.choice !== prev.choice)
+      diagNoteEvent(next.choice ? "win-choice-open" : "win-choice-close");
+    if (next.diag !== prev.diag)
+      diagNoteEvent(next.diag ? "win-diag-open" : "win-diag-close");
+    journalWindowsRef.current = next;
+  }, [lightOpen, historyOpen, approvalWindow, lightChoice, diagOn]);
   const [roomLights, setRoomLights] = useState<RoomLights>({
     bed: true,
     sofa: true,
@@ -4269,6 +4317,7 @@ export function App() {
       if (pending) {
         pendingRevealRef.current = null;
         replyLockUntil.current = Date.now() + pending.ms;
+        diagNoteEvent("reply-shown");
         speak(pending.reply, pending.ms);
         void api
           .markTalkVoiceStarted({ requestId: pending.requestId })
@@ -4330,6 +4379,7 @@ export function App() {
         if (pendingRevealRef.current?.requestId === current.requestId)
           pendingRevealRef.current = null;
         replyLockUntil.current = Date.now() + 16000;
+        diagNoteEvent("reply-shown");
         speak(current.reply, 16000);
         void api
           .markTalkVoiceStarted({ requestId: current.requestId })
@@ -4416,14 +4466,19 @@ export function App() {
 
   useEffect(() => {
     const id = setInterval(
-      () =>
+      () => {
+        // reload-diagnostic last-alive stamp, on this existing
+        // timer: bounds when this page was last certainly
+        // running if the host reboots it (see reloadDiag.ts)
+        diagNoteAlive();
         setNow((prev) => {
           const next = new Date();
           return prev.getHours() === next.getHours() &&
             prev.getMinutes() === next.getMinutes()
             ? prev
             : next;
-        }),
+        });
+      },
       20000,
     );
     return () => clearInterval(id);
@@ -4664,6 +4719,7 @@ export function App() {
       // already shown as plain text: do not show it again
       if (held && pendingRevealRef.current?.requestId !== requestId) return;
       revealed = true;
+      diagNoteEvent("reply-shown");
       if (pendingRevealRef.current?.requestId === requestId) {
         pendingRevealRef.current = null;
       }
@@ -4713,6 +4769,7 @@ export function App() {
     // kept playing for a while (or finishes — see the "done"
     // outcome below), so a reload at the very start resumes it.
     const noteAudible = () => {
+      diagNoteEvent("voice-start");
       reveal();
       scheduleMarkVoiceHeard(requestId);
     };
@@ -4728,6 +4785,7 @@ export function App() {
       void playReplyVoice(requestId, reply, voice, session, noteAudible).then(
         (outcome) => {
           if (outcome === "done") {
+            diagNoteEvent("voice-end");
             // playback finished: heard for certain, even if the
             // start event never fired — and the text must not
             // stay behind "…" forever
@@ -4742,6 +4800,7 @@ export function App() {
             reveal();
           }
           if (outcome === "blocked" && voiceOnRef.current) {
+            diagNoteEvent("voice-blocked");
             parkVoice({
               requestId,
               reply,
@@ -5099,6 +5158,7 @@ export function App() {
           // the text appears only when the voice starts (or
           // after the parked reveal deadline, so it never
           // stops on the dots)
+          diagNoteEvent("voice-blocked");
           parkVoice(resume);
           pendingRevealRef.current = {
             requestId: resume.requestId,
@@ -5205,6 +5265,7 @@ export function App() {
       return;
     }
     if (talkPendingRef.current) return;
+    diagNoteEvent("chat-send");
     talkPendingRef.current = true;
     approvalDismissedRef.current = null;
     cancelApprovalCandidate();
