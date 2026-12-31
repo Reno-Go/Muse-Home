@@ -81,7 +81,7 @@ import {
   diagNoteDiagTextUpdate,
   diagNoteEvent,
   diagNoteFetch,
-  diagNoteInvalidate,
+  diagNoteLocalRefetch,
   diagNoteLightApproval,
   diagNoteLightFinish,
   diagNoteLightJobStart,
@@ -321,33 +321,60 @@ function formatLightJobTimings(timings: LightJobTimings | null): string {
   return `${UI.lightJobTimingTitle}（${kindLabel}）: ${parts.join(" / ")}`;
 }
 
-// Talk-reply state is event-driven, not high-frequency polled.
-// The page keeps an active React Query observer on exactly
-// ["talkReply", requestId] (TalkReplyWatcher below); the
-// server invalidates only that key when the state changes
-// (reply saved, voice ready/failed, approval report
-// started/cleared), so the refetch — and with it playback —
-// starts at once instead of up to a 300/700ms poll interval
-// later, and no-change reads disappear. A 5-second insurance
-// refetch on the same query (plus the waiting loops' own
-// bounded wake-up fetch) covers a missed event, so "…" can
-// never wait forever on an event that never arrives; the
-// existing deadlines and device-voice fallback still bound
-// the total wait. Nothing invalidates the whole query
-// client, so partial updates stay partial. Generation itself
-// is server-side (daemon at reply save, insurance queue via
-// the VM supervisor/agent), so closing the page neither
-// pauses nor restarts it: reopening reads the latest state
-// fresh (getPendingTalk, then this query's first fetch) and
+// Talk-reply updates split by who saves (the update policy
+// in actions.ts — measures 1+2 scope, not a claimed root
+// fix for the same-session restart). Foreground saves
+// (send, direct inference, chat-light fast/choice, the
+// pick, playback-start marking) invalidate this query (and
+// the history) from the server, so the page refetches at
+// once. Background write-backs (agent reply, approval
+// reports, insurance voice) send no invalidation at all;
+// the page picks them up by long polling: while the cached
+// snapshot says the page is still waiting — reply pending
+// (approval report and light-choice wait inside it), or
+// reply done with voice still pending — each fetch asks
+// the server to hold up to LONG_POLL_WAIT_MS and return on
+// the next related change, and the query re-issues about
+// LONG_POLL_REISSUE_MS after a still-waiting answer. The
+// moment the reply and voice settle (ready/failed/none, or
+// failed/none outright) the interval stops — no polling at
+// rest, ever. Detection is therefore as fast as the old
+// 700ms short poll (the hold returns on the change itself)
+// without its steady no-change reads, and no bridge event
+// fires at the write-back moment. The first fetch for a
+// request never holds (nothing cached yet, so the latest
+// state reads at once after a send or a reopen); a fetch
+// after a settled snapshot never holds either. Approval
+// guidance is unaffected by arrival timing: its grace is
+// measured from the server report stamp with a client
+// timer (scheduleApprovalWindow), never from when a
+// snapshot happened to land. The waiting loops wake on
+// each fresh snapshot; fetchTalkReply shares this query
+// key, so a loop fetch and the watcher's hold are one
+// in-flight request, never two long polls. Nothing
+// refetches the whole query client, so partial updates
+// stay partial. Generation itself is server-side (daemon
+// at reply save, insurance queue via the VM supervisor /
+// agent), so closing the page neither pauses nor restarts
+// it: reopening reads the latest state fresh
+// (getPendingTalk, then this query's first fetch) and
 // resumes behind "…" until playback actually starts.
 type TalkReplyData = Awaited<ReturnType<typeof api.getTalkReply>>;
-const TALK_REPLY_INSURANCE_MS = 5000;
-// The waiting loops wake on an event snapshot, or after this
-// long without one they fetch once themselves (insurance).
-// Slightly longer than the watcher's refetch interval so the
-// watcher normally delivers the insurance snapshot first and
-// the loop does not fetch a duplicate.
-const TALK_REPLY_WAKE_MS = TALK_REPLY_INSURANCE_MS + 500;
+// Long-poll hold for write-back pickup (talk / light job /
+// task status alike): the server holds a waiting read up
+// to this long and returns on the next related change.
+const LONG_POLL_WAIT_MS = 15000;
+// Gap before re-issuing a long poll that answered still
+// waiting: short enough that a change landing in the gap
+// is read at once by the next hold's first snapshot.
+const LONG_POLL_REISSUE_MS = 100;
+// The waiting loops wake on a fresh snapshot, or after this
+// long without one they fetch once themselves (joining the
+// watcher's in-flight hold on the same query key, so never
+// a second long poll). Longer than one hold, so the watcher
+// normally delivers first; bounded, so a wedged watcher
+// still lets the loops re-check their deadlines.
+const TALK_REPLY_WAKE_MS = LONG_POLL_WAIT_MS + 1000;
 // A reply voice parked behind "…" (autoplay blocked after a
 // reload) reveals its text after this long without a tap, so
 // the dots never stop the conversation permanently; the voice
@@ -1251,8 +1278,8 @@ const LightSwitch = memo(function LightSwitch({
 
 // Split light queries: config (settings / links / accessories),
 // room (circuit on/off), job (running job + approval report +
-// last result). Only the small job query polls while an agent
-// job runs, and only in the LightJobWatcher leaf below, so a
+// last result). Only the small job query long-polls while an
+// agent job runs, and only in the LightJobWatcher leaf below, so a
 // toggle or an approval report never refetches — or
 // re-renders — the whole light window, let alone the page.
 const LIGHT_CONFIG_KEY = ["lights", "config"] as const;
@@ -1371,7 +1398,7 @@ function selectLightJobView(data: LightJobData): LightJobData {
  * the same content keeps the previous object, so the leaf
  * does not re-render — and its frosted backdrop does not
  * recomposite over the animated room — for a no-change wave.
- * Without this, every invalidation of e.g. the config (a
+ * Without this, every refetch of e.g. the config (a
  * discovery completing, a link change) re-rendered the whole
  * near-fullscreen light window even when nothing it shows
  * had changed, one of the stacked waves that read as the
@@ -1467,12 +1494,16 @@ function seedLightRoom(
 }
 
 /**
- * Watches the running light job (the only lights polling on
- * the page) and reports transitions through stable callbacks:
+ * Watches the running light job (the only lights long
+ * polling on the page) and reports transitions through
+ * stable callbacks:
  * an approval report standing, the job finishing, and whether
  * a job is running at all (for the WebGL quality hold). It
  * renders nothing, and App does not subscribe to the job
- * query, so job polls re-render neither App nor the room.
+ * query, so job updates re-render neither App nor the room.
+ * While a job is pending each fetch long-polls (the job's
+ * approval report and result save are silent write-backs);
+ * settled, the interval stops and nothing polls at rest.
  */
 const LightJobWatcher = memo(function LightJobWatcher({
   onApproval,
@@ -1490,11 +1521,13 @@ const LightJobWatcher = memo(function LightJobWatcher({
   onTimings: (timings: LightJobTimings | null) => void;
 }) {
   diagNoteRender("jobWatcher");
+  const queryClient = useQueryClient();
   const job = useQuery({
     queryKey: LIGHT_JOB_KEY,
-    queryFn: async () => { await diagExperimentBGate("job"); diagNoteFetch("job"); return api.getLightJob({}); },
+    queryFn: async () => { await diagExperimentBGate("job"); diagNoteFetch("job"); return api.getLightJob({ waitMs: queryClient.getQueryData<LightJobData>(LIGHT_JOB_KEY)?.pending ? LONG_POLL_WAIT_MS : 0 }); },
     select: selectLightJobView,
-    refetchInterval: (query) => (query.state.data?.pending ? 1000 : false),
+    refetchInterval: (query) =>
+      query.state.data?.pending ? LONG_POLL_REISSUE_MS : false,
     notifyOnChangeProps: ["data"],
   });
   const prevPendingRef = useRef<number | null>(null);
@@ -1616,17 +1649,18 @@ const LightJobWatcher = memo(function LightJobWatcher({
 
 /**
  * Active observer for the one talk reply the page is waiting
- * on (see the event-driven note at TalkReplyData). It renders
+ * on (see the long-poll note at TalkReplyData). It renders
  * nothing and App does not subscribe to the query, so talk
  * updates re-render neither App nor the room; each fresh
  * snapshot is handed to the waiting loops through onData.
- * staleTime Infinity means only a server invalidation of
- * ["talkReply", requestId] or the 5-second insurance interval
- * (while still waiting) refetches — never a mount/focus
- * refetch storm. The loops also fetch once themselves when
- * they start waiting, so reopening the page always reads the
- * latest state even if an invalidation was missed while it
- * was closed.
+ * staleTime Infinity means only the waiting-only long-poll
+ * re-issue, a foreground server invalidation, or an
+ * explicit targeted local refetch (e.g. the light-job
+ * watcher observing a chat job finish) refetches — never a
+ * mount/focus refetch storm, and never at rest once
+ * settled. The loops also fetch once themselves when they
+ * start waiting, so reopening the page always reads the
+ * latest state fresh.
  */
 const TalkReplyWatcher = memo(function TalkReplyWatcher({
   requestId,
@@ -1636,19 +1670,22 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
   onData: (requestId: number, data: TalkReplyData) => void;
 }) {
   diagNoteRender("talkWatcher");
+  const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: ["talkReply", requestId ?? 0],
-    queryFn: async () => { await diagExperimentBGate("talk"); diagNoteFetch("talk"); return api.getTalkReply({ requestId: requestId as number }); },
+    queryFn: async () => { await diagExperimentBGate("talk"); diagNoteFetch("talk"); return api.getTalkReply({ requestId: requestId as number, waitMs: talkReplyWaiting(queryClient.getQueryData<TalkReplyData>(["talkReply", requestId ?? 0])) ? LONG_POLL_WAIT_MS : 0 }); },
     enabled: requestId !== null,
     staleTime: Number.POSITIVE_INFINITY,
     refetchInterval: (q) =>
-      talkReplyWaiting(q.state.data) ? TALK_REPLY_INSURANCE_MS : false,
+      talkReplyWaiting(q.state.data) ? LONG_POLL_REISSUE_MS : false,
     notifyOnChangeProps: ["data"],
   });
   const data = query.data;
   // reload-diagnostic: journal each changed talkReply
-  // snapshot (a server invalidation lands as fetch-talk then
-  // this), identity-deduped, no request id recorded
+  // snapshot (a long-poll fetch lands as fetch-talk then
+  // this; a bridge-inv precedes it only on foreground
+  // invalidations, never on a write-back),
+  // identity-deduped, no request id recorded
   const seenTalkDataRef = useRef<TalkReplyData | null>(null);
   useEffect(() => {
     if (requestId !== null && data) {
@@ -1677,31 +1714,34 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
  * it, so the user's agent checks and saves a snapshot (see
  * actions.ts). The check is manual only: tapping the card
  * starts it (the server enforces a 5-minute minimum interval
- * between checks), and while a check runs the client only
- * re-reads the saved snapshot every 4 seconds — that poll is
- * also how the completion is picked up, since saveTaskStatus
- * no longer sends a server invalidation (the result can
- * appear up to one poll interval after the save). There is
- * deliberately no automatic check on open, however stale the
- * snapshot is: opening the page used to spawn a background
- * agent for this non-essential snapshot, and device restarts
- * cluster after background-agent completion saves (unproven
- * either way — an experiment in measures 1+2 scope, not a
- * claimed root fix; see invalidateKeys in actions.ts). The
- * card shows the saved snapshot with its as-of time and the
- * existing tap-to-update wording, so the manual-only
- * behaviour reads from the card itself. Hidden for
- * non-owners, whose getTaskStatus returns available=false.
+ * between checks). Starting is a foreground mutation: it
+ * invalidates exactly this query locally, so the checking
+ * state shows at once; while checking, each fetch long-polls
+ * and the agent's silent write-back (saveTaskStatus sends no
+ * invalidation) returns the held read the moment it lands.
+ * Settled, nothing polls. There is deliberately no automatic
+ * check on open, however stale the snapshot is: opening the
+ * page used to spawn a background agent for this
+ * non-essential snapshot, and device restarts cluster after
+ * background-agent completion saves (unproven either way —
+ * an experiment in measures 1+2 scope, not a claimed root
+ * fix; see the policy note in actions.ts). The card shows
+ * the saved snapshot with its as-of time and the existing
+ * tap-to-update wording, so the manual-only behaviour reads
+ * from the card itself. Hidden for non-owners, whose
+ * getTaskStatus returns available=false.
  */
 const TaskStatusCard = memo(function TaskStatusCard() {
   diagNoteRender("taskCard");
   const queryClient = useQueryClient();
   const taskStatus = useQuery({
     queryKey: ["taskStatus"],
-    queryFn: async () => { await diagExperimentBGate("task"); diagNoteFetch("task"); return api.getTaskStatus({ lang: LANG }); },
+    queryFn: async () => { await diagExperimentBGate("task"); diagNoteFetch("task"); return api.getTaskStatus({ lang: LANG, waitMs: queryClient.getQueryData<{ state: string }>(["taskStatus"])?.state === "checking" ? LONG_POLL_WAIT_MS : 0 }); },
     select: selectTaskStatusStable,
     refetchInterval: (query) =>
-      query.state.data?.state === "checking" ? 4000 : false,
+      query.state.data?.state === "checking"
+        ? LONG_POLL_REISSUE_MS
+        : false,
     notifyOnChangeProps: ["data", "isPending", "isError"],
   });
   const requestTaskCheck = useMutation({
@@ -1709,21 +1749,22 @@ const TaskStatusCard = memo(function TaskStatusCard() {
     // without this the SDK mutation cache marks *every* query
     // stale on success, so the next window to mount refetched
     // unrelated domains (config/history/room) — a refetch wave
-    // with nothing to do with the task card. This local
-    // invalidation is also the only one for the check start:
-    // requestTaskStatus sends no server invalidation any
-    // more (it duplicated this one)
+    // with nothing to do with the task card. The targeted
+    // local invalidation below is the only refresh for the
+    // check start (a foreground mutation; requestTaskStatus
+    // sends no server invalidation for the same key, so the
+    // two never double-fire — policy note in actions.ts)
     meta: { skipAutoInvalidate: true },
     mutationFn: () => api.requestTaskStatus({ lang: LANG }),
     onSuccess: (result) => {
       // background-agent lifecycle: a check actually started
       if (result.started) diagNoteAgentStart("task", Date.now());
-      diagNoteInvalidate("task");
-      void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
+      diagNoteLocalRefetch("task");
+      void queryClient.invalidateQueries({ queryKey: ["taskStatus"], exact: true });
     },
     onError: () => {
-      diagNoteInvalidate("task");
-      void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
+      diagNoteLocalRefetch("task");
+      void queryClient.invalidateQueries({ queryKey: ["taskStatus"], exact: true });
     },
   });
   // background-agent lifecycle: checking observed / the idle
@@ -1876,10 +1917,18 @@ const SideButtons = memo(function SideButtons({
 
 /**
  * Chat history window (frosted glass, like the other windows):
- * saved input/reply pairs (owner only on the server), fetched
- * when the window is first opened and
- * refreshed after each new exchange (the talk path invalidates
- * the chatHistory query). Mounted only while open.
+ * saved input/reply pairs (owner only on the server).
+ * Mounted only while open. Send and playback-start are
+ * foreground server invalidations, and a reply write-back is
+ * picked up by one targeted local refetch when the talkReply
+ * long poll observes it landing (notifyTalkReply in App), so
+ * no in-flight poll is needed here. What remains is a
+ * 5-second idle poll while open, only to pick up changes
+ * this page did not make — an exchange from another device,
+ * a reply-mask expiry — without reopening. Closed, it does
+ * not poll at all, and reopening fetches fresh
+ * (refetchOnMount "always") instead of trusting a cache from
+ * before the last exchange.
  */
 const ChatHistoryWindow = memo(function ChatHistoryWindow({
   talkPending,
@@ -1893,6 +1942,8 @@ const ChatHistoryWindow = memo(function ChatHistoryWindow({
     queryKey: ["chatHistory"],
     queryFn: async () => { await diagExperimentBGate("history"); diagNoteFetch("history"); return api.getChatHistory({}); },
     select: selectChatHistoryStable,
+    refetchOnMount: "always",
+    refetchInterval: 5000,
     notifyOnChangeProps: ["data", "isPending", "isError"],
   });
   const historyScrollRef = useRef<HTMLDivElement>(null);
@@ -2590,11 +2641,14 @@ const LightWindow = memo(function LightWindow({
   diagNoteRender("lightWindow");
   const queryClient = useQueryClient();
   // Only the config part is ever refreshed from here (a link
-  // added/removed); toggles and job starts seed their queries
-  // from the mutation result instead of refetching anything.
-  const invalidateConfig = useCallback(() => {
-    diagNoteInvalidate("config");
-    void queryClient.invalidateQueries({ queryKey: LIGHT_CONFIG_KEY });
+  // added/removed — a foreground mutation, so it invalidates
+  // exactly the config query locally; the server sends no
+  // event for the same key, so they never double-fire).
+  // Toggles and job starts seed their queries from the
+  // mutation result instead of refetching anything.
+  const refetchConfig = useCallback(() => {
+    diagNoteLocalRefetch("config");
+    void queryClient.invalidateQueries({ queryKey: LIGHT_CONFIG_KEY, exact: true });
   }, [queryClient]);
   const configQuery = useQuery({
     queryKey: LIGHT_CONFIG_KEY,
@@ -2605,7 +2659,9 @@ const LightWindow = memo(function LightWindow({
   const configData = configQuery.data;
   const jobQuery = useQuery({
     queryKey: LIGHT_JOB_KEY,
-    queryFn: async () => { await diagExperimentBGate("job"); diagNoteFetch("job"); return api.getLightJob({}); },
+    // same key and same long-poll shape as the LightJobWatcher:
+    // whichever observer's fetch runs, a pending job holds
+    queryFn: async () => { await diagExperimentBGate("job"); diagNoteFetch("job"); return api.getLightJob({ waitMs: queryClient.getQueryData<LightJobData>(LIGHT_JOB_KEY)?.pending ? LONG_POLL_WAIT_MS : 0 }); },
     select: selectLightJobView,
     notifyOnChangeProps: ["data"],
   });
@@ -2661,7 +2717,7 @@ const LightWindow = memo(function LightWindow({
       // still offer a candidate the UI would now disable):
       // say so instead of silently refreshing
       if (!result.ok) onLightNote(UI.lightLinkConflict);
-      invalidateConfig();
+      refetchConfig();
     },
     onError: () => onLightNote(UI.lightStartFailed),
   });
@@ -2671,7 +2727,7 @@ const LightWindow = memo(function LightWindow({
     // observer mount refetch unrelated windows)
     meta: { skipAutoInvalidate: true },
     mutationFn: (linkId: number) => api.removeLightLink({ linkId }),
-    onSuccess: invalidateConfig,
+    onSuccess: refetchConfig,
     onError: () => onLightNote(UI.lightStartFailed),
   });
   const discoverMut = useMutation({
@@ -2699,8 +2755,8 @@ const LightWindow = memo(function LightWindow({
         });
       } else if (result.status === "busy") {
         // another job is running; read just the job state
-        diagNoteInvalidate("job");
-      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        diagNoteLocalRefetch("job");
+        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY, exact: true });
       }
       lightJobNote(result.status);
     },
@@ -2730,8 +2786,8 @@ const LightWindow = memo(function LightWindow({
           approvalToClearMs: null,
         });
       } else if (result.status === "busy") {
-        diagNoteInvalidate("job");
-      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        diagNoteLocalRefetch("job");
+        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY, exact: true });
       }
       lightJobNote(result.status);
     },
@@ -3185,6 +3241,10 @@ const DiagOverlay = memo(function DiagOverlay({
     queryKey: ["diagExperiment"],
     queryFn: () => api.getDiagExperiment({}),
     enabled: KEYBOARD_DIAG && diagOn,
+    // no server invalidation marks this stale: enabling the
+    // window (or the targeted refetch after starting B) must
+    // always read the current experiment state
+    staleTime: 0,
     refetchInterval: (query) =>
       query.state.data?.state === "pending" ? 2000 : false,
     notifyOnChangeProps: ["data"],
@@ -3227,8 +3287,9 @@ const DiagOverlay = memo(function DiagOverlay({
       const ok = await run();
       setIsoStatus(ok ? "" : UI.diagIsoFailed);
       if (code.startsWith("exp-b-")) {
-        void isoQueryClient.invalidateQueries({
+        void isoQueryClient.refetchQueries({
           queryKey: ["diagExperiment"],
+          exact: true,
         });
       }
     } catch {
@@ -3251,14 +3312,32 @@ const DiagOverlay = memo(function DiagOverlay({
     just asked for — with its own close button on the
     right, since at this height it can cover the chip
     underneath (the chip itself stays behind the
-    right-side windows). */}
+    right-side windows).
+    The container itself is capped to the screen: its
+    maxHeight subtracts the header, the top safe area and
+    the 0.75rem top margin, plus the bottom safe area /
+    shell bottom padding (the same max() the other
+    windows use for their bottom edge) and a 0.5rem
+    bottom margin, so the experiment controls plus the
+    readout can never run past the bottom of the screen
+    however tall their content is; the readout (and, on a
+    very short screen, the controls region) scrolls
+    inside instead. The height basis is 100lvh, not
+    100dvh: every page layer is already pinned to 100lvh
+    (theme.css, Hero), which the keyboard does not
+    shrink, so the panel keeps one stable size instead
+    of resizing and reflowing as the dynamic viewport
+    changes — a resize here would also add exactly the
+    kind of redraw this window exists to measure. */}
 {KEYBOARD_DIAG && diagOn && (
   <div
-    className="fixed z-50 rounded-lg text-white"
+    className="fixed z-50 box-border flex max-w-full min-w-0 flex-col overflow-hidden rounded-lg text-white"
     style={{
       left: "calc(var(--twsa-safe-area-inset-left, 0px) + 0.5rem)",
       right: "calc(var(--twsa-safe-area-inset-right, 0px) + 0.5rem)",
       top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 0.75rem)",
+      maxHeight:
+        "calc(100lvh - var(--header-height, 0px) - var(--twsa-safe-area-inset-top, 0px) - 0.75rem - max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) - 0.5rem)",
       background: "rgba(0,0,0,0.55)",
       pointerEvents: "auto",
     }}
@@ -3267,11 +3346,22 @@ const DiagOverlay = memo(function DiagOverlay({
       diagTapAtRef.current = Date.now();
     }}
   >
+    {/* Experiment controls region. Normally shown in full:
+        the readout below absorbs the container's height
+        cap first (its flexShrink is far larger), so this
+        region only shrinks — and then scrolls internally,
+        with the toggles at its top still reachable — on a
+        screen too short for the controls alone (landscape
+        and the like). The close button is positioned
+        outside this region, so it never scrolls away. The
+        pr-9 on the rows inside keeps every label clear of
+        that button. */}
+    <div className="min-h-0 min-w-0 max-w-full overflow-y-auto overscroll-contain">
     {/* isolation experiment toggles (default off, reversible;
         state persists across a same-session reboot and is
         journalled — see reloadDiag.ts). Small, inside the
         measurement window only; normal UI is untouched. */}
-    <div className="flex flex-wrap gap-1.5 px-2 pt-1.5 pr-9">
+    <div className="flex min-w-0 max-w-full flex-wrap gap-1.5 px-2 pt-1.5 pr-9">
       {(
         [
           ["b", expB, UI.diagExpB],
@@ -3290,7 +3380,7 @@ const DiagOverlay = memo(function DiagOverlay({
             diagTapAtRef.current = Date.now();
             onToggleExperiment(which);
           }}
-          className={`min-h-0 rounded-full border px-2 py-0.5 font-mono text-[10px] leading-[1.4] ${
+          className={`min-h-0 min-w-0 max-w-full whitespace-normal break-words [overflow-wrap:anywhere] rounded-full border px-2 py-0.5 font-mono text-[10px] leading-[1.4] ${
             on
               ? "border-amber-200/80 bg-amber-300/30 text-amber-50"
               : "border-white/40 bg-black/40 text-white/85"
@@ -3301,10 +3391,10 @@ const DiagOverlay = memo(function DiagOverlay({
       ))}
     </div>
     {isoB.data?.available && (
-      <div className="px-2 pt-1 pr-9 font-mono text-[10px] leading-[1.4] text-white/85">
-        <div>{UI.diagIsoTitle}</div>
-        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-          <span>{UI.diagIsoA}:</span>
+      <div className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] px-2 pt-1 pr-9 font-mono text-[10px] leading-[1.4] text-white/85">
+        <div className="min-w-0 max-w-full break-words [overflow-wrap:anywhere]">{UI.diagIsoTitle}</div>
+        <div className="mt-0.5 flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere]">{UI.diagIsoA}:</span>
           {(
             [
               ["lights", "exp-a-lights", UI.diagIsoALights],
@@ -3326,15 +3416,15 @@ const DiagOverlay = memo(function DiagOverlay({
                   (await api.runDiagExperimentA({ combo })).ok,
                 );
               }}
-              className="min-h-0 rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
+              className="min-h-0 min-w-0 max-w-full whitespace-normal break-words [overflow-wrap:anywhere] rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
             >
               {label}
             </button>
           ))}
-          <span className="text-white/60">{UI.diagIsoANote}</span>
+          <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-white/60">{UI.diagIsoANote}</span>
         </div>
-        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-          <span>{UI.diagIsoB}:</span>
+        <div className="mt-0.5 flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere]">{UI.diagIsoB}:</span>
           {(
             [
               ["none", "exp-b-none", UI.diagIsoBNone],
@@ -3356,14 +3446,14 @@ const DiagOverlay = memo(function DiagOverlay({
                   (await api.startDiagExperimentB({ condition })).started,
                 );
               }}
-              className="min-h-0 rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
+              className="min-h-0 min-w-0 max-w-full whitespace-normal break-words [overflow-wrap:anywhere] rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
             >
               {label}
             </button>
           ))}
-          {isoBRunning && <span>{UI.diagIsoRunning}</span>}
+          {isoBRunning && <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere]">{UI.diagIsoRunning}</span>}
         </div>
-        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+        <div className="mt-0.5 flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
           <button
             type="button"
             tabIndex={-1}
@@ -3377,23 +3467,31 @@ const DiagOverlay = memo(function DiagOverlay({
                 (await api.runDiagExperimentC({})).ok,
               );
             }}
-            className="min-h-0 rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
+            className="min-h-0 min-w-0 max-w-full whitespace-normal break-words [overflow-wrap:anywhere] rounded-full border border-white/40 bg-black/40 px-2 py-0.5 text-white/85 disabled:opacity-40"
           >
             {UI.diagIsoC}
           </button>
-          <span className="text-white/60">{UI.diagIsoCNote}</span>
-          {isoStatus && <span aria-live="polite">{isoStatus}</span>}
+          <span className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-white/60">{UI.diagIsoCNote}</span>
+          {isoStatus && <span aria-live="polite" className="min-w-0 max-w-full break-words [overflow-wrap:anywhere]">{isoStatus}</span>}
         </div>
       </div>
     )}
+    </div>
+    {/* Readout: takes whatever height the container's cap
+        leaves after the controls and scrolls internally
+        (min-h-0 + flex-1), instead of carrying its own
+        maxHeight that did not subtract the controls above
+        it. flexShrink is deliberately far larger than the
+        controls region's default 1, so this readout
+        absorbs the cap first and the controls stay fully
+        shown; they only shrink and scroll once the readout
+        has already collapsed on a very short screen.
+        pr-9 keeps the text clear of the close button. */}
     <pre
       ref={diagPreRef}
       aria-hidden
-      className="overflow-y-auto whitespace-pre-wrap break-all px-2 py-1.5 pr-9 font-mono text-[10px] leading-[1.45]"
-      style={{
-        maxHeight:
-          "calc(100lvh - var(--header-height, 0px) - var(--twsa-safe-area-inset-top, 0px) - 7rem)",
-      }}
+      className="min-h-0 min-w-0 max-w-full flex-1 overflow-y-auto overscroll-contain whitespace-pre-wrap break-all px-2 py-1.5 pr-9 font-mono text-[10px] leading-[1.45]"
+      style={{ flexShrink: 100 }}
     />
     <button
       type="button"
@@ -3404,7 +3502,7 @@ const DiagOverlay = memo(function DiagOverlay({
         e.stopPropagation();
         onToggleDiag();
       }}
-      className="absolute right-1 top-1 flex h-7 w-7 min-h-0 items-center justify-center rounded-full border border-white/40 bg-black/55 text-white"
+      className="absolute right-1 top-1 z-10 flex h-7 w-7 min-h-0 max-w-full shrink-0 items-center justify-center rounded-full border border-white/40 bg-black/55 text-white"
     >
       <X size={14} strokeWidth={1.5} aria-hidden />
     </button>
@@ -3455,13 +3553,17 @@ export function App() {
   const [talkPending, setTalkPending] = useState(false);
   const talkPendingRef = useRef(false);
   // The talk request whose ["talkReply", requestId] query the
-  // TalkReplyWatcher leaf observes (event-driven updates; see
-  // TalkReplyData). Kept on the latest request after it
-  // settles: its insurance interval is off then, and a late
-  // invalidation costs one small refetch, not a missed state.
+  // TalkReplyWatcher leaf observes (waiting-only long poll;
+  // see TalkReplyData). Kept on the latest request after it
+  // settles: its re-issue interval is off then, and a chat light
+  // job finishing after the reply locally refetches exactly
+  // this query (onLightJobFinished) so its timings span
+  // closes without polling at rest.
   const [talkReplyWatchId, setTalkReplyWatchId] = useState<number | null>(
     null,
   );
+  const talkReplyWatchIdRef = useRef<number | null>(null);
+  talkReplyWatchIdRef.current = talkReplyWatchId;
   // Approval guidance window: the background agent reports via
   // reportTalkAwaitingApproval / reportLightAwaitingApproval
   // immediately *before* an operation that may raise a
@@ -3724,37 +3826,64 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isWide]);
   const queryClient = useQueryClient();
-  // Waiting-loop plumbing for the event-driven talkReply
-  // query: the watcher (and each loop's own fetch) publish
-  // snapshots here, and a loop waiting for the next state
-  // change is woken with the fresh snapshot instead of
-  // polling. A waiter only resolves for a snapshot newer
-  // than the one it already evaluated (identity check), or
-  // with null after its insurance timeout, in which case the
-  // loop fetches once itself — so a missed invalidation
-  // delays detection by at most the insurance interval and
-  // never wedges the "…" bubble.
+  // Waiting-loop plumbing for the waiting-only talkReply
+  // long poll: the watcher (and each loop's own fetch)
+  // publish snapshots here, and a loop waiting for the next
+  // state change is woken with the fresh snapshot. A waiter
+  // only resolves for a snapshot newer than the one it
+  // already evaluated (identity check), or with null after
+  // its bounded wake-up timeout, in which case the loop
+  // fetches once itself — joining the watcher's in-flight
+  // hold on the same query key, never a second long poll —
+  // so even a wedged watcher never wedges the "…" bubble.
   const talkReplyWaitersRef = useRef(
     new Map<number, Set<(data: TalkReplyData | null) => void>>(),
   );
+  // Requests whose agent-route reply landing already
+  // refetched the history once (below), so repeated done
+  // snapshots never refetch it again.
+  const talkHistoryRefetchedRef = useRef(new Set<number>());
   const notifyTalkReply = useCallback(
     (requestId: number, data: TalkReplyData) => {
       if (data.timings) talkTimingsRef.current = data.timings;
+      // A background-agent reply is a silent write-back: no
+      // server invalidation reaches the history, so when the
+      // talkReply long poll first observes it landed,
+      // refetch exactly the chat-history query locally (a
+      // no-op while its window is closed; reopening fetches
+      // fresh). Foreground routes (inference / fast /
+      // choice) already invalidated the history from the
+      // server at save time, so they must not refetch again
+      // here — one change, one history fetch. The reply
+      // stays masked as "…" until playback starts either way.
+      if (
+        data.state === "done" &&
+        data.timings?.route === "agent" &&
+        !talkHistoryRefetchedRef.current.has(requestId)
+      ) {
+        talkHistoryRefetchedRef.current.add(requestId);
+        diagNoteLocalRefetch("history");
+        void queryClient.refetchQueries({
+          queryKey: ["chatHistory"],
+          exact: true,
+        });
+      }
       const waiters = talkReplyWaitersRef.current.get(requestId);
       if (!waiters) return;
       for (const wake of [...waiters]) wake(data);
     },
-    [],
+    [queryClient],
   );
   const fetchTalkReply = useCallback(
     async (requestId: number): Promise<TalkReplyData> => {
       const data = await queryClient.fetchQuery({
         queryKey: ["talkReply", requestId],
-        queryFn: async () => { await diagExperimentBGate("talk"); diagNoteFetch("talk"); return api.getTalkReply({ requestId }); },
+        queryFn: async () => { await diagExperimentBGate("talk"); diagNoteFetch("talk"); return api.getTalkReply({ requestId, waitMs: talkReplyWaiting(queryClient.getQueryData<TalkReplyData>(["talkReply", requestId])) ? LONG_POLL_WAIT_MS : 0 }); },
         // always read the server's latest state (the watcher's
         // staleTime Infinity must not serve a cached snapshot
-        // here); an in-flight watcher refetch is deduped by
-        // the query cache, so this never double-fetches
+        // here); an in-flight watcher long poll is deduped by
+        // the query cache, so this never double-fetches and
+        // never starts a second hold for the same request
         staleTime: 0,
       });
       notifyTalkReply(requestId, data);
@@ -3762,6 +3891,10 @@ export function App() {
     },
     [queryClient, notifyTalkReply],
   );
+  // No local history refetch for playback start: marking it
+  // is a foreground action and the server invalidates
+  // talkReply + chatHistory as one event, so a local refetch
+  // here would only double-fire the history fetch.
   const waitTalkReplyChange = useCallback(
     (
       requestId: number,
@@ -3972,8 +4105,8 @@ export function App() {
           approvalToClearMs: null,
         });
       } else if (result.realStatus === "busy") {
-        diagNoteInvalidate("job");
-      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        diagNoteLocalRefetch("job");
+        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY, exact: true });
         setLightNote(UI.lightBusy);
       } else if (result.realStatus === "failed")
         setLightNote(UI.lightStartFailed);
@@ -4023,8 +4156,8 @@ export function App() {
           approvalToClearMs: null,
         });
       } else if (result.realStatus === "busy") {
-        diagNoteInvalidate("job");
-      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        diagNoteLocalRefetch("job");
+        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY, exact: true });
         setLightNote(UI.lightBusy);
       } else if (result.realStatus === "failed")
         setLightNote(UI.lightStartFailed);
@@ -4103,8 +4236,8 @@ export function App() {
         approvalToClearMs: null,
       });
     } else if (outcome.realStatus === "busy") {
-      diagNoteInvalidate("job");
-      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+      diagNoteLocalRefetch("job");
+      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY, exact: true });
       setLightNote(UI.lightBusy);
     } else if (outcome.realStatus === "failed")
       setLightNote(UI.lightStartFailed);
@@ -4734,17 +4867,14 @@ export function App() {
           .markTalkVoiceStarted({ requestId: pending.requestId })
           .then((r) => {
             if (r.timings) talkTimingsRef.current = r.timings;
+            // mask lifted server-side; the foreground mark
+            // invalidates the history from the server, so no
+            // local refetch here (it would double-fire)
           })
           .catch(() => undefined);
-        // no local chatHistory invalidation: the server
-        // invalidates it in the same action (batched with
-        // talkReply); a local one here refetched the
-        // history a beat earlier, still masked/stale, and
-        // the server event then refetched it again — two
-        // render waves for one change
       }
     }
-  }, [speak, queryClient, clearParkedVoice, cancelHeardTimer]);
+  }, [speak, clearParkedVoice, cancelHeardTimer]);
 
   // While a talk reply (or the thinking bubble) is showing, idle
   // chatter (sleep talk etc.) must not overwrite it.
@@ -4796,22 +4926,19 @@ export function App() {
           .markTalkVoiceStarted({ requestId: current.requestId })
           .then((r) => {
             if (r.timings) talkTimingsRef.current = r.timings;
+            // mask lifted server-side; the foreground mark
+            // invalidates the history from the server, so no
+            // local refetch here (it would double-fire)
           })
           .catch(() => undefined);
-        // no local chatHistory invalidation: the server
-        // invalidates it in the same action (batched with
-        // talkReply); a local one here refetched the
-        // history a beat earlier, still masked/stale, and
-        // the server event then refetched it again — two
-        // render waves for one change
       }, PARKED_REVEAL_MS);
     },
-    [speak, queryClient],
+    [speak],
   );
 
   // Light job transitions, reported by the LightJobWatcher
   // leaf (App itself does not subscribe to the job query, so
-  // job polls never re-render the page): an approval report
+  // job updates never re-render the page): an approval report
   // schedules the same guidance window as talk (opening only
   // once the report is older than the grace period by the
   // server clock); the final result closes it, surfaces
@@ -4843,27 +4970,48 @@ export function App() {
   }, []);
   const onLightJobFinished = useCallback(
     (last: LightJobResult) => {
+      // A chat-started job finishing after its reply settled:
+      // the talkReply long poll has already stopped, so refresh
+      // exactly that one query locally to close its HomeKit
+      // timings span (success or failure alike). Only when
+      // the cached snapshot still shows the job pending —
+      // a button-only job never touches the talk query.
+      const watchId = talkReplyWatchIdRef.current;
+      if (
+        watchId !== null &&
+        queryClient.getQueryData<TalkReplyData>(["talkReply", watchId])
+          ?.timings?.lightJobPending
+      ) {
+        diagNoteLocalRefetch("talk");
+        void queryClient.refetchQueries({
+          queryKey: ["talkReply", watchId],
+          exact: true,
+        });
+      }
       if (last.ok === false) {
         if (last.note) setLightNote(last.note);
         return;
       }
-      // Completion refreshes are local now (restart
-      // experiment — see invalidateKeys in actions.ts): the
-      // watcher observed this finish through its 1-second
-      // job poll, and the completion save sent no server
-      // invalidation for it, so the one query the finish
-      // changes is invalidated here instead of over the
-      // bridge. A sync (manual or automatic) refreshes only
-      // the room circuits, which then follow the real state
-      // the sync saved; a discovery refreshes only the
-      // config (the accessory list). A set finish changes
-      // nothing the page has not already seeded/observed.
+      // Completion refreshes are local (write-backs send no
+      // server invalidation — policy in actions.ts): the
+      // watcher observed this finish through its job long
+      // poll returning on the save, so exactly the queries
+      // the finish changes are refetched here instead of
+      // over the bridge. A sync (manual or
+      // automatic) refreshes the room circuits, which then
+      // follow the real state the sync saved, and the config
+      // (last-sync time / accessory states); a discovery
+      // refreshes only the config (the accessory list). A
+      // set finish changes nothing the page has not already
+      // seeded/observed.
       if (last.kind === "sync") {
-        diagNoteInvalidate("room");
-        void queryClient.invalidateQueries({ queryKey: LIGHT_ROOM_KEY });
+        diagNoteLocalRefetch("room");
+        void queryClient.refetchQueries({ queryKey: LIGHT_ROOM_KEY, exact: true });
+        diagNoteLocalRefetch("config");
+        void queryClient.refetchQueries({ queryKey: LIGHT_CONFIG_KEY, exact: true });
       } else if (last.kind === "discover") {
-        diagNoteInvalidate("config");
-        void queryClient.invalidateQueries({ queryKey: LIGHT_CONFIG_KEY });
+        diagNoteLocalRefetch("config");
+        void queryClient.refetchQueries({ queryKey: LIGHT_CONFIG_KEY, exact: true });
       }
       if (last.kind === "set") {
         // a single circuit, or every circuit at once (circuit null)
@@ -4920,10 +5068,11 @@ export function App() {
   // while waiting — through the reply being written and, when the
   // voice is on, through the daemon (or, on its failure, the
   // insurance queue) generating the whole reply's audio. The
-  // client subscribes to ["talkReply", requestId] and refetches
-  // on the server's targeted invalidation, with a 5-second
-  // insurance refetch, until the reply + audio, or the
-  // device-voice fallback, is ready.
+  // client long-polls ["talkReply", requestId] while waiting
+  // (foreground saves invalidate it from the server; agent /
+  // insurance write-backs return the held read), until the
+  // reply + audio, or the device-voice fallback, is ready;
+  // the long poll stops the moment it settles.
   // No separate "making my voice" window. On failure or timeout
   // the bubble says so instead of going silent.
   const startThinking = () => {
@@ -4960,8 +5109,8 @@ export function App() {
   // route (or written back by the insurance worker; several
   // rows only from older multi-chunk saves, played in order
   // as they arrive). While it is still pending this waits on
-  // the talkReply event subscription for the write-back, with
-  // the bounded insurance fetch. The reply text
+  // the waiting-only talkReply long poll for the write-back,
+  // with the bounded wake-up fetch. The reply text
   // stays hidden ("…" only) until onAudible fires at the moment
   // playback actually starts (or the device-voice fallback
   // starts); the caller reveals it then.
@@ -4996,8 +5145,9 @@ export function App() {
     const playedTexts: string[] = [];
     const displayedAt = Date.now();
     let lastProgressAt = displayedAt;
-    // event subscription for a still-pending write-back (also
-    // the resume-after-reload path, where no poll loop ran)
+    // waiting-only long poll for a still-pending write-back
+    // (also the resume-after-reload path, where no wait loop
+    // ran); it stops by itself once the voice settles
     setTalkReplyWatchId(requestId);
     let lastSnapshot: TalkReplyData | null = null;
     let pendingSnapshot: TalkReplyData | null = null;
@@ -5048,8 +5198,8 @@ export function App() {
           nextSeq === 0 ? displayedAt + 190000 : lastProgressAt + 25000;
         if (now > deadline) break;
         // One fresh read first (the latest state after a
-        // reopen, or the insurance fetch), then wait for the
-        // next event snapshot; a snapshot delivered by the
+        // reopen, or the wake-up fetch), then wait for the
+        // next long-poll snapshot; a snapshot delivered by the
         // watcher is evaluated without fetching again.
         try {
           const result =
@@ -5071,7 +5221,7 @@ export function App() {
             }
           }
         } catch {
-          // transient fetch error: the event/insurance wait
+          // transient fetch error: the long-poll/wake-up wait
           // below and the deadline above still bound it
           pendingSnapshot = null;
         }
@@ -5172,15 +5322,12 @@ export function App() {
           .markTalkVoiceStarted({ requestId })
           .then((r) => {
             if (r.timings) talkTimingsRef.current = r.timings;
+            // mask lifted server-side; the foreground mark
+            // invalidates the history from the server, so no
+            // local refetch here (it would double-fire)
           })
           .catch(() => undefined);
       }
-      // no local chatHistory invalidation: the server
-      // invalidates it in the same action (batched with
-      // talkReply); a local one here refetched the
-      // history a beat earlier, still masked/stale, and
-      // the server event then refetched it again — two
-      // render waves for one change
     };
     const holdDots = () => {
       held = true;
@@ -5276,15 +5423,17 @@ export function App() {
   // Wait until the agent's saved reply lands, the request
   // fails, or the wait runs out (just past the server's
   // 5-minute timeout, so the server's own "failed" is what
-  // normally ends the wait). Event-driven: one fresh fetch up
-  // front (the latest state after a reopen — state changes
-  // while the page was closed are read, not replayed), then
-  // the loop sleeps until the server invalidates
-  // ["talkReply", requestId] (reply saved, voice ready/failed,
-  // approval report started/cleared) and the watcher delivers
-  // the refetched snapshot. The bounded insurance wake-up
-  // (TALK_REPLY_WAKE_MS, with the watcher's 5-second refetch
-  // normally delivering first) covers a missed event, so the
+  // normally ends the wait). Long-poll-driven, waiting only:
+  // one fresh fetch up front (the latest state after a
+  // reopen — state changes while the page was closed are
+  // read, not replayed), then the loop sleeps until the
+  // watcher's long poll of ["talkReply", requestId] delivers
+  // a fresh snapshot (reply saved, voice ready/failed,
+  // approval report started/cleared, choice wait) — a
+  // foreground save wakes it by server invalidation, a
+  // write-back by returning the held read. The bounded
+  // wake-up (TALK_REPLY_WAKE_MS, with the watcher normally
+  // delivering first) covers a wedged watcher, so the
   // deadlines below are still checked and "…" is never
   // permanent. While the agent's pre-operation approval
   // report is standing, the approval guidance window is
@@ -5296,7 +5445,7 @@ export function App() {
   // When the voice was requested, the daemon route normally
   // saves reply + audio together; only its failure leaves
   // voice pending in the insurance queue, whose write-back
-  // then arrives as another event. The bubble stays on "…"
+  // the long poll then observes. The bubble stays on "…"
   // (no voice-making window) through both. That wait is
   // bounded a little past the server's 180s voice deadline —
   // past it the server reports failed/worker-timeout and the
@@ -5442,8 +5591,8 @@ export function App() {
           timings,
         };
       }
-      // Sleep until the next event snapshot; null means the
-      // insurance timeout elapsed, so fetch once at the top.
+      // Sleep until the next poll snapshot; null means the
+      // wake-up timeout elapsed, so fetch once at the top.
       result = await waitTalkReplyChange(
         requestId,
         result,
@@ -5461,6 +5610,21 @@ export function App() {
         requestId,
         voiceRequested,
       );
+      if (reply !== null) {
+        // A background-agent chat switch flips the room
+        // circuits server-side (applyAgentLightResults) with
+        // no notification; the talkReply long poll observed
+        // the reply landing, so refresh exactly the room
+        // query locally and the room follows the result.
+        // Fast/choice routes already seeded it from their
+        // result — this one small refetch just confirms the
+        // server copy, and nothing else refetches.
+        diagNoteLocalRefetch("room");
+        void queryClient.refetchQueries({
+          queryKey: LIGHT_ROOM_KEY,
+          exact: true,
+        });
+      }
       speakTalkResult(requestId, reply, voice, session, timings);
     } finally {
       // the result is back (or the wait gave up): guidance window off
@@ -5468,21 +5632,21 @@ export function App() {
       stopThinking();
       talkPendingRef.current = false;
       setTalkPending(false);
-      // no local chatHistory invalidation: the server
-      // invalidates it in the same action (batched with
-      // talkReply); a local one here refetched the
-      // history a beat earlier, still masked/stale, and
-      // the server event then refetched it again — two
-      // render waves for one change
+      // History needs no refresh here: send and the
+      // foreground saves invalidated it from the server, an
+      // agent write-back refetched it locally when the long
+      // poll observed the reply (notifyTalkReply), and the
+      // playback-start mark invalidates it again to lift the
+      // mask; closed, reopening fetches fresh.
     }
   };
   // Reopening the page while the agent is still working (sent from
   // an earlier visit): resume the thinking bubble and the
-  // talkReply subscription instead of leaving the reply to be
+  // talkReply waiting long poll instead of leaving the reply
   // found only in the history. Generation continued server-side
   // while the page was closed (daemon at save time, insurance
   // queue via the supervisor/agent); getPendingTalk plus the
-  // subscription's first fetch read the latest state, so a
+  // watcher's first fetch read the latest state, so a
   // reply saved, a voice ready/failed, or an approval report
   // from while the page was closed is picked up at once and
   // nothing is re-generated or double-saved. A voice already
@@ -5744,14 +5908,10 @@ export function App() {
           : null,
       });
       if (result.status === "pending" && result.requestId !== null) {
-        // the message was saved server-side; refresh the window so
-        // it shows with the pending "…" while the agent works
-        // no local chatHistory invalidation: the server
-        // invalidates it in the same action (batched with
-        // talkReply); a local one here refetched the
-        // history a beat earlier, still masked/stale, and
-        // the server event then refetched it again — two
-        // render waves for one change
+        // The message was saved server-side and the send
+        // invalidated the history from the server (foreground
+        // path). Sending closed the history window, so
+        // nothing refetches it here: reopening fetches fresh.
         // Chat light routes: a fast-route switch seeds the
         // room/job queries from this result (partial update,
         // no refetch), and an ambiguous target opens the pick
@@ -5961,8 +6121,8 @@ export function App() {
       )}
       </div>
 
-      {/* light-job polling leaf: renders nothing, keeps job
-          polls out of App's render path entirely */}
+      {/* light-job long-polling leaf: renders nothing, keeps
+          job updates out of App's render path entirely */}
       <LightJobWatcher
         onApproval={onLightApproval}
         onApprovalDone={onLightApprovalDone}

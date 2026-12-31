@@ -143,12 +143,12 @@
 //    — config (settings / links / accessories), room (circuit
 //    on/off), job (running job + approval report + last result)
 //    — so a running job polls only the small job payload and no
-//    intermediate state invalidates the whole window, and final
-//    light results no longer invalidate from the server at all
-//    (except a chat job's talkReply key): the client's job
-//    watcher polls while a job runs and applies the room/config
-//    refresh locally when it observes the finish (see
-//    invalidateKeys).
+//    intermediate state refreshes the whole window, and no
+//    light result (a background-agent write-back) sends a
+//    server invalidation: the client's job watcher long-polls
+//    while a job runs and applies the room/config refresh
+//    locally (targeted refetch) when it observes the finish
+//    (see the update policy note below).
 //  - task status (beside the clock, right-aligned): what is running
 //    in the main chat / sub chats. There is no API for that, so the
 //    user's own agent (ctx.agent.spawnTask) checks and writes the
@@ -216,87 +216,104 @@ function isOwnerViewer(ctx: Ctx): boolean {
   return false;
 }
 
-// Event-driven talk updates: whenever server state the page
-// is waiting on changes (reply saved, voice ready/failed,
-// approval report started/cleared, a timeout flip), invalidate
-// only that request's ["talkReply", requestId] query. The
-// client keeps an active observer on exactly that key, so the
-// invalidation refetches just the talk reply at once instead
-// of the page polling getTalkReply every few hundred
-// milliseconds (which added up to a poll interval of
-// detection delay plus a steady stream of no-change reads).
-// A low-frequency insurance refetch on the same query covers
-// a missed event; nothing here invalidates the whole query
-// client, so partial updates stay partial (chatHistory is
-// invalidated separately, only where it already was).
-function invalidateTalkReply(ctx: Ctx, requestId: number): void {
-  ctx.invalidateQueries({ queryKey: ["talkReply", requestId] });
-}
-
-// One operation, one invalidation event. Each
-// ctx.invalidateQueries call crosses the host bridge as its
-// own message, and the client refetches (and re-renders the
-// subscribing leaves) per message — so a completion that
-// invalidated two keys in two calls landed as two successive
-// refetch/render waves a beat apart, which over the animated
-// room and the frosted windows read as the whole screen
-// switching/reloading after every light operation. There is
-// no page reload anywhere in this space's own code (no
-// location.reload; the room canvas, buttons, and windows are
-// memoised leaves that never remount on a status change),
-// yet device screen recordings (2026-12-31 16:44 and 16:46)
-// show the page itself restarting in the same session right
-// after a light job's completion save: in the 16:46 choice-
-// route run the job started 16:46:58, the approval report
-// landed 16:47:04, the job finished ok at 16:47:08, and
-// about 1.6s later (16:47:10, +12.2s from the operation) a
-// new boot (nav=navigate, same session) replaced the page —
-// after it, refetches were config=1 room=1 job=1 history=0
-// task=1 talk=0, renders app=6 hero=3 light=0, quality
-// tier 0, GL loss 0. The 16:44 run likewise restarted right
-// after completion. That is a page restart following the
-// completion save, not a mere re-render. Restarts are not
-// limited to light-job completions — they can happen at
-// other times too — so this is not claimed as a root fix
-// for the restart itself; it is a mitigation that stops
-// the completion moment from stacking separate invalidation
-// events on top of whatever the host is doing: stampTalkLightJobDone used to invalidate the
-// talkReply key on its own and the completion handler then
-// invalidated lights/job (discover: lights/config+job,
-// sync: lights/room+job) as a second event; folding those
-// into one batched event was the first step. Device evidence
-// since then clusters same-session restarts after background-
-// agent completion saves in general (task-status save, auto
-// sync, light finish), while the send-time chatHistory+
-// lights+talkReply invalidation has not restarted the page,
-// so neither "the invalidation keys" nor "the agent
-// completion itself" is established as the cause — this is
-// an experiment, not a claimed root fix, and there is no
-// official backing for either reading. The experiment
-// (measures 1+2 scope only) removes every completion-save
-// server invalidation that existing client polling plus a
-// local update already covers: the LightJobWatcher polls
-// getLightJob every second while a job runs, so the job key
-// needs no server event; a sync finish refreshes lights/room
-// locally in the watcher callback, a discovery finish
-// refreshes lights/config locally, and a set finish needs
-// nothing beyond the watcher's own observation (failure
-// note / reaction line). What remains on the server is only
-// the talkReply key of a chat-started job (its timings span
-// closes there); with no such key a completion save sends
-// no invalidation at all, which the diagnostic journal then
-// shows as light-finish with no following bridge-inv — the
-// reading that separates "invalidation notification" from
-// "agent completion itself" if restarts continue or stop.
-// The SDK accepts a batch ({ queryKeys }), so every
-// same-moment multi-key invalidation still goes through
-// here as a single event: the affected leaves refetch
-// together and paint once. Invalidations that are
-// deliberately separated in time (the room flip before
-// voice generation on the chat routes, the user message at
-// send) stay separate — those are distinct partial updates,
-// not one completion. An empty key list must send nothing:
-// the SDK treats an empty queryKeys as invalidate-all.
+// Update policy: foreground invalidates, write-backs
+// long-poll (measures 1+2 scope; not a claimed root fix for
+// the same-session page restart, whose cause is still
+// unconfirmed and has no official backing either way).
+// Device evidence clusters restarts after background-agent
+// completion saves, with a host bridge invalidation
+// notification (bridge-inv in the diagnostic journal)
+// arriving just before several of them; the send-time
+// invalidation, by contrast, has not restarted the page, so
+// neither "the notification" nor "the agent completion
+// itself" is established as the cause. The user chose
+// measures 1 (measurement) and 2 (partial updates / smaller
+// redraw scope) only. A first step removed the notification
+// from every normal path and short-polled instead (talk
+// 700ms, light job 1s, task 4s); this step splits by who
+// saves, which is the distinction the evidence actually
+// draws:
+//   - Foreground paths — everything that completes inside a
+//     request the page itself made (send, direct inference,
+//     the chat-light fast/choice routes, the pick, playback-
+//     start marking, and the light/settings/task-start
+//     mutations whose refresh the client drives locally) —
+//     send the targeted ctx.invalidateQueries they sent
+//     before the no-invalidate step, exactly the affected
+//     keys and never the whole client. Where the client
+//     already refreshes locally from the mutation result
+//     (seeding, or a local invalidateQueries restored in
+//     App.tsx), the server sends nothing for that key, so
+//     one change never fires two refetches for one query.
+//   - Write-backs — background-agent callbacks
+//     (saveAgentReply / saveLightResult / saveLightSync /
+//     saveDiscoveredAccessories / saveTaskStatus), the
+//     approval reports (reportTalkAwaitingApproval /
+//     reportLightAwaitingApproval), and the insurance voice
+//     worker (completeVoiceRequest / failVoiceRequest, claim
+//     expiry included) — send NO server invalidation at
+//     all. The page picks them up by 15-second long polling:
+//     getTalkReply / getLightJob / getTaskStatus accept an
+//     optional waitMs (capped at 15000) and, only while the
+//     snapshot is a waiting one (talk pending or voice
+//     pending, a light job pending, a task check running),
+//     hold the read until a related state change lands or
+//     the wait expires, re-checking the DB every
+//     LONG_POLL_CHECK_MS. A change in serverNow alone never
+//     ends the hold. Settled, none, and non-owner reads
+//     return at once. The client re-issues about 100ms
+//     after a still-waiting answer and stops the moment the
+//     state settles, so detection is as fast as the old
+//     short polls without their steady no-change reads, and
+//     no bridge event fires at the completion-save moment
+//     the restarts cluster after. Shared save code takes the
+//     caller's side explicitly (saveTalkReplyOnce's notify
+//     flag: foreground = notify, background = silent), and
+//     applyAgentLightResults stays silent — the room flip is
+//     picked up by the client's targeted room refetch when
+//     the talk reply lands.
+//   - chatHistory: send and playback-start are foreground
+//     invalidations; a reply write-back is picked up by one
+//     targeted local history refetch when the talkReply
+//     long poll observes it. The history window keeps only
+//     its 5-second idle poll while open (another device's
+//     exchange, a mask expiry); the 1-second in-flight poll
+//     is gone.
+//   - Read-side timeout sweeps (loadPendingTalk /
+//     loadPendingLight / expireVoiceRequestIfNeeded, the
+//     flips inside getTalkReply / getTaskStatus) send no
+//     invalidation either, deliberately: the read that
+//     swept already returns the swept state, and a waiting
+//     long poll re-reads on its check interval, sees the
+//     flip as a signature change, and returns it — so a
+//     notification would only duplicate the answer already
+//     on its way to the page that asked.
+// Every client mutation keeps meta.skipAutoInvalidate, so
+// the SDK mutation cache never marks every query stale.
+// The passive bridge-inv journal recording stays, and now
+// reads by timing: a bridge-inv right after a foreground
+// action is the restored normal path; one at a write-back
+// moment (agent completion save) would be the anomaly,
+// since write-backs send none.
+//
+// Sole deliberate exception beyond the foreground paths:
+// the manual three-way restart-isolation experiments in the
+// measurement window (runDiagExperimentA /
+// startDiagExperimentB + saveDiagExperiment /
+// runDiagExperimentC, at the end of this file). Those exist
+// to send an invalidation on purpose, under owner-pressed,
+// never-automatic conditions — including from a background
+// callback (experiment B), which no normal write-back may
+// do — so the notification hypothesis stays testable; they
+// are the only callers of diagExperimentInvalidateKeys
+// below. The experiment B/C toggles (client gate / readout
+// freeze, reloadDiag.ts) stay coherent with this: the B
+// gate only ever holds a refetch that follows a bridge
+// notification, so it bites on foreground invalidations and
+// the manual experiments, never on a write-back long poll;
+// C freezes only the readout display.
+// An empty key list must send nothing: the SDK treats an
+// empty queryKeys as invalidate-all.
 function invalidateKeys(
   ctx: Ctx,
   queryKeys: readonly (readonly (string | number)[])[],
@@ -305,9 +322,71 @@ function invalidateKeys(
   ctx.invalidateQueries({ queryKeys });
 }
 
-/** Reply-state change + history refresh, as one event. */
+/** Foreground only: one talk request's reply query. */
+function invalidateTalkReply(ctx: Ctx, requestId: number): void {
+  ctx.invalidateQueries({ queryKey: ["talkReply", requestId] });
+}
+
+/** Foreground reply-state change + history, as one event. */
 function invalidateTalkReplyAndHistory(ctx: Ctx, requestId: number): void {
   invalidateKeys(ctx, [["talkReply", requestId], ["chatHistory"]]);
+}
+
+// Manual experiments only (see the policy note): kept as a
+// separate helper so a grep separates deliberate experiment
+// invalidations from normal foreground ones, and so no
+// normal or automatic path can call it by accident.
+function diagExperimentInvalidateKeys(
+  ctx: Ctx,
+  queryKeys: readonly (readonly (string | number)[])[],
+): void {
+  if (queryKeys.length === 0) return;
+  ctx.invalidateQueries({ queryKeys });
+}
+
+// Long polling for write-backs (see the policy note): the
+// client asks a waiting read to hold up to LONG_POLL_MAX_MS;
+// the server re-checks the DB every LONG_POLL_CHECK_MS and
+// returns as soon as the snapshot's signature changes. The
+// 15s hold sits well inside what these actions already run
+// (direct inference alone allows 60s inside
+// talkToCharacter); no tighter documented action limit is
+// known, and the client treats a failed hold as a plain
+// fetch error and re-issues, so a shorter host limit would
+// degrade to slower detection, not a stuck page.
+const LONG_POLL_MAX_MS = 15000;
+const LONG_POLL_CHECK_MS = 400;
+const waitMsSchema = z.number().int().min(0).max(LONG_POLL_MAX_MS).default(0);
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Hold a waiting snapshot until its signature changes or
+// waitMs expires. `load` re-reads (and re-sweeps) the state;
+// `waiting` says whether the snapshot is still one the page
+// waits on; `signature` is the change key (never serverNow
+// alone). A non-waiting first snapshot returns at once, so
+// settled / none / non-owner reads never hold.
+async function longPollSnapshot<T>(
+  waitMs: number,
+  load: () => Promise<T>,
+  waiting: (snapshot: T) => boolean,
+  signature: (snapshot: T) => string,
+): Promise<T> {
+  let snapshot = await load();
+  if (waitMs <= 0 || !waiting(snapshot)) return snapshot;
+  const baseline = signature(snapshot);
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return snapshot;
+    await sleepMs(Math.min(LONG_POLL_CHECK_MS, remaining));
+    snapshot = await load();
+    if (!waiting(snapshot) || signature(snapshot) !== baseline) {
+      return snapshot;
+    }
+  }
 }
 
 const TASK_CHECK_MIN_INTERVAL_MS = 5 * 60 * 1000;
@@ -472,12 +551,17 @@ async function loadPendingTalk(
           updatedAt: new Date(),
         })
         .where(eq(schema.talkRequests.id, row.id));
-      invalidateTalkReply(ctx, row.id);
     } else if (current === null) {
       current = row;
     }
   }
-  const cleared = await db
+  // No notification for the sweep (read-side sweep, policy
+  // note above): this load is itself a read (getTalkReply /
+  // getPendingTalk / send), so its result already carries
+  // the swept state, and a waiting page's talkReply long
+  // poll sees the timeout flip as a signature change on its
+  // next DB check and returns it.
+  await db
     .update(schema.talkRequests)
     .set({ awaitingApproval: false })
     .where(
@@ -485,9 +569,7 @@ async function loadPendingTalk(
         ne(schema.talkRequests.state, "pending"),
         eq(schema.talkRequests.awaitingApproval, true),
       ),
-    )
-    .returning({ id: schema.talkRequests.id });
-  for (const row of cleared) invalidateTalkReply(ctx, row.id);
+    );
   return current;
 }
 
@@ -700,9 +782,10 @@ async function expireVoiceRequestIfNeeded(
       ),
     )
     .returning();
-  if (updated[0]) {
-    invalidateTalkReplyAndHistory(ctx, row.id);
-  }
+  // No notification (read-side sweep / insurance-worker
+  // path, policy note above): the waiting page's talkReply
+  // long poll observes the failed voice state as a signature
+  // change; the device-voice fallback follows.
   return updated[0] ?? row;
 }
 
@@ -807,15 +890,13 @@ async function loadPendingLight(
     .where(eq(schema.lightRequests.state, "pending"))
     .orderBy(desc(schema.lightRequests.id));
   let current: LightRequestRow | null = null;
-  // Talk keys of every job this sweep fails, invalidated as
-  // ONE event after the loop (see invalidateKeys: the
-  // 2026-12-31 recordings show the page restarting right
-  // after a completion, so a sweep failing several jobs must
-  // not fire one invalidation per job/talk). Only the
-  // talkReply keys: the job key itself is not invalidated
-  // here — this load is the job query's own read, so its
-  // result already carries the swept state.
-  const sweptTalkKeys: (readonly [string, number])[] = [];
+  // No notification for jobs this sweep fails (read-side
+  // sweep, policy note above): this load is the job query's
+  // own read, so its result already carries the swept
+  // state, the watcher's long poll returns it as a signature
+  // change (and locally refetches the talkReply timings),
+  // and a waiting talkReply long poll sees the stamped span
+  // close the same way.
   for (const row of pendingRows) {
     if (isLightTimedOut(row)) {
       const failedAt = new Date();
@@ -829,14 +910,11 @@ async function loadPendingLight(
         })
         .where(eq(schema.lightRequests.id, row.id));
       // close the talk-side HomeKit span as failed, measured
-      sweptTalkKeys.push(
-        ...(await stampTalkLightJobDone(ctx, row.id, false, failedAt)),
-      );
+      await stampTalkLightJobDone(ctx, row.id, false, failedAt);
     } else if (current === null) {
       current = row;
     }
   }
-  if (sweptTalkKeys.length > 0) invalidateKeys(ctx, sweptTalkKeys);
   await db
     .update(schema.lightRequests)
     .set({ awaitingApproval: false })
@@ -904,10 +982,12 @@ async function spawnLightJob(
     dedupeKey: `${SPACE_SLUG}-light-${nonce}`,
   });
   // No query invalidation for this intermediate state: the
-  // caller returns the requestId and the client seeds its small
-  // job query from the mutation result, then polls only that.
-  // Invalidating here (and again on every approval report) is
-  // what made one toggle look like several full reloads.
+  // caller returns the requestId and the client seeds its
+  // small job query from the mutation result, then
+  // long-polls only that. Invalidating here (and again on
+  // every approval report) is what made one toggle look
+  // like several full reloads; the job's own completion is
+  // a write-back and sends none either (policy note).
   if (!spawned.ok) {
     const failedAt = new Date();
     await db
@@ -928,36 +1008,31 @@ async function spawnLightJob(
 // back onto the talk that started it (chat fast/choice
 // route), so that talk's timings close the HomeKit span at
 // the measured finish instead of at the earlier reply save.
-// This only records (done time + ok) and returns the
-// affected talkReply keys — it does NOT invalidate. The
-// caller folds those keys into its own single completion
-// invalidation event (see invalidateKeys for the device
-// recordings behind this: the page restarted in the same
-// session ~1.6s after a completion save that fired the
-// talkReply invalidation and the lights invalidation as two
-// separate events). Jobs started from the light button have
-// no talk row, match nothing here, and return no keys, so
-// the caller's event carries just its usual lights keys.
+// Recording only — no notification (write-back path, see
+// the policy note above): the client's light-job watcher
+// observes the finish through its job long poll and locally
+// refetches the one talkReply query it is watching (a talk
+// still waiting sees the stamp as a long-poll signature
+// change instead), so the closed span reaches the readout
+// without a bridge event. Jobs started from the light
+// button have no talk row and match nothing.
 async function stampTalkLightJobDone(
   ctx: Ctx,
   jobId: number,
   ok: boolean | null,
   at: Date,
-): Promise<(readonly [string, number])[]> {
+): Promise<void> {
   const db = ctx.db<typeof schema>();
   const talks = await db
     .select({ id: schema.talkRequests.id })
     .from(schema.talkRequests)
     .where(eq(schema.talkRequests.lightJobId, jobId));
-  const keys: (readonly [string, number])[] = [];
   for (const talk of talks) {
     await db
       .update(schema.talkRequests)
       .set({ lightJobDoneAt: at, lightJobOk: ok })
       .where(eq(schema.talkRequests.id, talk.id));
-    keys.push(["talkReply", talk.id]);
   }
-  return keys;
 }
 
 // Round-trip timings for one talk request, split so a slow reply
@@ -1053,9 +1128,10 @@ const talkTimingsOut = z.object({
   sendToSaveMs: z.number().nullable(),
   saveToPlaybackMs: z.number().nullable(),
   // voice settled (audio saved, or failure recorded) →
-  // playback actually starting: the client detection +
-  // audio-load span, so event-driven detection delay can be
-  // told apart from generation time
+  // playback actually starting: the client detection (the
+  // talkReply long poll returning on the write-back, or the
+  // foreground invalidation refetch) + audio-load span, told
+  // apart from generation time
   voiceReadyToPlaybackMs: z.number().nullable(),
   sendToPlaybackMs: z.number().nullable(),
   // whole round trip as the user experienced it: send →
@@ -1419,10 +1495,9 @@ const NO_VOICE = { state: "none" as const, total: null, chunks: [] };
 // audio rows (blob URLs) in playback order — one row for the
 // whole reply on the normal path. Shared by getTalkReply
 // (polling) and getPendingTalk (resuming a reply's voice after
-// the page was reloaded before it could be heard). Query
-// invalidation is deliberately targeted: invalidating the whole
-// query client on every agent callback made every open client
-// refetch lights/task status for data that had not changed.
+// the page was reloaded before it could be heard). No server
+// invalidation rides along (policy note above): the waiting
+// page's talkReply long poll reads this snapshot itself.
 async function loadVoiceSnapshot(
   ctx: Ctx,
   row: TalkRequestRow,
@@ -1479,10 +1554,11 @@ function approvalTiming(row: {
 // The client keeps three small queries instead of one combined
 // ["lights"] query: config changes only when settings/links/
 // accessories change, room only when a circuit flips, and the
-// job payload (the only one polled while an agent job runs) is
+// job payload (the only one long-polled while an agent job
+// runs) is
 // just the running job, its approval report, and the last
 // result. A toggle therefore never refetches the accessory
-// list, and a job poll never re-renders the whole window.
+// list, and a job long poll never re-renders the whole window.
 const lightConfigOut = z.object({
   available: z.boolean(),
   realLink: z.boolean(),
@@ -1717,6 +1793,28 @@ async function loadLightJob(ctx: Ctx): Promise<z.infer<typeof lightJobOut>> {
 }
 
 
+
+// Long-poll change key for the light job (policy note):
+// pending identity + approval report, and the last result;
+// never serverNow. Waiting = a job is pending.
+function lightJobSignature(snapshot: z.infer<typeof lightJobOut>): string {
+  return JSON.stringify([
+    snapshot.available,
+    snapshot.pending?.requestId ?? null,
+    snapshot.pending?.kind ?? null,
+    snapshot.pending?.circuit ?? null,
+    snapshot.pending?.auto ?? null,
+    snapshot.pending?.awaitingApproval ?? null,
+    snapshot.pending?.awaitingApprovalAt ?? null,
+    snapshot.pending?.approvalClearedAt ?? null,
+    snapshot.lastResult?.requestId ?? null,
+    snapshot.lastResult?.ok ?? null,
+    snapshot.lastResult?.note ?? null,
+    snapshot.lastResult?.at ?? null,
+    snapshot.lastResult?.finishedAt ?? null,
+  ]);
+}
+
 // ---------- direct inference + reply save / voice queue ----------
 
 // Plain operation requests that must never be answered by direct
@@ -1859,6 +1957,15 @@ async function saveTalkReplyOnce(
     // resident-TTS cold start overlaps the reply instead of
     // serialising after it
     beforeVoice?: Promise<unknown> | null;
+    // Who is saving decides the notification (policy note):
+    // a foreground caller (direct inference, chat-light
+    // fast/choice, the cancel pick) passes true and the
+    // reply + history keys are invalidated as one event; the
+    // background-agent write-back (saveAgentReply) passes
+    // false and sends nothing — the page's talkReply long
+    // poll observes the save and locally refetches the
+    // history. Required, so a new caller must choose a side.
+    notify: boolean;
   },
 ): Promise<boolean> {
   const db = ctx.db<typeof schema>();
@@ -2000,13 +2107,15 @@ async function saveTalkReplyOnce(
       updatedAt: now,
     })
     .where(eq(schema.talkRequests.id, row.id));
-  // The history may refresh now; getChatHistory still masks the
-  // reply as "…" until playback actually starts, so the words
-  // never surface before they are heard. Targeted
-  // invalidations only — this request's talkReply query (the
-  // event the waiting page refetches on) and the history — no
-  // whole-client refetch (partial updates).
-  invalidateTalkReplyAndHistory(ctx, row.id);
+  // Notification by caller's side (policy note above):
+  // foreground saves invalidate talkReply + chatHistory as
+  // one event; the background-agent write-back sends
+  // nothing and the waiting page's talkReply long poll
+  // observes the saved reply/voice, then locally refetches
+  // the history. Either way getChatHistory masks the reply
+  // as "…" until playback actually starts, so the words
+  // never surface before they are heard.
+  if (args.notify) invalidateTalkReplyAndHistory(ctx, row.id);
   return true;
 }
 
@@ -2309,10 +2418,11 @@ interface ChatLightOutcome {
 // call for it, then save the short reply
 // (voice exactly as any other reply — generated at save,
 // bubble/history masked until playback starts). Partial
-// updates only: the room key is invalidated and the caller
-// returns the room/job snapshot for the page to seed its
-// small queries from; nothing refetches config, history
-// beyond the reply save's own, or the whole page.
+// updates only: the caller returns the room/job snapshot
+// for the page to seed its small queries from (no server
+// room/job invalidation duplicating that seed), and the
+// reply save itself is a foreground save, so it invalidates
+// talkReply + chatHistory (saveTalkReplyOnce notify).
 async function executeChatLight(
   ctx: Ctx,
   args: {
@@ -2358,8 +2468,8 @@ async function executeChatLight(
   // result carries the room snapshot and the client seeds
   // its room query from it (applyChatLightOutcome), on both
   // the fast and the choice route, so the room flips at
-  // once without a bridge event (restart experiment: drop
-  // foreground invalidations a local seed already covers).
+  // once and one change never fires two refetches for the
+  // room query (policy note above).
   const { realStatus, requestId: lightJobRequestId } =
     await spawnRealLightJob(ctx, {
       settings,
@@ -2403,6 +2513,8 @@ async function executeChatLight(
     replyText: chatLightReply(args.lang, args.target, args.on, realStatus),
     route: args.route,
     beforeVoice: args.beforeVoice ?? null,
+    // foreground route (fast / choice pick): notify
+    notify: true,
   });
   return {
     room,
@@ -2455,8 +2567,12 @@ const agentLightResult = z.object({
 // failed / denied / unreachable real operation must not make
 // the room look switched when it was not. Conflicting reports
 // for one circuit cancel that circuit out (failure wins)
-// rather than guessing. Partial update only: the small room
-// query is invalidated, nothing else refetches or reloads.
+// rather than guessing. Partial update only: this is a
+// background-agent write-back, so no server invalidation
+// (policy note); the page refetches just its small room
+// query when the talkReply long poll observes the reply
+// landing (waitForTalkReply), so the flip shows without
+// refetching anything else.
 async function applyAgentLightResults(
   ctx: Ctx,
   results: z.infer<typeof agentLightResult>[] | undefined,
@@ -2488,7 +2604,185 @@ async function applyAgentLightResults(
     .update(schema.lightSettings)
     .set({ ...update, updatedAt: new Date() })
     .where(eq(schema.lightSettings.id, 1));
-  ctx.invalidateQueries({ queryKey: ["lights", "room"] });
+}
+
+
+// One talk-reply snapshot read (the getTalkReply body):
+// owner check, timeout / voice-expiry sweeps, voice
+// snapshot, timings. Split out so the action can re-read
+// it on the long-poll check interval; each re-read
+// re-sweeps, so a timeout flip during the hold is a
+// signature change that returns at once.
+async function loadTalkReply(
+  ctx: Ctx,
+  requestId: number,
+): Promise<z.infer<typeof talkReplyOut>> {
+  if (!isOwnerViewer(ctx))
+    return {
+      state: "none" as const,
+      reply: null,
+      awaitingApproval: false,
+      awaitingApprovalAt: null,
+      awaitingApprovalLight: false,
+      serverNow: new Date().toISOString(),
+      voice: NO_VOICE,
+      timings: null,
+      lightChoice: null,
+    };
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.talkRequests)
+    .where(eq(schema.talkRequests.id, requestId));
+  const row = rows[0];
+  if (!row)
+    return {
+      state: "none" as const,
+      reply: null,
+      awaitingApproval: false,
+      awaitingApprovalAt: null,
+      awaitingApprovalLight: false,
+      serverNow: new Date().toISOString(),
+      voice: NO_VOICE,
+      timings: null,
+      lightChoice: null,
+    };
+  if (row.state === "pending" && isTalkTimedOut(row)) {
+    await db
+      .update(schema.talkRequests)
+      .set({
+        state: "failed",
+        awaitingApproval: false,
+        lightChoiceTargetOn: null,
+        lightChoiceExpiresAt: null,
+        voiceState: row.voiceRequested ? "failed" : "none",
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.talkRequests.id, row.id));
+    return {
+      state: "failed" as const,
+      reply: null,
+      awaitingApproval: false,
+      ...approvalTiming(row),
+      voice: row.voiceRequested
+        ? { state: "failed", total: row.voiceTotal, chunks: [] }
+        : NO_VOICE,
+      timings: talkTimings(row),
+      lightChoice: null,
+    };
+  }
+  // Voice deadline: a queued insurance request past its deadline
+  // (or out of attempts) fails here as worker-timeout /
+  // worker-failed, and a legacy reply saved without its audio
+  // whose chunks never land fails past the old span — either
+  // way the client falls back to the device voice instead of
+  // speaking a stale reply late or waiting on "…" forever.
+  let effectiveRow = row;
+  if (row.state === "done" && row.voiceState === "pending") {
+    effectiveRow = await expireVoiceRequestIfNeeded(ctx, row);
+    if (
+      effectiveRow.voiceState === "pending" &&
+      !row.voiceRequestedAt
+    ) {
+      const since = Math.max(
+        row.updatedAt?.getTime() ?? row.createdAt.getTime(),
+        row.voiceUpdatedAt?.getTime() ?? 0,
+      );
+      if (Date.now() - since > VOICE_TIMEOUT_MS) {
+        const now = new Date();
+        const updated = await db
+          .update(schema.talkRequests)
+          .set({
+            voiceState: "failed",
+            voiceFailReason: row.voiceFailReason ?? "timeout",
+            voiceUpdatedAt: now,
+          })
+          .where(eq(schema.talkRequests.id, row.id))
+          .returning();
+        effectiveRow = updated[0] ?? effectiveRow;
+      }
+    }
+    // A failed voice state here (expiry flip above, or
+    // saved earlier) is returned in this very read, so a
+    // waiting long poll returns it as a signature change
+    // and the page goes straight to the device-voice
+    // fallback (history still masked until playback
+    // starts). No notification either way (read-side
+    // sweep, policy note).
+  }
+  const voiceState = effectiveRow.voiceState;
+  // While the reply itself is still pending no audio can have
+  // been saved yet (generation happens at the reply save),
+  // so skip the audio/blob lookup and keep this read cheap.
+  const voice =
+    row.state === "pending"
+      ? row.voiceRequested
+        ? { state: "pending" as const, total: null, chunks: [] }
+        : NO_VOICE
+      : await loadVoiceSnapshot(ctx, effectiveRow, voiceState);
+  if (row.state === "done" && row.replyMessageId !== null) {
+    const messages = await db
+      .select()
+      .from(schema.chatMessages)
+      .where(eq(schema.chatMessages.id, row.replyMessageId));
+    return {
+      state: "done" as const,
+      reply: messages[0]?.text ?? null,
+      awaitingApproval: false,
+      ...approvalTiming(row),
+      voice,
+      timings: talkTimings(effectiveRow),
+      lightChoice: null,
+    };
+  }
+  return {
+    state: row.state,
+    reply: null,
+    awaitingApproval: row.state === "pending" && row.awaitingApproval,
+    ...approvalTiming(row),
+    voice,
+    timings: talkTimings(effectiveRow),
+    lightChoice: lightChoiceOf(row),
+  };
+}
+
+// Waiting = the page still needs the next change: reply
+// pending (approval report and light-choice wait ride
+// inside it) or reply done with insurance voice pending.
+function talkReplyWaitingSnapshot(
+  snapshot: z.infer<typeof talkReplyOut>,
+): boolean {
+  return (
+    snapshot.state === "pending" ||
+    (snapshot.state === "done" && snapshot.voice.state === "pending")
+  );
+}
+
+// Change key for the long poll: every field the page reacts
+// to, never serverNow (it changes on every read and would
+// end every hold at the first check). Timings contribute
+// only their completion stamps, not derived spans.
+function talkReplySignature(
+  snapshot: z.infer<typeof talkReplyOut>,
+): string {
+  return JSON.stringify([
+    snapshot.state,
+    snapshot.reply,
+    snapshot.awaitingApproval,
+    snapshot.awaitingApprovalAt,
+    snapshot.awaitingApprovalLight,
+    snapshot.voice.state,
+    snapshot.voice.total,
+    snapshot.voice.chunks.length,
+    snapshot.lightChoice?.targetOn ?? null,
+    snapshot.lightChoice?.expiresAt ?? null,
+    snapshot.timings?.replySavedAt ?? null,
+    snapshot.timings?.voiceFailReason ?? null,
+    snapshot.timings?.lightJobPending ?? null,
+    snapshot.timings?.lightJobOk ?? null,
+    snapshot.timings?.lightJobMs ?? null,
+    snapshot.timings?.voiceClaimedAt ?? null,
+  ]);
 }
 
 export const Actions = {
@@ -2566,6 +2860,8 @@ export const Actions = {
             updatedAt: new Date(),
           })
           .where(eq(schema.talkRequests.id, pendingTalk.id));
+        // foreground send superseding the old choice: the
+        // old request's watcher closes its window at once
         invalidateTalkReply(ctx, pendingTalk.id);
       }
       // the send instant for the round-trip timings
@@ -2623,7 +2919,11 @@ export const Actions = {
       }
       // a new talk supersedes any earlier reply's audio
       await pruneOldVoiceChunks(ctx, requestId);
-      ctx.invalidateQueries({ queryKey: ["chatHistory"] });
+      // foreground send: the saved user message reaches an
+      // open history window at once (the reply write-back
+      // later is picked up by the talkReply long poll, which
+      // locally refetches the history — policy note)
+      invalidateKeys(ctx, [["chatHistory"]]);
       // Privileged-TTS warmup overlaps inference / the agent's
       // work whenever the voice is on — worker configured or
       // not, because the daemon route is tried first either
@@ -2702,6 +3002,9 @@ export const Actions = {
             updatedAt: new Date(),
           })
           .where(eq(schema.talkRequests.id, requestId));
+        // foreground: the stored choice wait is this
+        // request's new state (the pick window also opens
+        // from this response; the watcher stays in sync)
         invalidateTalkReply(ctx, requestId);
         return {
           status: "pending" as const,
@@ -2780,6 +3083,10 @@ export const Actions = {
               updatedAt: new Date(),
             })
             .where(eq(schema.talkRequests.id, requestId));
+          // foreground start failure (the agent never ran):
+          // notify like the other foreground endings; a
+          // started agent's reply is a write-back and sends
+          // nothing (policy note)
           invalidateTalkReply(ctx, requestId);
           return {
             status: "failed" as const,
@@ -2839,9 +3146,11 @@ export const Actions = {
       }
       // Plain chat: save the reply with its one-shot daemon
       // audio (or enqueue the insurance queue when generation
-      // failed), then let the client's talkReply subscription
-      // pick the done reply up (bubble stays "…" until
-      // playback actually starts).
+      // failed). Direct inference completes inside this
+      // foreground request, so the save notifies
+      // (talkReply + chatHistory); only the insurance
+      // write-back afterwards is silent and long-polled.
+      // Bubble stays "…" until playback actually starts.
       try {
         await saveTalkReplyOnce(ctx, {
           requestId,
@@ -2850,6 +3159,7 @@ export const Actions = {
           inferenceDoneAt,
           route: "inference",
           beforeVoice: warmup,
+          notify: true,
         });
       } catch {
         await db
@@ -2884,139 +3194,25 @@ export const Actions = {
 
   getTalkReply: defineAction({
     description:
-      "話しかけへの返答の状態（pending/done/failed）、許可カードが出る可能性のある操作の直前報告が立っているかどうか（awaitingApproval）、完了していれば返答文と一括生成音声（voice.chunks、全体で1件。本線は返答保存時の特権TTS＝常駐デーモン生成で同時保存され、失敗時だけ保険キューの生成待ち voice.state=pending になり、期限を過ぎれば worker-timeout として failed になる）、往復の計測内訳（timings：ルート名（推論直行／高速照明／選択経由／エージェント）と、送信・推論開始／完了またはエージェント起動／返答決定・選択表示／選択待ち／選択→保存・リアルジョブ開始／完了（未完了は未計測）・TTS開始／完了（デーモン経路。ワーカー待ちは0）・保険時の音声依頼保存／ワーカーclaim／音声書き戻し（ワーカー待ち・ワーカー生成の区間含む）・保存完了・音声確定→再生開始・再生開始の各実測、送信→保存・保存→再生開始・合計（音声オフ時は送信→保存）の各区間。音声経路 voicePath は保存状態から決定的に導出し、保険キューは音声依頼保存→claim→書き戻しが全て記録された行だけ、デーモンはTTS記録があり保険キューへ入っていない行だけとする（音声確定時刻はデーモン成功時にも保存されるため、それだけでは保険キューと判定しない。既存行も同じ判定で正しく読める）。音声キャッシュは voiceCacheClass（pinned=定型返答で無制限、transient=通常返答で既定200件上限）と voiceCacheStatus（pinned-hit／pinned-miss／transient-hit／transient-miss／bypass。未報告はnullでTTS時間から推測しない）で区別する。未計測はnullで推測しない）を返す。画面は [\"talkReply\", requestId] クエリを購読し、サーバー側の状態変化（返答保存・音声ready／failed・許可報告開始／取り下げ）でそのキーだけが無効化されて即再取得する（高頻度ポーリングはせず、低頻度の保険再取得だけ）。許可待ち報告（awaitingApprovalAt／serverNow でサーバー時刻基準）が猶予（通常の操作は5秒、awaitingApprovalLight=true の照明操作は15秒）を超えて続いたらメインチャット確認の案内ウィンドウを出す（許可不要で猶予内に終わった操作では出ず、開き直しで猶予はやり直さない）。音声オンの場合は音声が再生開始するまで「…」のみを表示する（音声生成中の案内は出さない）。音声が使えない・失敗した場合は voice.state=failed になり、クライアントが端末の声で読み上げる。所有者専用。",
-    request: z.object({ requestId: z.number().int().positive() }),
+      "話しかけへの返答の状態（pending/done/failed）、許可カードが出る可能性のある操作の直前報告が立っているかどうか（awaitingApproval）、完了していれば返答文と一括生成音声（voice.chunks、全体で1件。本線は返答保存時の特権TTS＝常駐デーモン生成で同時保存され、失敗時だけ保険キューの生成待ち voice.state=pending になり、期限を過ぎれば worker-timeout として failed になる）、往復の計測内訳（timings：ルート名（推論直行／高速照明／選択経由／エージェント）と、送信・推論開始／完了またはエージェント起動／返答決定・選択表示／選択待ち／選択→保存・リアルジョブ開始／完了（未完了は未計測）・TTS開始／完了（デーモン経路。ワーカー待ちは0）・保険時の音声依頼保存／ワーカーclaim／音声書き戻し（ワーカー待ち・ワーカー生成の区間含む）・保存完了・音声確定→再生開始・再生開始の各実測、送信→保存・保存→再生開始・合計（音声オフ時は送信→保存）の各区間。音声経路 voicePath は保存状態から決定的に導出し、保険キューは音声依頼保存→claim→書き戻しが全て記録された行だけ、デーモンはTTS記録があり保険キューへ入っていない行だけとする（音声確定時刻はデーモン成功時にも保存されるため、それだけでは保険キューと判定しない。既存行も同じ判定で正しく読める）。音声キャッシュは voiceCacheClass（pinned=定型返答で無制限、transient=通常返答で既定200件上限）と voiceCacheStatus（pinned-hit／pinned-miss／transient-hit／transient-miss／bypass。未報告はnullでTTS時間から推測しない）で区別する。未計測はnullで推測しない）を返す。画面は [\"talkReply\", requestId] クエリを購読する。前景経路（送信・推論直行・高速／選択経由の保存・選択待ち保存・再生開始マーク）の状態変化はそのキー（と履歴）の無効化で即再取得し、背景エージェント／音声保険ワーカーの書き戻し（返答保存・音声ready／failed・許可報告開始／取り下げ）は無効化を送らないため、waitMs（最大15000）を付けたロングポーリングで拾う：返答pendingまたは音声pendingの待機状態の時だけ最大15秒保持し、状態・許可報告・音声状態・選択待ち・照明ジョブ完了等の関連変化があれば即返し、serverNowだけの変化では返さない。確定済み・none・非所有者は保持せず即返す。許可待ち報告（awaitingApprovalAt／serverNow でサーバー時刻基準）が猶予（通常の操作は5秒、awaitingApprovalLight=true の照明操作は15秒）を超えて続いたらメインチャット確認の案内ウィンドウを出す（許可不要で猶予内に終わった操作では出ず、開き直しで猶予はやり直さない）。音声オンの場合は音声が再生開始するまで「…」のみを表示する（音声生成中の案内は出さない）。音声が使えない・失敗した場合は voice.state=failed になり、クライアントが端末の声で読み上げる。所有者専用。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      // long-poll hold while waiting (write-back pickup);
+      // 0 / omitted = immediate read
+      waitMs: waitMsSchema,
+    }),
     response: talkReplyOut,
     async handler(ctx, args): Promise<z.infer<typeof talkReplyOut>> {
-      if (!isOwnerViewer(ctx))
-        return {
-          state: "none" as const,
-          reply: null,
-          awaitingApproval: false,
-          awaitingApprovalAt: null,
-          awaitingApprovalLight: false,
-          serverNow: new Date().toISOString(),
-          voice: NO_VOICE,
-          timings: null,
-          lightChoice: null,
-        };
-      const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.talkRequests)
-        .where(eq(schema.talkRequests.id, args.requestId));
-      const row = rows[0];
-      if (!row)
-        return {
-          state: "none" as const,
-          reply: null,
-          awaitingApproval: false,
-          awaitingApprovalAt: null,
-          awaitingApprovalLight: false,
-          serverNow: new Date().toISOString(),
-          voice: NO_VOICE,
-          timings: null,
-          lightChoice: null,
-        };
-      if (row.state === "pending" && isTalkTimedOut(row)) {
-        await db
-          .update(schema.talkRequests)
-          .set({
-            state: "failed",
-            awaitingApproval: false,
-            lightChoiceTargetOn: null,
-            lightChoiceExpiresAt: null,
-            voiceState: row.voiceRequested ? "failed" : "none",
-            updatedAt: new Date(),
-          })
-          .where(eq(schema.talkRequests.id, row.id));
-        invalidateTalkReply(ctx, row.id);
-        return {
-          state: "failed" as const,
-          reply: null,
-          awaitingApproval: false,
-          ...approvalTiming(row),
-          voice: row.voiceRequested
-            ? { state: "failed", total: row.voiceTotal, chunks: [] }
-            : NO_VOICE,
-          timings: talkTimings(row),
-          lightChoice: null,
-        };
-      }
-      // Voice deadline: a queued insurance request past its deadline
-      // (or out of attempts) fails here as worker-timeout /
-      // worker-failed, and a legacy reply saved without its audio
-      // whose chunks never land fails past the old span — either
-      // way the client falls back to the device voice instead of
-      // speaking a stale reply late or waiting on "…" forever.
-      let effectiveRow = row;
-      if (row.state === "done" && row.voiceState === "pending") {
-        effectiveRow = await expireVoiceRequestIfNeeded(ctx, row);
-        if (
-          effectiveRow.voiceState === "pending" &&
-          !row.voiceRequestedAt
-        ) {
-          const since = Math.max(
-            row.updatedAt?.getTime() ?? row.createdAt.getTime(),
-            row.voiceUpdatedAt?.getTime() ?? 0,
-          );
-          if (Date.now() - since > VOICE_TIMEOUT_MS) {
-            const now = new Date();
-            const updated = await db
-              .update(schema.talkRequests)
-              .set({
-                voiceState: "failed",
-                voiceFailReason: row.voiceFailReason ?? "timeout",
-                voiceUpdatedAt: now,
-              })
-              .where(eq(schema.talkRequests.id, row.id))
-              .returning();
-            if (updated[0]) invalidateTalkReply(ctx, row.id);
-            effectiveRow = updated[0] ?? effectiveRow;
-          }
-        }
-        if (effectiveRow.voiceState === "failed") {
-          // timed out into the device-voice fallback: let the
-          // history refresh (still masked until playback starts);
-          // the talkReply invalidation already fired inside
-          // expireVoiceRequestIfNeeded / the legacy flip above
-          ctx.invalidateQueries({ queryKey: ["chatHistory"] });
-        }
-      }
-      const voiceState = effectiveRow.voiceState;
-      // While the reply itself is still pending no audio can have
-      // been saved yet (generation happens at the reply save),
-      // so skip the audio/blob lookup and keep this read cheap.
-      const voice =
-        row.state === "pending"
-          ? row.voiceRequested
-            ? { state: "pending" as const, total: null, chunks: [] }
-            : NO_VOICE
-          : await loadVoiceSnapshot(ctx, effectiveRow, voiceState);
-      if (row.state === "done" && row.replyMessageId !== null) {
-        const messages = await db
-          .select()
-          .from(schema.chatMessages)
-          .where(eq(schema.chatMessages.id, row.replyMessageId));
-        return {
-          state: "done" as const,
-          reply: messages[0]?.text ?? null,
-          awaitingApproval: false,
-          ...approvalTiming(row),
-          voice,
-          timings: talkTimings(effectiveRow),
-          lightChoice: null,
-        };
-      }
-      return {
-        state: row.state,
-        reply: null,
-        awaitingApproval: row.state === "pending" && row.awaitingApproval,
-        ...approvalTiming(row),
-        voice,
-        timings: talkTimings(effectiveRow),
-        lightChoice: lightChoiceOf(row),
-      };
+      // Write-backs send no invalidation (policy note), so a
+      // waiting read may hold up to waitMs for the next
+      // related change; foreground changes still arrive by
+      // invalidation and refetch this query at once.
+      return longPollSnapshot(
+        args.waitMs,
+        () => loadTalkReply(ctx, args.requestId),
+        talkReplyWaitingSnapshot,
+        talkReplySignature,
+      );
     },
   }),
 
@@ -3086,9 +3282,9 @@ export const Actions = {
       // replays it unless it already marked this request as
       // heard on this device. State changes that happened
       // while the page was closed are picked up by this fresh
-      // read plus the talkReply subscription's first fetch and
-      // its bounded insurance refetch, never by replaying
-      // missed invalidations.
+      // read plus the talkReply watcher's first fetch and
+      // its waiting-only long poll, never by replaying
+      // missed notifications (write-backs send none).
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -3100,7 +3296,7 @@ export const Actions = {
       // before the resume is offered, so the reopened page goes
       // straight to the device-voice fallback instead of waiting
       // on a dead request; one still in its window resumes the
-      // subscription (event + insurance refetch).
+      // waiting long poll (15s holds while voice is pending).
       const row = latest
         ? await expireVoiceRequestIfNeeded(ctx, latest)
         : latest;
@@ -3214,6 +3410,8 @@ export const Actions = {
             updatedAt: new Date(),
           })
           .where(eq(schema.talkRequests.id, row.id));
+        // foreground pick on an expired choice: close the
+        // waiting watcher/window at once
         invalidateTalkReply(ctx, row.id);
         return { status: "expired" as const, ...NO_CHAT_LIGHT_OUTCOME };
       }
@@ -3250,6 +3448,8 @@ export const Actions = {
                 : "わかった、そのままにしておくね。",
             route: "chat-light-choice",
             beforeVoice: warmup,
+            // foreground pick (cancel): notify
+            notify: true,
           });
           return { status: "cancelled" as const, ...NO_CHAT_LIGHT_OUTCOME };
         }
@@ -3307,7 +3507,6 @@ export const Actions = {
               updatedAt: now,
             })
             .where(eq(schema.talkRequests.id, row.id));
-          invalidateTalkReply(ctx, row.id);
         }
         return { ok: true };
       }
@@ -3328,9 +3527,10 @@ export const Actions = {
               updatedAt: now,
             })
             .where(eq(schema.talkRequests.id, row.id));
-          // event: the guidance window closes at once, without
-          // waiting for an insurance refetch
-          invalidateTalkReply(ctx, row.id);
+          // no notification (write-back report, policy
+          // note): the waiting talkReply long poll returns
+          // on the cleared report and the guidance window
+          // closes
         }
         return { ok: true };
       }
@@ -3348,7 +3548,6 @@ export const Actions = {
             .update(schema.talkRequests)
             .set({ awaitingApprovalLight: true, updatedAt: now })
             .where(eq(schema.talkRequests.id, row.id));
-          invalidateTalkReply(ctx, row.id);
         }
         return { ok: true };
       }
@@ -3361,10 +3560,13 @@ export const Actions = {
           updatedAt: now,
         })
         .where(eq(schema.talkRequests.id, row.id));
-      // event: the page starts the grace measurement (15s for a
-      // light operation, 5s otherwise)
-      // from awaitingApprovalAt as soon as this lands
-      invalidateTalkReply(ctx, row.id);
+      // no notification (write-back report, policy note):
+      // the waiting talkReply long poll returns on the
+      // report; the page measures the grace (15s light /
+      // 5s otherwise) from the server awaitingApprovalAt
+      // stamp with its own timer, so the guidance opens on
+      // time even if this snapshot arrived late, and never
+      // restarts the grace
       return { ok: true };
     },
   }),
@@ -3461,6 +3663,9 @@ export const Actions = {
         // only meaningful when the agent supplied the audio itself
         ttsMs: suppliedAudio ? (args.ttsMs ?? null) : null,
         suppliedAudio,
+        // background-agent write-back: no invalidation; the
+        // page's talkReply long poll observes the save
+        notify: false,
       });
       const after = await db
         .select()
@@ -3578,7 +3783,6 @@ export const Actions = {
                 eq(schema.talkRequests.voiceState, "pending"),
               ),
             );
-          invalidateTalkReplyAndHistory(ctx, candidate.id);
           continue;
         }
         const claimId = crypto.randomUUID();
@@ -3689,7 +3893,6 @@ export const Actions = {
             .update(schema.talkRequests)
             .set({ voiceCacheStatus: args.cacheStatus })
             .where(eq(schema.talkRequests.id, row.id));
-          invalidateTalkReply(ctx, row.id);
         }
         return { ok: true, accepted: true, duplicate: true };
       }
@@ -3779,11 +3982,11 @@ export const Actions = {
           ? { ok: true, accepted: true, duplicate: true }
           : refuse;
       }
-      // Event: the waiting page refetches this request at once
-      // and starts playback. No history invalidation: the
-      // reply stays masked until playback starts (partial
-      // updates only).
-      invalidateTalkReply(ctx, row.id);
+      // No notification (insurance-worker write-back,
+      // policy note): the waiting page's talkReply long poll
+      // returns on the ready voice and starts playback. The
+      // reply stays masked in the history until playback
+      // starts (partial updates).
       return { ok: true, accepted: true, duplicate };
     },
   }),
@@ -3853,10 +4056,10 @@ export const Actions = {
         )
         .returning();
       if (!updated[0]) return refuse;
-      // The device-voice fallback is about to start: the
-      // waiting page refetches at once, and the history may
-      // refresh (still masked until that playback starts).
-      invalidateTalkReplyAndHistory(ctx, row.id);
+      // No notification (insurance-worker write-back,
+      // policy note): the waiting talkReply long poll
+      // returns on the failure and the device-voice fallback
+      // starts (history still masked until playback starts).
       return { ok: true, accepted: true };
     },
   }),
@@ -3887,6 +4090,10 @@ export const Actions = {
           .set({ voiceStartedAt: startedAt })
           .where(eq(schema.talkRequests.id, row.id));
       }
+      // Foreground playback-start mark: the history mask
+      // lifts now, so talkReply + chatHistory invalidate as
+      // one event (the client sends no duplicate local
+      // history refetch for this — policy note).
       invalidateTalkReplyAndHistory(ctx, row.id);
       return {
         ok: true,
@@ -3980,11 +4187,16 @@ export const Actions = {
 
   getLightJob: defineAction({
     description:
-      "実行中の電気ジョブ（取得／操作／同期）と、その許可待ち報告（awaitingApproval／awaitingApprovalAt、サーバー時刻 serverNow 付き）、ジョブ往復計測（開始→許可報告→操作完了→結果保存の実測区間、未計測はnull）、直近の結果だけを返す小さい読み取り。画面はジョブ実行中これだけをポーリングし、電気ウィンドウ全体は読み直さない。所有者専用で、所有者以外には available=false を返す。",
-    request: z.object({}),
+      "実行中の電気ジョブ（取得／操作／同期）と、その許可待ち報告（awaitingApproval／awaitingApprovalAt、サーバー時刻 serverNow 付き）、ジョブ往復計測（開始→許可報告→操作完了→結果保存の実測区間、未計測はnull）、直近の結果だけを返す小さい読み取り。画面はジョブ実行中これだけをロングポーリング（waitMs最大15000、実行中だけ保持し、許可報告・完了等の関連変化で即返し、serverNowだけの変化では返さない。結果保存・許可報告は無効化を送らない書き戻し）し、電気ウィンドウ全体は読み直さない。所有者専用で、所有者以外には available=false を即返す。",
+    request: z.object({ waitMs: waitMsSchema }),
     response: lightJobOut,
-    async handler(ctx): Promise<z.infer<typeof lightJobOut>> {
-      return loadLightJob(ctx);
+    async handler(ctx, args): Promise<z.infer<typeof lightJobOut>> {
+      return longPollSnapshot(
+        args.waitMs,
+        () => loadLightJob(ctx),
+        (snapshot) => snapshot.available && snapshot.pending !== null,
+        lightJobSignature,
+      );
     },
   }),
 
@@ -4020,11 +4232,14 @@ export const Actions = {
         .update(schema.lightSettings)
         .set({ ...circuitUpdate(args.circuit, args.on), updatedAt: new Date() })
         .where(eq(schema.lightSettings.id, 1));
-      // no invalidation: the client already flipped the room
-      // and seeds its room/job queries from this result. The
-      // real-side job is the shared spawnRealLightJob (saved
-      // accessory ids, one steps call), the same one the chat
-      // fast route starts.
+      // No server invalidation for this foreground toggle:
+      // the client already flipped the room and seeds its
+      // room/job queries from this result, so a server event
+      // for the same keys would only duplicate the refresh
+      // (policy note). The real-side job is the shared
+      // spawnRealLightJob (saved accessory ids, one steps
+      // call), the same one the chat fast route starts; its
+      // completion is a silent write-back, long-polled.
       return spawnRealLightJob(ctx, {
         settings,
         target: args.circuit,
@@ -4065,8 +4280,8 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.lightSettings.id, 1));
-      // no invalidation: see setRoomLight; shared real-side
-      // job (de-duplicated targets, one steps call)
+      // no server invalidation: see setRoomLight; shared
+      // real-side job (de-duplicated targets, one steps call)
       return spawnRealLightJob(ctx, {
         settings,
         target: "all",
@@ -4088,8 +4303,9 @@ export const Actions = {
         .update(schema.lightSettings)
         .set({ realLink: args.enabled, updatedAt: new Date() })
         .where(eq(schema.lightSettings.id, 1));
-      // no invalidation: the client updates its config query
-      // from the toggle it just made
+      // no server invalidation: the client seeds its config
+      // query from the toggle it just made (foreground
+      // setting change, refreshed locally — policy note)
       return { ok: true };
     },
   }),
@@ -4109,7 +4325,7 @@ export const Actions = {
         .update(schema.lightSettings)
         .set({ syncIntervalMin: args.minutes, updatedAt: new Date() })
         .where(eq(schema.lightSettings.id, 1));
-      // no invalidation: see setRealLink
+      // no server invalidation: see setRealLink
       return { ok: true };
     },
   }),
@@ -4189,8 +4405,9 @@ export const Actions = {
         roomName: match.roomName,
         accessoryId: match.accessoryId,
       });
-      // no invalidation: the client refreshes only its
-      // config query for the new link
+      // no server invalidation: the client's foreground
+      // mutation invalidates only its config query locally
+      // for the new link (policy note)
       return { ok: true, reason: null };
     },
   }),
@@ -4206,7 +4423,7 @@ export const Actions = {
       await db
         .delete(schema.lightLinks)
         .where(eq(schema.lightLinks.id, args.linkId));
-      // no invalidation: see addLightLink
+      // no server invalidation: see addLightLink
       return { ok: true };
     },
   }),
@@ -4359,9 +4576,12 @@ export const Actions = {
       const now = new Date();
       // Finished job: sweep any flag left standing (see
       // reportTalkAwaitingApproval for the full rationale).
-      // No invalidation either way: the client's small job
-      // poll picks the flag up, instead of every report
-      // refetching the whole light window.
+      // No invalidation either way (write-back report,
+      // policy note): the client's small job long poll
+      // returns on the flag, instead of every report
+      // refetching the whole light window. The guidance
+      // timer runs from awaitingApprovalAt on the client,
+      // so it opens on time regardless of arrival.
       if (row.state !== "pending") {
         if (row.awaitingApproval) {
           await db
@@ -4493,18 +4713,15 @@ export const Actions = {
           updatedAt: now,
         })
         .where(eq(schema.lightRequests.id, row.id));
-      const talkKeys = await stampTalkLightJobDone(ctx, row.id, true, now);
-      // No lights/config or lights/job server invalidation
-      // (restart experiment — see invalidateKeys): the
-      // LightJobWatcher's 1-second job poll observes the
-      // finish and the client then invalidates lights/config
-      // locally, so the accessory list refreshes without a
-      // bridge event at the completion save. If the page was
-      // closed while this completed, the next open fetches
-      // the config query fresh, so the list is current then
-      // too. Only a chat-started job's talkReply key (not
-      // expected for discovery) would still be sent.
-      invalidateKeys(ctx, talkKeys);
+      await stampTalkLightJobDone(ctx, row.id, true, now);
+      // No server invalidation at all (write-back, policy
+      // note above): the LightJobWatcher's job long poll
+      // returns on the finish and the client then refetches
+      // lights/config locally, so the accessory list
+      // refreshes without a bridge event at the completion
+      // save. If the page was closed while this completed,
+      // the next open fetches the config query fresh, so the
+      // list is current then.
       return { ok: true };
     },
   }),
@@ -4594,28 +4811,16 @@ export const Actions = {
           updatedAt: now,
         })
         .where(eq(schema.lightRequests.id, row.id));
-      const talkKeys = await stampTalkLightJobDone(
-        ctx,
-        row.id,
-        args.ok,
-        now,
-      );
-      // Final result: no lights/job (or config) server
-      // invalidation (restart experiment — see
-      // invalidateKeys for the same-session page restart
-      // recorded ~1.6s after a completion save and why this
-      // is an experiment, not a claimed root fix). The
-      // LightJobWatcher's 1-second poll observes the finish;
-      // the failure note and reaction line come from that
-      // observation, exactly as before. Config was already
-      // not invalidated here (it refetched the whole
-      // settings/accessory list and re-rendered the
+      await stampTalkLightJobDone(ctx, row.id, args.ok, now);
+      // Final result: no server invalidation at all
+      // (write-back, policy note above). The LightJobWatcher's
+      // job long poll returns on the finish; the failure
+      // note, reaction line, and the talkReply timings
+      // refresh come from that observation. Config is not
+      // refetched here either (it would re-render the
       // near-fullscreen frosted light window at the finish
       // moment); confirmed accessory states ride along on
-      // the next discovery/sync/open refresh. Only a
-      // chat-started job's talkReply key is still sent;
-      // without one this save sends no invalidation at all.
-      invalidateKeys(ctx, talkKeys);
+      // the next discovery/sync/open refresh.
       return { ok: true };
     },
   }),
@@ -4722,34 +4927,31 @@ export const Actions = {
           updatedAt: now,
         })
         .where(eq(schema.lightRequests.id, row.id));
-      const talkKeys = await stampTalkLightJobDone(ctx, row.id, true, now);
-      // Final result: no lights/room or lights/job server
-      // invalidation (restart experiment — see
-      // invalidateKeys). The room circuits saved above reach
-      // the page through the client instead: the
-      // LightJobWatcher's 1-second poll observes the finish
-      // (manual and automatic sync alike) and the client
-      // invalidates lights/room locally, so the room still
-      // follows the real state, without a bridge event at
-      // the completion save. The guard above (a newer manual
-      // toggle is never rolled back by an older sync result)
-      // is unchanged. Config is still not invalidated at
-      // completion (see saveLightResult); sync time /
-      // accessory states refresh on the next open/discovery.
-      // Only a chat-started job's talkReply key (not
-      // expected for sync) would still be sent; normally
-      // this save sends no invalidation at all.
-      invalidateKeys(ctx, talkKeys);
+      await stampTalkLightJobDone(ctx, row.id, true, now);
+      // Final result: no server invalidation at all
+      // (write-back, policy note above). The room circuits
+      // saved above reach the page through the client: the
+      // LightJobWatcher's job long poll returns on the
+      // finish (manual and automatic sync alike) and the
+      // client refetches lights/room + config locally, so
+      // the room follows the real state without a bridge
+      // event at the completion save.
       return { ok: true };
     },
   }),
 
   getTaskStatus: defineAction({
     description:
-      "時計の隣に表示する、メインチャット／サブチャットで実行中の作業のスナップショット（最大4行・更新時刻・確認中かどうか）を返す。所有者以外には available=false を返す。",
-    request: z.object({ lang: langSchema }),
+      "時計の隣に表示する、メインチャット／サブチャットで実行中の作業のスナップショット（最大4行・更新時刻・確認中かどうか）を返す。確認中はwaitMs（最大15000）のロングポーリングで保持し、状態・内容・更新時刻の変化で即返す（結果保存は無効化を送らない書き戻し）。所有者以外には available=false を即返す。",
+    request: z.object({ lang: langSchema, waitMs: waitMsSchema }),
     response: taskStatusOut,
     async handler(ctx, args): Promise<z.infer<typeof taskStatusOut>> {
+      // One snapshot read, re-run on the long-poll check
+      // interval while checking; the timeout sweep inside
+      // flips a stuck check to idle, which is itself the
+      // signature change that ends the hold (read-side
+      // sweep, no invalidation — policy note).
+      const load = async (): Promise<z.infer<typeof taskStatusOut>> => {
       if (!isOwnerViewer(ctx)) {
         return {
           available: false,
@@ -4792,6 +4994,20 @@ export const Actions = {
         note: localiseNote(note, args.lang),
         updatedAt: row.updatedAt ? row.updatedAt.toISOString() : null,
       };
+      };
+      return longPollSnapshot(
+        args.waitMs,
+        load,
+        (snapshot) => snapshot.available && snapshot.state === "checking",
+        (snapshot) =>
+          JSON.stringify([
+            snapshot.available,
+            snapshot.state,
+            snapshot.note,
+            snapshot.updatedAt,
+            snapshot.lines,
+          ]),
+      );
     },
   }),
 
@@ -4842,10 +5058,12 @@ export const Actions = {
         taskStatusCheckPrompt(SPACE_SLUG, nonce, args.lang),
         { expectsAction: "saveTaskStatus", dedupeKey: `${SPACE_SLUG}-task-${nonce}` },
       );
-      // No server taskStatus invalidation: the client's
-      // mutation invalidates the same key locally on success
-      // (and on error), so a bridge event here was a
-      // duplicate (restart experiment — see invalidateKeys).
+      // No server invalidation for this foreground start
+      // (policy note above): the client's mutation
+      // invalidates just the taskStatus query locally on
+      // success (and on error), so the checking state shows
+      // at once, and the checking-only long poll then
+      // observes the silent write-back completion.
       if (!spawned.ok) {
         await db
           .update(schema.taskStatus)
@@ -4891,12 +5109,11 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.taskStatus.id, 1));
-      // No server taskStatus invalidation (restart
-      // experiment — see invalidateKeys): while a check is
-      // running the client re-reads the snapshot every
-      // 4 seconds, so the completion is picked up by that
-      // existing poll; the result can therefore appear up
-      // to one poll interval (4s) later than the save.
+      // No server invalidation (write-back, policy note
+      // above): while a check is running the client's
+      // taskStatus long poll holds the read and returns on
+      // this save, so the result appears without a bridge
+      // event at the completion moment.
       return { ok: true };
     },
   }),
@@ -4904,7 +5121,14 @@ export const Actions = {
 
   // ---- Manual three-way restart-isolation experiments ----
   // Diagnostic-window buttons only, owner-pressed, never
-  // automatic (measures 1+2 scope; not measures 3-5). Device
+  // automatic (measures 1+2 scope; not measures 3-6). These
+  // are the only senders of a server invalidation outside
+  // the normal foreground paths (diagExperimentInvalidateKeys):
+  // normal write-backs and automatic paths never call it
+  // (policy note at the top of this file), and these stay
+  // only so the notification hypothesis remains testable
+  // on purpose, including from a background callback
+  // (experiment B). Device
   // restarts cluster after background-agent completion saves,
   // but whether the trigger is (i) the server invalidation
   // notification / refetch-render wave, (ii) the background
@@ -4955,7 +5179,7 @@ export const Actions = {
                 ["lights", "job"],
               ]
             : [["taskStatus"]];
-      invalidateKeys(ctx, keys);
+      diagExperimentInvalidateKeys(ctx, keys);
       return { ok: true };
     },
   }),
@@ -4973,7 +5197,7 @@ export const Actions = {
         .update(schema.lightSettings)
         .set({ lastSyncAt: new Date() })
         .where(eq(schema.lightSettings.id, 1));
-      invalidateKeys(ctx, [
+      diagExperimentInvalidateKeys(ctx, [
         ["lights", "room"],
         ["lights", "job"],
       ]);
@@ -5055,9 +5279,9 @@ export const Actions = {
         .set({ state: "done", finishedAt: new Date() })
         .where(eq(schema.diagExperiment.id, 1));
       if (row.condition === "min") {
-        invalidateKeys(ctx, [["lights", "job"]]);
+        diagExperimentInvalidateKeys(ctx, [["lights", "job"]]);
       } else if (row.condition === "current") {
-        invalidateKeys(ctx, [
+        diagExperimentInvalidateKeys(ctx, [
           ["lights", "room"],
           ["lights", "job"],
         ]);

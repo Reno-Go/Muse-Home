@@ -65,9 +65,18 @@
 //   message is journalled as bridge-other — its type string
 //   is never recorded, only that an unrecognised host message
 //   arrived, so a host notification kind this diagnostic does
-//   not know about still shows in the pre-reboot sequence),
-//   alongside client
-//   invalidations (inv-config / inv-job / inv-task / inv-room), actual
+//   not know about still shows in the pre-reboot sequence).
+//   Foreground paths send targeted server invalidations
+//   again, while background write-backs send none and are
+//   picked up by 15-second long polling (the update policy
+//   in actions.ts), so a bridge-inv reads by timing: right
+//   after a foreground action it is the normal path; at a
+//   write-back moment (agent completion save) it is the
+//   anomaly. The manual three-way experiment in the
+//   measurement window also sends one on purpose. Alongside
+//   it sit the client's targeted local refetches (inv-config /
+//   inv-job / inv-task / inv-room / inv-history / inv-talk —
+//   the inv-* codes keep their historical spelling), actual
 //   refetches (fetch-config / fetch-room / fetch-job /
 //   fetch-history / fetch-task / fetch-talk) and watcher
 //   sightings of a changed snapshot (talk-update /
@@ -209,8 +218,13 @@
 // - Experiment A is the agent-lifecycle measurement above
 //   itself: always on, no behaviour change.
 // - Experiment B (default OFF; off = exactly the previous
-//   behaviour): while on, a refetch that follows a server
-//   invalidation notification for its query domain is held
+//   behaviour): foreground paths send server invalidations
+//   and write-backs send none (the update policy in
+//   actions.ts), so this gate bites on foreground
+//   invalidations and the manual three-way experiments,
+//   never on a write-back long poll. While on,
+//   a refetch that follows a server invalidation
+//   notification for its query domain is held
 //   at the queryFn gate until 2 seconds after that
 //   notification arrived, so a burst of invalidations for
 //   one domain coalesces into the one held fetch instead
@@ -379,6 +393,8 @@ export type ReloadDiagEventCode =
   | "inv-job"
   | "inv-task"
   | "inv-room"
+  | "inv-history"
+  | "inv-talk"
   | "talk-update"
   | "job-update"
   | "bridge-inv"
@@ -471,6 +487,8 @@ const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "inv-job",
   "inv-task",
   "inv-room",
+  "inv-history",
+  "inv-talk",
   "talk-update",
   "job-update",
   "bridge-inv",
@@ -1302,8 +1320,11 @@ try {
   // Page Lifecycle API, where the host exposes it
   document.addEventListener("freeze", () => diagNoteEvent("freeze"));
   document.addEventListener("resume", () => diagNoteEvent("resume"));
-  // Host bridge notifications, observed passively so a
-  // server-side invalidation can be timed against the
+  // Host bridge notifications, observed passively. Normal
+  // paths send no server invalidation any more, so this
+  // listener now mostly proves a negative — bridge-inv
+  // should not arrive outside the manual experiments — and
+  // if one does arrive, it can be timed against the
   // refetch it causes and told apart by query domain (the
   // bare bridge-inv code could not say whether lights,
   // talkReply, chatHistory, or taskStatus was invalidated
@@ -1404,13 +1425,15 @@ export function diagNoteRender(name: ReloadDiagRenderName): void {
 /**
  * Count one actual query fetch (queryFn execution) and
  * journal it under its fixed fetch-* code. A server-side
- * invalidation is journalled on arrival as
+ * invalidation (foreground paths and the manual experiments;
+ * write-backs send none) is journalled on arrival as
  * bridge-inv:<heads> / bridge-inv-all (see the bridge
- * listener), so the pair bridge-inv:<heads> → fetch-*
- * times the notification against the
- * refetch it caused; consecutive polls of one query
- * coalesce in the journal, so a 1-second job poll costs
- * one ring slot, not one per poll.
+ * listener), so the pair bridge-inv:<heads> → fetch-* times
+ * the notification against the refetch it caused, while a
+ * fetch-talk / fetch-history / fetch-job with no bridge-inv
+ * before it is the waiting-only long poll doing its job;
+ * consecutive fetches of one query coalesce in the journal,
+ * so repeated long-poll re-issues cost one ring slot.
  */
 export function diagNoteFetch(name: ReloadDiagFetchName): void {
   reloadDiag.fetches[name] += 1;
@@ -1418,18 +1441,21 @@ export function diagNoteFetch(name: ReloadDiagFetchName): void {
 }
 
 /**
- * A client-side query invalidation, by domain only (config /
- * job / task / room — the only keys client code invalidates;
- * the request id inside a talkReply key is never recorded).
- * inv-room / inv-config at a light-job finish are the local
- * completion refreshes that replaced the server bridge
- * invalidation, so the journal separates them from
- * bridge-inv.
- * Journalled before the refetch it triggers, so the pair
- * reads inv-* → fetch-* in the sequence.
+ * A client-side targeted local refresh (invalidateQueries or
+ * refetchQueries on exactly one query), by domain only
+ * (config / job / task / room / history / talk; the request
+ * id inside a talkReply key is never recorded). Foreground
+ * mutations invalidate locally where the server sends no
+ * event for that key, and write-back completions refetch
+ * locally when the long poll observes them; either way the
+ * journal separates them from bridge-inv: inv-* → fetch-*
+ * with no bridge-inv before it is the local update working
+ * as designed. The inv-* spelling is historical and kept so
+ * old and new journals read alike. Journalled before the
+ * refresh it triggers.
  */
-export function diagNoteInvalidate(
-  name: "config" | "job" | "task" | "room",
+export function diagNoteLocalRefetch(
+  name: "config" | "job" | "task" | "room" | "history" | "talk",
 ): void {
   diagNoteEvent(`inv-${name}` as ReloadDiagEventCode);
 }
@@ -1774,7 +1800,12 @@ const EXP_B_RECENT_MS = 600;
 /**
  * Experiment B's queryFn gate (see the header note). Off:
  * returns at once and the fetch behaves exactly as before.
- * On: yields briefly so the passive bridge listener (the
+ * On but no bridge notification has arrived recently (the
+ * normal state while a write-back long poll waits): also a
+ * no-op beyond the brief yield below, so long polls are
+ * never held by it. On with a notification (a foreground
+ * invalidation or the manual experiments): yields briefly
+ * so the passive bridge listener (the
  * SDK's listener was registered first, so a fetch it
  * triggers can start before the arrival is recorded here)
  * has stamped any notification that caused this fetch, then

@@ -271,9 +271,10 @@ const LIGHT_CIRCUIT_LABEL: Record<LightCircuit, string> = {
 // show the page restarting in the same session right after
 // a completion save. Restarts can happen at other times
 // too, so this is a mitigation, not a claimed root fix:
-// the completion path keeps its round trips and
-// invalidation events to the minimum (one save, one
-// invalidation event — see invalidateKeys in actions.ts). Clear is only for moving on to work other
+// the completion path keeps its round trips to the
+// minimum (one save, and no server invalidation from the
+// write-back — the page long-polls for it; see the policy
+// note in actions.ts). Clear is only for moving on to work other
 // than the result save, so the guidance window never
 // lingers over unrelated work. Guidance display conditions
 // are unchanged (manual light 15s, ordinary 5s, never for
