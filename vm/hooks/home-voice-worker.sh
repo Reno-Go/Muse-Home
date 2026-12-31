@@ -3,9 +3,9 @@ set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 # Supervisor for the resident home voice daemon, plus the fallback
 # (bundled under vm/hooks/ in the home space repository and
-# installed by vm/install.sh, which substitutes the space slug
-# for the {{spaceSlug}} placeholder; HOME_SPACE_SLUG /
-# HOME_WORKSPACE override the paths below).
+# installed by vm/install.sh as a symlink back to this file, so
+# updating the repository updates the installed script from its
+# next run; HOME_SPACE_SLUG / HOME_WORKSPACE override below).
 # queue watch. Normal voice generation is agentless: the daemon
 # (~/workspace/scripts/home-voice-worker.py) accepts the space's
 # privileged-TTS socket request immediately, generates with the
@@ -19,7 +19,24 @@ source "$HATCH_HOOK_RUNTIME"
 # heartbeats/home-voice-worker.json; this supervisor writes its own
 # heartbeat file so the two never overwrite each other.
 WORKSPACE="${HOME_WORKSPACE:-$HOME/workspace}"
-SPACE_SLUG="${HOME_SPACE_SLUG:-{{spaceSlug}}}"
+# Slug: env, else the space-slug file install.sh writes into the
+# runtime directory, else this script's real location in the
+# repository (.../ts-spaces/<slug>/vm/hooks/this file, resolving
+# the install symlink), else "home".
+SPACE_SLUG="${HOME_SPACE_SLUG:-}"
+if [ -z "$SPACE_SLUG" ]; then
+  _slug_file="${HOME_VOICE_RUNTIME_DIR:-${HOME_TTS_RUNTIME_DIR:-$WORKSPACE/tools/home-tts-runtime}}/space-slug"
+  if [ -f "$_slug_file" ]; then
+    SPACE_SLUG=$(tr -d ' \t\r\n' < "$_slug_file")
+  fi
+fi
+if [ -z "$SPACE_SLUG" ]; then
+  _real=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$0" 2>/dev/null || echo "")
+  case "$_real" in
+    */vm/hooks/*) SPACE_SLUG=$(basename "$(dirname "$(dirname "$(dirname "$_real")")")") ;;
+    *) SPACE_SLUG="home" ;;
+  esac
+fi
 DB="${HOME_SPACE_DB:-$WORKSPACE/ts-spaces/$SPACE_SLUG/app.db}"
 DAEMON="${HOME_VOICE_DAEMON:-$WORKSPACE/scripts/home-voice-worker.py}"
 STATE_FILE="$HATCH_HOOK_STATE_DIR/state.json"

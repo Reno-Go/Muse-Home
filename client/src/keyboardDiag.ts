@@ -16,7 +16,7 @@ import { notePeak } from "./keyboard";
 export const KEYBOARD_DIAG = true;
 export const KEYBOARD_DIAG_STORAGE_KEY = "home-kb-diag";
 
-export interface KeyboardDiagState {
+interface KeyboardDiagState {
   phase: string;
   /** geometric reading only (vv shrank) — not the chat phase */
   geoOpen: boolean;

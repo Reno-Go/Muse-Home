@@ -3,8 +3,8 @@
 //    background agent may synthesise the whole talk reply in one
 //    call to an optional VM-side TTS the user prepared and save
 //    it together with the reply; the client plays that one file
-//    (playAudioChunk below; several rows only from the legacy
-//    chunk callbacks, played in order).
+//    (playAudioChunk below; several rows only from older
+//    multi-chunk saves, played in order).
 //  - the device's speech synthesis (Web Speech API): only the
 //    fallback for a talk reply whenever its generated audio is
 //    unavailable, fails, or takes too long. Fixed lines (the
@@ -19,7 +19,7 @@
 
 import { LANG } from "./i18n";
 
-export const VOICE_STORAGE_KEY = "home-voice-on";
+const VOICE_STORAGE_KEY = "home-voice-on";
 
 export function readVoicePreference(): boolean {
   try {
@@ -38,7 +38,7 @@ export function saveVoicePreference(on: boolean): void {
 }
 
 /** Strip what should not be read aloud: code, URLs, markdown. */
-export function cleanForSpeech(text: string): string {
+function cleanForSpeech(text: string): string {
   return text
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`([^`]*)`/g, "$1")
@@ -55,7 +55,7 @@ export function cleanForSpeech(text: string): string {
  * partway, so sentences (and over-long sentences at commas) are
  * queued one by one instead.
  */
-export function chunkForSpeech(text: string): string[] {
+function chunkForSpeech(text: string): string[] {
   const sentences = text.match(/[^。！？.!?\n]+[。！？.!?]?/g) ?? [text];
   const chunks: string[] = [];
   for (const sentence of sentences) {
@@ -199,7 +199,7 @@ export function primeDeviceVoice(): void {
   }
 }
 
-export type ChunkPlayResult = "played" | "blocked" | "error" | "stale";
+type ChunkPlayResult = "played" | "blocked" | "error" | "stale";
 
 /**
  * Play one generated audio file (the whole reply, normally) and

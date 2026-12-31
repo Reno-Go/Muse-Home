@@ -29,9 +29,13 @@
 # JSON body {"input": ..., "response_format": "wav"} and wav
 # bytes back). The TTS engine, model and voice files are your
 # own — nothing engine-specific is bundled. Configure through
-# the environment (export these where the daemon/hook runs, or
-# edit the defaults in your installed copy; install.sh never
-# overwrites an existing home-tts.sh without --force):
+# the environment (export these where the daemon/hook runs).
+# install.sh links a fresh home-tts.sh to this template file in
+# the repository: editing through that symlink edits the
+# repository template, so never put secrets or machine-specific
+# settings in it — replace the symlink with a real copy first
+# (see README) and edit that; install.sh then keeps your copy
+# and never overwrites it without --force:
 #
 #   HOME_TTS_PORT        resident service port (default 18080)
 #   HOME_TTS_URL         service base URL (default

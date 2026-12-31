@@ -144,8 +144,7 @@
 //    on/off), job (running job + approval report + last result)
 //    — so a running job polls only the small job payload and no
 //    intermediate state invalidates the whole window; only
-//    final results invalidate the parts they changed. getLights
-//    remains as the combined read for compatibility.
+//    final results invalidate the parts they changed.
 //  - task status (beside the clock, right-aligned): what is running
 //    in the main chat / sub chats. There is no API for that, so the
 //    user's own agent (ctx.agent.spawnTask) checks and writes the
@@ -442,12 +441,10 @@ async function loadPendingTalk(
 // (main leg: the VM-side resident daemon over its Unix socket)
 // and stored as one chunk (seq=0, total=1). Only when that
 // fails does the authenticated insurance queue take over (the
-// worker generates and writes back the same one chunk). The caps bound what a callback can store: 12MB covers a
-// full reply even as raw WAV. The chunk caps only bound the
-// legacy chunk callback kept for compatibility.
+// worker generates and writes back the same one chunk). The
+// cap bounds what a callback can store: 12MB covers a full
+// reply even as raw WAV.
 const VOICE_MAX_AUDIO_BYTES = 12 * 1024 * 1024;
-const VOICE_MAX_CHUNKS = 8;
-const VOICE_MAX_CHUNK_BYTES = 6 * 1024 * 1024;
 // Legacy path only: if a reply was saved without its audio (an
 // older agent) and no chunk lands within this span, the voice
 // counts as failed and the client falls back to the device voice
@@ -523,26 +520,6 @@ function decodeBase64(raw: string): Uint8Array | null {
   } catch {
     return null;
   }
-}
-
-// Authenticate an agent voice callback (same pattern as
-// saveAgentReply). Returns the talk request, or null on mismatch.
-async function loadTalkCallback(
-  ctx: Ctx,
-  requestId: number,
-  nonce: string,
-): Promise<TalkRequestRow | null> {
-  if (ctx.viewer && !isOwnerViewer(ctx)) {
-    throw new Error("この操作は所有者とそのエージェントだけが実行できます");
-  }
-  const db = ctx.db<typeof schema>();
-  const rows = await db
-    .select()
-    .from(schema.talkRequests)
-    .where(eq(schema.talkRequests.id, requestId));
-  const row = rows[0];
-  if (!row || row.nonce !== nonce) return null;
-  return row;
 }
 
 // Generated audio is short-lived: when a new talk starts, the
@@ -1190,7 +1167,7 @@ function talkTimings(
 // (1 on the normal one-shot path), and the saved audio rows in
 // playback order. The client keeps the bubble on "…" until the
 // audio starts playing; on "failed" it reads the reply (or, for
-// legacy chunk rows, the unplayed part) with the device voice.
+// older multi-chunk rows, the unplayed part) with the device voice.
 const talkVoiceOut = z.object({
   state: z.enum(["none", "pending", "ready", "failed"]),
   total: z.number().nullable(),
@@ -3288,7 +3265,7 @@ export const Actions = {
       // A duplicate callback returned above and never
       // re-applies.
       await applyAgentLightResults(ctx, args.lightResults);
-      const saved = await saveTalkReplyOnce(ctx, {
+      await saveTalkReplyOnce(ctx, {
         requestId: row.id,
         replyText: args.reply,
         agentMs: args.agentMs ?? null,
@@ -3307,126 +3284,6 @@ export const Actions = {
           after[0]?.voiceState === "pending" &&
           after[0]?.voiceRequestedAt !== null,
       };
-    },
-  }),
-
-  saveTalkVoiceChunk: defineAction({
-    description:
-      "後方互換用：背景エージェントが返答文の音声チャンクを保存する旧コールバック。通常経路では使わないこと（音声は返答保存時の特権TTS＝常駐デーモンが本線で、失敗時だけ保険キューが claimVoiceRequest→completeVoiceRequest で書き戻す）。talkToCharacter が発行した requestId と nonce が一致し、音声が要求されていた呼び出しだけを受け付ける。",
-    request: z.object({
-      requestId: z.number().int().positive(),
-      nonce: z.string().min(1).max(100),
-      seq: z.number().int().min(0).max(VOICE_MAX_CHUNKS - 1),
-      total: z.number().int().min(1).max(VOICE_MAX_CHUNKS),
-      text: z.string().trim().min(1).max(200),
-      contentType: z.enum([
-        "audio/wav",
-        "audio/x-wav",
-        "audio/mpeg",
-        "audio/ogg",
-        "audio/mp4",
-      ]),
-      // base64 of the audio file; the agent passes {"$file": path}
-      // and the runtime delivers the bytes base64-encoded
-      audioBase64: z.string().min(1).max(9_000_000),
-    }),
-    response: z.object({ ok: z.boolean(), accepted: z.boolean() }),
-    async handler(ctx, args) {
-      const row = await loadTalkCallback(ctx, args.requestId, args.nonce);
-      if (!row) return { ok: false, accepted: false };
-      // Voice was not requested (toggle off), the reply is not
-      // saved yet, or a newer talk has superseded this one: drop
-      // the chunk quietly so the agent does not retry a stale reply.
-      const db = ctx.db<typeof schema>();
-      const latest = await db
-        .select({ id: schema.talkRequests.id })
-        .from(schema.talkRequests)
-        .orderBy(desc(schema.talkRequests.id))
-        .limit(1);
-      if (
-        !row.voiceRequested ||
-        row.state !== "done" ||
-        latest[0]?.id !== row.id ||
-        args.seq >= args.total
-      ) {
-        return { ok: true, accepted: false };
-      }
-      const bytes = decodeBase64(args.audioBase64);
-      if (
-        !bytes ||
-        bytes.length < 100 ||
-        bytes.length > VOICE_MAX_CHUNK_BYTES ||
-        !looksLikeAudio(bytes, args.contentType)
-      ) {
-        return { ok: false, accepted: false };
-      }
-      const ext = VOICE_CONTENT_TYPES[args.contentType];
-      const blobKey = `talk-voice/${row.id}/${args.seq}.${ext}`;
-      const existing = await db
-        .select()
-        .from(schema.talkVoiceChunks)
-        .where(eq(schema.talkVoiceChunks.requestId, row.id));
-      const duplicate = existing.find((c) => c.seq === args.seq);
-      if (!duplicate) {
-        await ctx.blobs.put(blobKey, bytes, {
-          contentType: args.contentType,
-        });
-        await db.insert(schema.talkVoiceChunks).values({
-          requestId: row.id,
-          seq: args.seq,
-          text: args.text,
-          blobKey,
-          contentType: args.contentType,
-        });
-      }
-      const savedCount = duplicate ? existing.length : existing.length + 1;
-      const now = new Date();
-      await db
-        .update(schema.talkRequests)
-        .set({
-          voiceTotal: args.total,
-          voiceState: savedCount >= args.total ? "ready" : "pending",
-          voiceUpdatedAt: now,
-        })
-        .where(eq(schema.talkRequests.id, row.id));
-      // Legacy path: a chunk landing is a state change the
-      // waiting page refetches on at once; the first chunk also
-      // lets the history refresh (still masked until playback
-      // actually starts).
-      if (args.seq === 0) invalidateTalkReplyAndHistory(ctx, row.id);
-      else invalidateTalkReply(ctx, row.id);
-      return { ok: true, accepted: true };
-    },
-  }),
-
-  reportTalkVoiceUnavailable: defineAction({
-    description:
-      "後方互換用：返答文の音声を生成できなかったことを知らせる旧コールバック。通常経路では使わないこと（保険キューの生成失敗は failVoiceRequest で知らせる。画面が端末の声で読み上げる）。talkToCharacter が発行した requestId と nonce が一致する呼び出しだけを受け付ける。",
-    request: z.object({
-      requestId: z.number().int().positive(),
-      nonce: z.string().min(1).max(100),
-      reason: z
-        .enum(["unavailable", "failed", "timeout"])
-        .default("unavailable"),
-    }),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      const row = await loadTalkCallback(ctx, args.requestId, args.nonce);
-      if (!row) return { ok: false };
-      if (!row.voiceRequested || row.voiceState === "ready") {
-        return { ok: true };
-      }
-      const db = ctx.db<typeof schema>();
-      await db
-        .update(schema.talkRequests)
-        .set({ voiceState: "failed", voiceUpdatedAt: new Date() })
-        .where(eq(schema.talkRequests.id, row.id));
-      // Voice failed: the device-voice fallback is about to
-      // start, so the waiting page refetches at once and the
-      // history may refresh (the reply stays masked until that
-      // playback actually starts).
-      invalidateTalkReplyAndHistory(ctx, row.id);
-      return { ok: true };
     },
   }),
 
@@ -3936,59 +3793,6 @@ export const Actions = {
     response: lightJobOut,
     async handler(ctx): Promise<z.infer<typeof lightJobOut>> {
       return loadLightJob(ctx);
-    },
-  }),
-
-  getLights: defineAction({
-    description:
-      "電気ウィンドウの状態をまとめて返す互換用読み取り（オンオフ、リアル連動、同期間隔、各回路の紐付け、取得済み一覧、実行中ジョブ、直近の結果）。画面は通常 getLightConfig／getLightRoom／getLightJob の分割読み取りを使う。所有者専用で、所有者以外には available=false を返す。",
-    request: z.object({}),
-    response: z.object({
-      available: z.boolean(),
-      serverNow: z.string(),
-      realLink: z.boolean(),
-      syncIntervalMin: z.number(),
-      lastSyncAt: z.string().nullable(),
-      circuits: z.array(
-        z.object({
-          circuit: circuitSchema,
-          on: z.boolean(),
-          links: z.array(
-            z.object({
-              id: z.number(),
-              name: z.string(),
-              room: z.string().nullable(),
-            }),
-          ),
-        }),
-      ),
-      accessories: lightConfigOut.shape.accessories,
-      accessoriesUpdatedAt: z.string().nullable(),
-      pending: lightJobOut.shape.pending,
-      lastResult: lightJobOut.shape.lastResult,
-    }),
-    async handler(ctx) {
-      const [config, room, job] = await Promise.all([
-        loadLightConfig(ctx),
-        loadLightRoom(ctx),
-        loadLightJob(ctx),
-      ]);
-      return {
-        available: config.available,
-        serverNow: job.serverNow,
-        realLink: config.realLink,
-        syncIntervalMin: config.syncIntervalMin,
-        lastSyncAt: config.lastSyncAt,
-        circuits: config.circuits.map((c) => ({
-          circuit: c.circuit,
-          on: room[c.circuit],
-          links: c.links,
-        })),
-        accessories: config.accessories,
-        accessoriesUpdatedAt: config.accessoriesUpdatedAt,
-        pending: job.pending,
-        lastResult: job.lastResult,
-      };
     },
   }),
 

@@ -338,7 +338,7 @@ const STOPS: LightStop[] = [
  * linear values directly), the top of the frame sits near the top of
  * that gradient, and Hero's CSS grade darkens it further.
  */
-export function topSkyColorAt(date: Date): string {
+function topSkyColorAt(date: Date): string {
   const hour = date.getHours() + date.getMinutes() / 60 + date.getSeconds() / 3600;
   let a = STOPS[0] as LightStop;
   let b = STOPS[STOPS.length - 1] as LightStop;
@@ -419,7 +419,7 @@ const COLLIDERS: Collider[] = [
 // suspended while mounting/seated/dismounting so the body never clips
 // through the furniture it sits on. rootY is the model origin height
 // (soles for sitting, back plane for lying) including a plush sink.
-export type SeatKind = "desk" | "sofa" | "bedSit" | "bedLie" | "bedSleep" | "cushion";
+type SeatKind = "desk" | "sofa" | "bedSit" | "bedLie" | "bedSleep" | "cushion";
 type Activity = "work" | "break" | "sleep";
 interface SeatDef {
   approach: [number, number];
@@ -477,7 +477,7 @@ const SEATS: Record<SeatKind, SeatDef> = {
 // talking until the next ~20s patrol pick. Points keep the body
 // radius clear of every collider; the rug's literal centre holds the
 // glass table, so its points ring the table on the rug itself.
-export type SpotKind = "window" | "rug" | "deskFront" | "shelf" | "plant";
+type SpotKind = "window" | "rug" | "deskFront" | "shelf" | "plant";
 interface SpotPoint { pos: [number, number]; heading: number }
 interface SpotDef {
   points: SpotPoint[];
@@ -531,7 +531,7 @@ type BreakChoice =
 const isSpotChoice = (c: BreakChoice): c is SpotKind => c in SPOTS;
 
 /** What a tap landed on; seat/floor taps become walk commands. */
-export interface TapResult {
+interface TapResult {
   kind: "character" | "lamp" | "plant" | "seat" | "floor" | "room";
   circuit?: RoomLightCircuit; // for kind "lamp": which circuit the tapped lamp switches
   seat?: SeatKind;
@@ -3208,13 +3208,6 @@ export class RoomScene {
     this.qualityHoldUntil = performance.now() + 900;
     this.slowTime = 0;
     this.renderOnce();
-  }
-
-  toggleLamp(): boolean {
-    const on = !this.lights.sofa;
-    this.setLights({ ...this.lights, sofa: on });
-    if (on) this.burstAt(new THREE.Vector3(2.38, 1.0, -1.95), 0xffd9a0, 12, 0.7);
-    return on;
   }
 
   poke() {

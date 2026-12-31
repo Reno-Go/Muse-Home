@@ -4,36 +4,72 @@
 #
 #   vm/install.sh [--slug <space-slug>] [--dry-run] [--force]
 #
-# What it does (idempotent — safe to re-run after updating the
-# repository; unchanged files are left alone):
+# Everything this script installs from the repository is a
+# SYMLINK back into the repository (absolute target), never a
+# copy: updating the repository (git pull / editing vm/)
+# updates the installed daemon, supervisor / keepalive hook
+# scripts, hook definition templates, and a fresh wrapper
+# template at once, with no re-install needed for content
+# changes. Re-running install.sh is only needed to repair
+# links (e.g. after moving the repository — absolute links
+# break when the repository moves) or to change the slug.
+#
+# What it does (idempotent — safe to re-run; links already
+# pointing at the right repository file are left alone):
 #   - creates the install directories (scripts, heartbeats,
 #     private, runtime, hooks/scripts)
-#   - installs the resident daemon and the supervisor /
-#     keepalive hook scripts, substituting the space slug for
-#     the {{spaceSlug}} placeholder, with execute permission
-#   - installs the generic TTS wrapper from
-#     vm/home-tts.example.sh ONLY when no wrapper exists yet
-#     (an existing home-tts.sh is your configured copy and is
-#     never overwritten unless --force is given). The wrapper
-#     owns the two-class voice cache (pinned fixed phrases,
-#     unlimited; transient ordinary replies, newest 200 by
-#     default) under its runtime cache/{pinned,transient}
-#     directories, created on first use — an existing wrapper
-#     from before the split keeps working (the daemon and the
-#     privileged handler retry without --cache-class and
-#     report bypass), but only an updated wrapper gets the
-#     pinned/transient separation, so merge the cache section
-#     into a configured copy by hand or re-install --force
-#     and re-apply your TTS settings
+#   - writes the space slug to <runtime>/space-slug (a real
+#     generated config file, deliberately not a symlink: the
+#     daemon and supervisor read the slug from there, since
+#     symlinked code cannot carry a substituted slug)
+#   - links the resident daemon and the supervisor /
+#     keepalive hook scripts into place. These are
+#     version-managed files: an existing real file or a link
+#     to somewhere else is replaced by the link (a differing
+#     real file is first backed up to <dst>.pre-symlink.bak
+#     when that backup does not exist yet), so hand edits to
+#     an installed copy do not survive — edit the repository
+#     file instead. Execute permission comes from the
+#     repository file itself.
+#   - links the generic TTS wrapper from
+#     vm/home-tts.example.sh ONLY when no wrapper exists yet.
+#     An existing home-tts.sh (your configured real copy, or
+#     a link to somewhere else) is never replaced unless
+#     --force is given (--force backs it up to home-tts.sh.bak
+#     first, then links the template). Editing through the
+#     fresh wrapper symlink edits the repository template:
+#     never put secrets or machine-specific settings in it —
+#     replace the symlink with a real copy before configuring
+#     by editing (see README). The wrapper owns the two-class
+#     voice cache (pinned fixed phrases, unlimited; transient
+#     ordinary replies, newest 200 by default) under its
+#     runtime cache/{pinned,transient} directories, created on
+#     first use — an existing wrapper from before the split
+#     keeps working (the daemon and the privileged handler
+#     retry without --cache-class and report bypass), but only
+#     an updated wrapper gets the pinned/transient separation,
+#     so merge the cache section into a configured copy by
+#     hand or re-install --force and re-apply your TTS settings
 #   - generates the insurance-queue token (mode 600, value
 #     never printed) when missing, and prints / writes only
-#     its SHA-256 hash for the space's real config
+#     its SHA-256 hash for the space's real config. The token,
+#     its hash file, heartbeats, runtime state, caches, and
+#     the TTS model / voice / generated audio are real files
+#     outside git and are never symlinked.
 #   - starts / health-checks the daemon via its supervise
-#     command (a healthy running daemon is not restarted, so
-#     updated daemon code takes effect on its next restart)
-#   - writes slug-substituted hook definition templates and
-#     prints how to register them (registration itself is a
-#     Muse-side operation; this script cannot do it)
+#     command. A healthy running daemon is NOT restarted, and
+#     a symlink target change alone does not reload a running
+#     process: updated daemon code takes effect on its next
+#     restart (supervisor restart after a failure, or restart
+#     it yourself after a repository update). Hook scripts
+#     are read from the link on each hook run; the hook
+#     DEFINITIONS (prompt / interval) live in the registered
+#     hook, so changing a template's prompt still needs
+#     re-registration on the Muse side — the template link
+#     alone does not update a registered hook.
+#   - links the hook definition templates and prints how to
+#     register them (registration itself is a Muse-side
+#     operation; this script cannot do it)
 #
 # The TTS engine, model and voice files are NOT installed:
 # prepare your own local TTS service and configure the wrapper
@@ -45,7 +81,9 @@
 # Paths can be overridden: HOME_WORKSPACE (default
 # ~/workspace), HOME_HOOKS_DIR (default ~/hooks),
 # HOME_TTS_RUNTIME_DIR (default
-# ~/workspace/tools/home-tts-runtime).
+# ~/workspace/tools/home-tts-runtime). The install targets
+# may live outside the repository (they normally do); only
+# the link targets point into it.
 set -euo pipefail
 
 DRY_RUN=0
@@ -58,7 +96,7 @@ while [ $# -gt 0 ]; do
     --slug) SLUG="${2:-}"; shift 2 ;;
     --slug=*) SLUG="${1#--slug=}"; shift ;;
     -h|--help)
-      sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,82p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
@@ -77,6 +115,7 @@ HOOKS_DIR="${HOME_HOOKS_DIR:-$HOME/hooks}"
 TOKEN_FILE="$PRIVATE_DIR/home-voice-worker-token.txt"
 HASH_FILE="$PRIVATE_DIR/home-voice-worker-token.sha256"
 WRAPPER_FILE="$SCRIPTS_DIR/home-tts.sh"
+SLUG_FILE="$RUNTIME_DIR/space-slug"
 
 # Slug: argument, else the repository's space.json, else ask.
 if [ -z "$SLUG" ] && [ -f "$REPO_DIR/space.json" ]; then
@@ -95,34 +134,46 @@ case "$SLUG" in
 esac
 
 say() { printf '%s\n' "$*"; }
-plan() {
-  if [ "$DRY_RUN" = 1 ]; then say "[dry-run] $*"; else say "$*"; fi
-}
 
-# install_file <src> <dst> <mode>: slug-substituted copy,
-# skipped when the installed copy is already identical.
-install_file() {
-  local src="$1" dst="$2" mode="$3" tmp
-  tmp=$(mktemp)
-  sed "s/{{spaceSlug}}/$SLUG/g" "$src" > "$tmp"
-  if [ -f "$dst" ] && cmp -s "$tmp" "$dst"; then
-    say "unchanged: $dst"
-    rm -f "$tmp"
+# link_file <src> <dst>: make <dst> a symlink to the absolute
+# repository path <src>. Already-correct link: unchanged.
+# Existing symlink to elsewhere (including a broken one) or
+# existing real file: replaced (these are version-managed
+# files; see the header). A real file whose content differs
+# from the repository file — and from the old slug-substituted
+# copy of it — is backed up once to <dst>.pre-symlink.bak so
+# hand edits are not silently lost.
+link_file() {
+  local src="$1" dst="$2"
+  if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then
+    say "unchanged (link): $dst -> $src"
     return 0
   fi
   if [ "$DRY_RUN" = 1 ]; then
-    if [ -f "$dst" ]; then
-      say "[dry-run] would update: $dst"
+    if [ -L "$dst" ]; then
+      say "[dry-run] would re-link: $dst -> $src (now -> $(readlink "$dst"))"
+    elif [ -e "$dst" ]; then
+      say "[dry-run] would replace file with link: $dst -> $src"
     else
-      say "[dry-run] would install: $dst"
+      say "[dry-run] would link: $dst -> $src"
     fi
-    rm -f "$tmp"
     return 0
   fi
   mkdir -p "$(dirname "$dst")"
-  mv "$tmp" "$dst"
-  chmod "$mode" "$dst"
-  say "installed: $dst"
+  if [ -f "$dst" ] && [ ! -L "$dst" ]; then
+    local tmp
+    tmp=$(mktemp)
+    sed "s/{{spaceSlug}}/$SLUG/g" "$src" > "$tmp"
+    if ! cmp -s "$src" "$dst" && ! cmp -s "$tmp" "$dst" \
+       && [ ! -e "$dst.pre-symlink.bak" ]; then
+      cp "$dst" "$dst.pre-symlink.bak"
+      say "backed up differing existing file: $dst.pre-symlink.bak"
+    fi
+    rm -f "$tmp"
+  fi
+  rm -f "$dst"
+  ln -s "$src" "$dst"
+  say "linked: $dst -> $src"
 }
 
 say "home voice VM install (slug: $SLUG$([ "$DRY_RUN" = 1 ] && echo ', dry-run'))"
@@ -143,30 +194,64 @@ else
   chmod 700 "$PRIVATE_DIR"
 fi
 
-# --- daemon + hook scripts (version-managed copies) ----------------
-install_file "$VM_DIR/home-voice-worker.py" \
-  "$SCRIPTS_DIR/home-voice-worker.py" 755
-install_file "$VM_DIR/hooks/home-voice-worker.sh" \
-  "$HOOKS_DIR/scripts/home-voice-worker.sh" 755
-install_file "$VM_DIR/hooks/home-tts-keepalive.sh" \
-  "$HOOKS_DIR/scripts/home-tts-keepalive.sh" 755
+# --- slug config (real generated file, not a symlink) --------------
+if [ -f "$SLUG_FILE" ] && [ "$(cat "$SLUG_FILE")" = "$SLUG" ]; then
+  say "unchanged: $SLUG_FILE"
+elif [ "$DRY_RUN" = 1 ]; then
+  say "[dry-run] would write slug config: $SLUG_FILE ($SLUG)"
+else
+  mkdir -p "$RUNTIME_DIR"
+  printf '%s\n' "$SLUG" > "$SLUG_FILE"
+  chmod 644 "$SLUG_FILE"
+  say "wrote slug config: $SLUG_FILE ($SLUG)"
+fi
+
+# --- daemon + hook scripts (symlinks into the repository) ----------
+link_file "$VM_DIR/home-voice-worker.py" \
+  "$SCRIPTS_DIR/home-voice-worker.py"
+link_file "$VM_DIR/hooks/home-voice-worker.sh" \
+  "$HOOKS_DIR/scripts/home-voice-worker.sh"
+link_file "$VM_DIR/hooks/home-tts-keepalive.sh" \
+  "$HOOKS_DIR/scripts/home-tts-keepalive.sh"
 
 # --- TTS wrapper: never clobber a configured copy ------------------
-if [ -f "$WRAPPER_FILE" ] && [ "$FORCE" != 1 ]; then
-  say "kept existing wrapper (not overwritten; --force to replace): $WRAPPER_FILE"
-else
-  if [ -f "$WRAPPER_FILE" ] && [ "$DRY_RUN" != 1 ]; then
-    cp "$WRAPPER_FILE" "$WRAPPER_FILE.bak"
-    say "backed up existing wrapper: $WRAPPER_FILE.bak"
+# Fresh install links the template; an existing wrapper (real
+# configured copy or a link elsewhere) is kept unless --force.
+if [ -L "$WRAPPER_FILE" ] \
+   && [ "$(readlink "$WRAPPER_FILE")" = "$VM_DIR/home-tts.example.sh" ]; then
+  say "unchanged (link): $WRAPPER_FILE -> $VM_DIR/home-tts.example.sh"
+elif [ -e "$WRAPPER_FILE" ] || [ -L "$WRAPPER_FILE" ]; then
+  if [ "$FORCE" != 1 ]; then
+    say "kept existing wrapper (not overwritten; --force to replace with a link to the template): $WRAPPER_FILE"
+  elif [ "$DRY_RUN" = 1 ]; then
+    say "[dry-run] would back up and replace wrapper with link: $WRAPPER_FILE -> $VM_DIR/home-tts.example.sh"
+  else
+    if [ -f "$WRAPPER_FILE" ] && [ ! -L "$WRAPPER_FILE" ]; then
+      cp "$WRAPPER_FILE" "$WRAPPER_FILE.bak"
+      say "backed up existing wrapper: $WRAPPER_FILE.bak"
+    fi
+    rm -f "$WRAPPER_FILE"
+    ln -s "$VM_DIR/home-tts.example.sh" "$WRAPPER_FILE"
+    say "linked: $WRAPPER_FILE -> $VM_DIR/home-tts.example.sh"
+    say "NOTE: the wrapper now links the generic template in the"
+    say "      repository — editing through the link edits the"
+    say "      template. Configure via HOME_TTS_BIN / HOME_TTS_MODEL /"
+    say "      HOME_TTS_VOICE_FILE / HOME_TTS_PORT / HOME_TTS_START_CMD,"
+    say "      or replace the link with a real copy before editing"
+    say "      settings into it (see README). Never put secrets or"
+    say "      machine-specific settings in the repository template."
   fi
-  install_file "$VM_DIR/home-tts.example.sh" "$WRAPPER_FILE" 755
-  say "NOTE: the wrapper is the generic template — configure your"
-  say "      local TTS service in it / via HOME_TTS_BIN,"
-  say "      HOME_TTS_MODEL, HOME_TTS_VOICE_FILE, HOME_TTS_PORT and"
-  say "      HOME_TTS_START_CMD (see vm/home-tts.example.sh)."
-  say "      The TTS engine, model and voice files are yours to"
-  say "      prepare; until configured, synthesis falls back to"
-  say "      the device voice."
+else
+  link_file "$VM_DIR/home-tts.example.sh" "$WRAPPER_FILE"
+  say "NOTE: the wrapper links the generic template in the"
+  say "      repository — editing through the link edits the"
+  say "      template. Configure your local TTS service via"
+  say "      HOME_TTS_BIN / HOME_TTS_MODEL / HOME_TTS_VOICE_FILE /"
+  say "      HOME_TTS_PORT / HOME_TTS_START_CMD, or replace the link"
+  say "      with a real copy before editing settings into it"
+  say "      (see README). The TTS engine, model and voice files"
+  say "      are yours to prepare; until configured, synthesis"
+  say "      falls back to the device voice."
 fi
 
 # --- insurance-queue token (value never printed) -------------------
@@ -195,10 +280,10 @@ if [ -f "$TOKEN_FILE" ]; then
 fi
 
 # --- hook definition templates (registration is Muse-side) -------
-install_file "$VM_DIR/hooks/home-voice-worker.json" \
-  "$RUNTIME_DIR/hook-templates/home-voice-worker.json" 644
-install_file "$VM_DIR/hooks/home-tts-keepalive.json" \
-  "$RUNTIME_DIR/hook-templates/home-tts-keepalive.json" 644
+link_file "$VM_DIR/hooks/home-voice-worker.json" \
+  "$RUNTIME_DIR/hook-templates/home-voice-worker.json"
+link_file "$VM_DIR/hooks/home-tts-keepalive.json" \
+  "$RUNTIME_DIR/hook-templates/home-tts-keepalive.json"
 say "hook registration: this script cannot register hooks."
 say "  Register these two definitions on the Muse side"
 say "  (ask your Muse to create/update the hooks from them):"
@@ -206,9 +291,11 @@ say "    $RUNTIME_DIR/hook-templates/home-voice-worker.json"
 say "      id=home-voice-worker, poll 5s, script ~/hooks/scripts/home-voice-worker.sh"
 say "    $RUNTIME_DIR/hook-templates/home-tts-keepalive.json"
 say "      id=home-tts-keepalive, poll 300s, script ~/hooks/scripts/home-tts-keepalive.sh"
-say "  If hooks with those ids already exist, updating the"
-say "  scripts above is enough; the definitions only need"
-say "  re-registering when their prompt/interval changes."
+say "  The templates are symlinks into the repository, but a"
+say "  registered hook keeps its own copy of the prompt/interval:"
+say "  re-register when a template's prompt or interval changes."
+say "  Script content changes need no re-registration — the hook"
+say "  runs the linked script file on each poll."
 
 # --- daemon supervise + health -------------------------------------
 DAEMON_FILE="$SCRIPTS_DIR/home-voice-worker.py"
@@ -223,9 +310,14 @@ elif [ -x "$DAEMON_FILE" ]; then
   HOME_SPACE_SLUG="$SLUG" HOME_WORKSPACE="$WORKSPACE" \
     HOME_VOICE_RUNTIME_DIR="$RUNTIME_DIR" \
     "$DAEMON_FILE" health || say "  health check failed — the supervisor hook will retry"
+  say "NOTE: a healthy running daemon was not restarted. After a"
+  say "      repository update, daemon code changes apply on the"
+  say "      daemon's next restart, not from the link change alone."
 else
   say "daemon not installed; skipping supervise/health"
 fi
 
-say "done. Re-running this script after a repository update is"
-say "safe (idempotent); your configured wrapper and token are kept."
+say "done. Installed files are symlinks into $VM_DIR — updating"
+say "the repository updates them (daemon on next restart)."
+say "Re-running this script repairs links after moving the"
+say "repository; your configured wrapper and token are kept."

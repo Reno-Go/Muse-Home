@@ -295,7 +295,7 @@ export const talkRequests = sqliteTable("talk_requests", {
 // Generated audio for a talk reply. The normal path stores one
 // row for the whole reply (seq=0, voice_total=1), saved together
 // with the reply text; rows with several seq values only come
-// from the legacy chunk callbacks, kept for compatibility. The
+// from older multi-chunk saves and are still read in order. The
 // audio bytes live in blobs under `blob_key`; only the key is kept
 // here. Audio is short-lived: starting a new talk deletes the
 // previous request's rows and blobs, so generated audio never

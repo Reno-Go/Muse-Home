@@ -37,7 +37,7 @@ export interface TalkTurn {
  * they live, and how they should answer in the speech bubble.
  * Embedded in the agent instruction below.
  */
-export function characterSystemPrompt(
+function characterSystemPrompt(
   characterName: string,
   userName: string,
   lang: Lang = "ja",
@@ -238,13 +238,13 @@ export function agentTalkPrompt(args: {
       ? [
           "",
           "## 音声（音声トグルがオンのため）",
-          "音声はあなたが生成しません。返答文を saveAgentReply で保存すると、その保存の場で特権TTS（VM側常駐デーモンへのsocket依頼）が返答全文を分割せず1回で生成して音声も一緒に保存します。生成に失敗した場合だけ認証付きの保険キューへ入り、監督経由で後から生成・書き戻しされます（それもできない場合は画面が端末の声で読み上げます）。saveAgentReply の戻り値 voiceQueued=true でも再送や音声生成はしないでください。あなたはTTSコマンドの実行・ウォームアップ・音声ファイルの受け渡しを一切しないでください（往復が増えて遅くなります）。claimVoiceRequest / completeVoiceRequest / failVoiceRequest / saveTalkVoiceChunk / reportTalkVoiceUnavailable も呼ばないでください（ワーカー専用です）。",
+          "音声はあなたが生成しません。返答文を saveAgentReply で保存すると、その保存の場で特権TTS（VM側常駐デーモンへのsocket依頼）が返答全文を分割せず1回で生成して音声も一緒に保存します。生成に失敗した場合だけ認証付きの保険キューへ入り、監督経由で後から生成・書き戻しされます（それもできない場合は画面が端末の声で読み上げます）。saveAgentReply の戻り値 voiceQueued=true でも再送や音声生成はしないでください。あなたはTTSコマンドの実行・ウォームアップ・音声ファイルの受け渡しを一切しないでください（往復が増えて遅くなります）。claimVoiceRequest / completeVoiceRequest / failVoiceRequest も呼ばないでください（ワーカー専用です）。",
           "画面は音声が実際に再生開始するまで、吹き出しにもチャット履歴にも返答文を出さず「…」だけを表示します。返答文に無い相槌や定型文を足さないでください。返答文の中では音声生成の仕組みに触れないでください。",
         ]
       : [
           "",
           "## 音声（音声トグルがオフのため）",
-          "音声は生成しないでください。音声ワーカー用アクションや saveTalkVoiceChunk / reportTalkVoiceUnavailable も呼ばないでください。",
+          "音声は生成しないでください。音声ワーカー用アクションも呼ばないでください。",
         ]),
   ]
     .filter((line) => line.length > 0)
@@ -254,7 +254,7 @@ export function agentTalkPrompt(args: {
 export type LightCircuit = "bed" | "sofa" | "floor" | "main";
 
 /** Room-circuit labels for agent instructions (Japanese). */
-export const LIGHT_CIRCUIT_LABEL: Record<LightCircuit, string> = {
+const LIGHT_CIRCUIT_LABEL: Record<LightCircuit, string> = {
   bed: "ベッドライト",
   sofa: "ソファーライト",
   floor: "フロアランプ",
@@ -279,7 +279,7 @@ function lightApprovalInstruction(
  * README, or git. Null for links saved before ids were stored;
  * those are resolved by name + room as before.
  */
-export interface LightTarget {
+interface LightTarget {
   name: string;
   room: string | null;
   accessoryId: string | null;

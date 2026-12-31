@@ -31,11 +31,11 @@
 // keyboard body with the root height, so other devices follow the
 // same formula instead of a baked-in device number.
 
-export const PILL_GAP = 10;
+const PILL_GAP = 10;
 /** iOS form accessory bar height (measured ≈56px on device) */
-export const ACCESSORY_PX = 56;
+const ACCESSORY_PX = 56;
 /** keyboard body height as a share of the full root height (336/758) */
-export const KEYBOARD_BODY_RATIO = 0.443;
+const KEYBOARD_BODY_RATIO = 0.443;
 
 const LIFT_KEY = "home-kb-lift";
 const LEGACY_EXTEND_KEY = "home-last-extend";
@@ -45,7 +45,7 @@ const LIFT_TRUST_RANGE = 48;
 export type LiftSource = "estimate" | "saved" | "migrated";
 
 /** Total lift estimate for a root of height `full` (CSS bottom px). */
-export function estimateLiftPx(full: number): number {
+function estimateLiftPx(full: number): number {
   return Math.round(full * KEYBOARD_BODY_RATIO) + ACCESSORY_PX + PILL_GAP;
 }
 
@@ -121,7 +121,7 @@ export function scrollDrift(offsets: ScrollOffsets): boolean {
 }
 
 /** Session-monotone peaks of the drift values (diagnostics). */
-export interface ScrollPeaks {
+interface ScrollPeaks {
   maxScrollY: number;
   maxOffTop: number;
   minRootTop: number;
@@ -146,7 +146,7 @@ export function notePeak(
   };
 }
 
-export interface KeyboardGeometry {
+interface KeyboardGeometry {
   /** measured extension: rootRect.bottom - vv.height (layout px) */
   extend: number;
   /** covered strip vs the frozen full height; diagnostics only */

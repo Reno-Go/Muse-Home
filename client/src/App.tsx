@@ -4041,7 +4041,7 @@ export function App() {
   // Play a reply's generated audio: one file for the whole reply
   // on the normal path, saved with the reply by the daemon
   // route (or written back by the insurance worker; several
-  // rows only from the legacy chunk callbacks, played in order
+  // rows only from older multi-chunk saves, played in order
   // as they arrive). While it is still pending this waits on
   // the talkReply event subscription for the write-back, with
   // the bounded insurance fetch. The reply text

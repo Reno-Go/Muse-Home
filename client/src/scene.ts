@@ -9,7 +9,7 @@ import { UI } from "./i18n";
 import { DANCE_LINES, PET_LINES, WEATHER_LINES, phaseLines, placeLines } from "./lines";
 
 export type WeatherKind = "clear" | "cloudy" | "rain" | "snow" | "fog" | "thunder" | null;
-export type DayPhase = "dawn" | "day" | "dusk" | "night";
+type DayPhase = "dawn" | "day" | "dusk" | "night";
 
 // Time-of-day label in the display language (wording in i18n.ts).
 export const PHASE_LABEL: Record<DayPhase, string> = UI.phase;
@@ -28,7 +28,7 @@ const ANCHORS: Array<[number, DayPhase]> = [
   [24, "night"],
 ];
 
-export function phaseWeights(date = new Date()): Record<DayPhase, number> {
+function phaseWeights(date = new Date()): Record<DayPhase, number> {
   const hour = date.getHours() + date.getMinutes() / 60 + date.getSeconds() / 3600;
   const weights: Record<DayPhase, number> = { dawn: 0, day: 0, dusk: 0, night: 0 };
   for (let i = 0; i < ANCHORS.length - 1; i++) {

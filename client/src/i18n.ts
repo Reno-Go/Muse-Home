@@ -20,7 +20,7 @@ export type Lang = "ja" | "en";
  * first tag counts: "ja…" means Japanese, anything else English.
  * With no argument it reads navigator.languages / navigator.language.
  */
-export function detectLang(
+function detectLang(
   candidates?: readonly (string | null | undefined)[],
 ): Lang {
   const list =
@@ -38,7 +38,7 @@ export function detectLang(
 export const LANG: Lang = detectLang();
 
 /** Locale for date/time formatting, following LANG. */
-export const LOCALE = LANG === "ja" ? "ja-JP" : "en-US";
+const LOCALE = LANG === "ja" ? "ja-JP" : "en-US";
 
 const ja = {
   docTitle: "ホーム",
@@ -165,8 +165,6 @@ const ja = {
   lightFloor: "フロアランプ",
   lightMain: "照明",
   lightAll: "全部",
-  lightSectionLamps: "ランプ",
-  lightSectionHomeKit: "HomeKit連携",
   lightOn: "オン",
   lightOff: "オフ",
   lightSomeOn: "一部オン",
@@ -183,7 +181,6 @@ const ja = {
   lightStartFailed: "操作を始められなかったよ",
   lightNoLinksHint:
     "リアル連動はオンだけど、この電気にはHomeKit照明が紐づいてないよ。ランプの行を開いて紐づけてね",
-  lightSettings: "設定",
   // a light belongs to one circuit only: why a candidate is disabled
   lightLinkedTo: (name: string) => `${name}に紐づけ済み`,
   lightLinkConflict: "すでに紐づけ済みだから追加できないよ",
@@ -192,9 +189,6 @@ const ja = {
   lightReflectHomeKit: "HomeKitを反映",
   lightNoAccessories:
     "まだHomeKitの照明を取得してないよ。右上の「HomeKitを反映」で取得すると、各ランプの行から紐づけを選べるよ",
-  lightAddLink: "追加",
-  lightAddLinkAria: (name: string) => `${name}に紐づける照明を選ぶ`,
-  lightRemoveLinkAria: (name: string) => `${name}の紐づけを外す`,
   lightLinkListAria: (name: string) => `${name}の紐づけ一覧を開閉する`,
   lightLinkToggleAria: (accessory: string, name: string) =>
     `${accessory}を${name}に紐づける`,
@@ -356,8 +350,6 @@ const en: typeof ja = {
   lightFloor: "Floor lamp",
   lightMain: "Main light",
   lightAll: "All lights",
-  lightSectionLamps: "Lamps",
-  lightSectionHomeKit: "HomeKit link",
   lightOn: "On",
   lightOff: "Off",
   lightSomeOn: "Some on",
@@ -374,7 +366,6 @@ const en: typeof ja = {
   lightStartFailed: "Couldn't start the operation",
   lightNoLinksHint:
     "Real link is on, but no HomeKit light is linked to this circuit yet. Open the lamp row to link one",
-  lightSettings: "Settings",
   lightLinkedTo: (name: string) => `Already linked to ${name}`,
   lightLinkConflict: "That light is already linked, so it cannot be added",
   // header button: pull the light list in from HomeKit (discovery),
@@ -382,9 +373,6 @@ const en: typeof ja = {
   lightReflectHomeKit: "Update from HomeKit",
   lightNoAccessories:
     "No HomeKit lights fetched yet. Fetch them with \"Update from HomeKit\" at the top-right to pick links from each lamp row",
-  lightAddLink: "Add",
-  lightAddLinkAria: (name: string) => `Choose a light to link to ${name}`,
-  lightRemoveLinkAria: (name: string) => `Unlink ${name}`,
   lightLinkListAria: (name: string) => `Show or hide links for ${name}`,
   lightLinkToggleAria: (accessory: string, name: string) =>
     `Link ${accessory} to ${name}`,

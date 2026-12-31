@@ -2,8 +2,12 @@
 """Resident home voice worker daemon (agentless claim/generate/complete).
 
 Bundled with the home space repository under vm/ and installed
-onto the VM by vm/install.sh (which substitutes the space slug
-for the {{spaceSlug}} placeholder below, or set HOME_SPACE_SLUG).
+onto the VM by vm/install.sh as a symlink back to this file, so
+updating the repository updates the installed daemon code (the
+running process picks it up on its next restart). The space slug
+comes from HOME_SPACE_SLUG, else the space-slug file install.sh
+writes into the runtime directory, else the repository layout
+(.../ts-spaces/<slug>/vm/this file).
 Why a daemon instead of waking an agent per request: waking a
 background agent per reply makes agent start-up and tool round
 trips dominate the wait, while synthesis itself is ~1-2s. This
@@ -53,8 +57,9 @@ authenticated claim/complete agent route.
 Paths are environment-overridable: HOME_SPACE_SLUG,
 HOME_WORKSPACE (default ~/workspace), HOME_TTS_WRAPPER,
 HOME_TTS_SOCKET_PATHS (colon-separated), HOME_VOICE_HEARTBEAT,
-HOME_VOICE_RUNTIME_DIR. Heartbeat contents are ids, timestamps,
-counts and measured durations only — no text.
+HOME_VOICE_RUNTIME_DIR (or HOME_TTS_RUNTIME_DIR). Heartbeat
+contents are ids, timestamps, counts and measured durations
+only — no text.
 """
 import fcntl
 import json
@@ -70,9 +75,39 @@ import datetime
 
 HOME = os.path.expanduser("~")
 WORKSPACE = os.environ.get("HOME_WORKSPACE") or os.path.join(HOME, "workspace")
-# install.sh substitutes the slug for the placeholder in the
-# installed copy; HOME_SPACE_SLUG overrides either way.
-SPACE_SLUG = os.environ.get("HOME_SPACE_SLUG") or "{{spaceSlug}}"
+RUNTIME_DIR = (
+    os.environ.get("HOME_VOICE_RUNTIME_DIR")
+    or os.environ.get("HOME_TTS_RUNTIME_DIR")
+    or os.path.join(WORKSPACE, "tools/home-tts-runtime")
+)
+
+
+def _resolve_space_slug() -> str:
+    # The installed daemon is a symlink into the repository, so
+    # no slug is substituted into the code any more. Order:
+    # explicit env, the space-slug file install.sh writes into
+    # the runtime directory (a real generated config file, not
+    # a symlink), the repository layout this file really lives
+    # in (.../ts-spaces/<slug>/vm/home-voice-worker.py — the
+    # realpath resolves the install symlink), then "home".
+    slug = os.environ.get("HOME_SPACE_SLUG")
+    if slug:
+        return slug
+    try:
+        with open(os.path.join(RUNTIME_DIR, "space-slug"),
+                  encoding="utf-8") as fh:
+            slug = fh.read().strip()
+        if slug:
+            return slug
+    except OSError:
+        pass
+    parts = os.path.realpath(__file__).split(os.sep)
+    if len(parts) >= 3 and parts[-2] == "vm":
+        return parts[-3]
+    return "home"
+
+
+SPACE_SLUG = _resolve_space_slug()
 _socket_env = os.environ.get("HOME_TTS_SOCKET_PATHS") or ""
 SOCKET_PATHS = (
     [p for p in _socket_env.split(":") if p]
@@ -89,8 +124,6 @@ WRAPPER = os.environ.get("HOME_TTS_WRAPPER") or os.path.join(
     WORKSPACE, "scripts/home-tts.sh")
 HEARTBEAT = os.environ.get("HOME_VOICE_HEARTBEAT") or os.path.join(
     WORKSPACE, "scripts/heartbeats/home-voice-worker.json")
-RUNTIME_DIR = os.environ.get("HOME_VOICE_RUNTIME_DIR") or os.path.join(
-    WORKSPACE, "tools/home-tts-runtime")
 PID_FILE = os.path.join(RUNTIME_DIR, "home-voice-worker.pid")
 LOCK_FILE = os.path.join(RUNTIME_DIR, "home-voice-worker.lock")
 LOG_FILE = os.path.join(RUNTIME_DIR, "home-voice-worker.log")

@@ -27,7 +27,7 @@
 - `vm/home-voice-worker.py` — 常駐デーモン本体（Unix socketで依頼を受け、汎用ラッパーで一括生成して同じsocketで返す。単一インスタンス、heartbeat、落ちたら再起動する `supervise` 付き。返答文はログ／heartbeatに出しません）
 - `vm/home-tts.example.sh` — 汎用ラッパー雛形（`--lang` / `--text` / `--out` / `--cache-class pinned|transient` / `--warmup` 契約。`HOME_TTS_BIN` / `HOME_TTS_MODEL` / `HOME_TTS_VOICE_FILE` / `HOME_TTS_PORT` / `HOME_TTS_START_CMD` 等の環境変数で任意のローカルTTS常駐サービスを起動・生成する形。同一文キャッシュは2系統：pinned＝定型返答・無制限・追い出しなし、transient＝通常返答・既定最新200件。成功時は標準出力へ `home-voice-cache: <区分-hit|miss|bypass>` を1行だけ出します）
 - `vm/hooks/home-voice-worker.sh` / `vm/hooks/home-tts-keepalive.sh` — 監督（デーモン復旧＋保険キュー検知）と常駐サービスkeepalive
-- `vm/hooks/*.json` — hook定義テンプレート（slugプレースホルダ入り、トークン値なし）
+- `vm/hooks/*.json` — hook定義テンプレート（slugはruntimeの `space-slug` ファイルを参照、トークン値なし）
 - `vm/install.sh` — 導入・初期化スクリプト
 
 導入は次を実行します（`--dry-run` で変更内容だけ先に確認できます。slugは `space.json` から読み、違う場合は `--slug <slug>` で指定します）。
@@ -37,7 +37,9 @@ vm/install.sh --dry-run
 vm/install.sh
 ```
 
-`install.sh` は冪等です（リポジトリ更新後に再実行しても安全で、変わっていないファイルは触りません）。配置先ディレクトリ（`~/workspace/scripts/`、heartbeat、runtime、`~/hooks/scripts/`）を作成し、デーモンと監督／keepaliveをslug置換して実行権限付きでコピーします。既存の `~/workspace/scripts/home-tts.sh`（設定済みラッパー）は上書きしません（無ければ雛形から作成し、要設定である旨を表示します。`--force` の時だけバックアップを取って上書きします）。保険キューのトークンが無ければ権限600で生成し、値は表示せず、SHA-256ハッシュだけを提示・保存します。そのハッシュをgit対象外の実設定 `server/src/config.ts` の `VOICE_WORKER_TOKEN_SHA256` に書いて再ビルドしてください。最後にデーモンの `supervise` とhealth確認を行います（healthyな稼働中デーモンは再起動しないため、更新したデーモンコードは次回再起動時から有効です）。hook登録自体はClaude／Muse側の操作が必要なため、スクリプトはslug置換済みの定義テンプレートを書き出して登録内容を表示します（既に同idのhookがある場合はスクリプト更新だけで足り、定義の再登録はプロンプト／間隔を変えた時だけです）。
+`install.sh` がリポジトリから配置するものは、実コピーではなくすべてリポジトリ内 `vm/` へのシンボリックリンク（絶対パス）です。リポジトリを更新（`git pull` や `vm/` の編集）すれば、導入済みのデーモン・監督／keepaliveスクリプト・hook定義テンプレート・新規ラッパー雛形へそのまま反映され、内容変更のための再導入は不要です。ただし常駐デーモンは稼働中プロセスへ自動では再読み込みされないため、デーモンのコード変更は次回再起動時（監督による復旧再起動、または更新後に自分で再起動）から有効です。hookスクリプトは毎回の実行でリンク先が読まれますが、hook定義（プロンプト／間隔）は登録済みhook側に保持されるため、テンプレートのプロンプト／間隔を変えた場合はClaude／Muse側で再登録が必要です（リンク変更だけでは登録済み定義は変わりません）。絶対リンクのためリポジトリを移動するとリンクが切れます。その場合は移動先から `install.sh` を再実行して張り直してください（配置先がリポジトリ外にある通常の形でも問題ありません）。slugはコードへ置換せず、runtime配下の実ファイル `space-slug` に書き、デーモンと監督スクリプトがそこから読みます（`HOME_SPACE_SLUG` 環境変数が優先、無ければリポジトリ配置 `ts-spaces/<slug>/vm/` からも導出します）。
+
+`install.sh` は冪等です（再実行しても安全で、正しいリンクは触りません）。配置先ディレクトリ（`~/workspace/scripts/`、heartbeat、runtime、`~/hooks/scripts/`）を作成し、デーモンと監督／keepaliveをリンクします。これらは版管理対象のため、既存の実ファイルや別所へのリンクはリンクへ置き換えます（リポジトリ版と異なる実ファイルは初回だけ `<配置先>.pre-symlink.bak` へ退避します。導入先コピーへの手編集は残らないので、編集はリポジトリ側で行ってください。実行権限はリポジトリ側ファイルの権限がそのまま効きます）。既存の `~/workspace/scripts/home-tts.sh`（設定済みラッパー）は上書きもリンク化もしません（無ければ雛形へのリンクを作成し、要設定である旨を表示します。`--force` の時だけバックアップを取って雛形へのリンクに置き換えます）。新規ラッパーのリンク越しに編集するとリポジトリの雛形自体が変わるため、秘密情報や環境固有の設定を雛形へ書かないでください。設定を書き込む場合は環境変数で渡すか、先にリンクを実コピーへ置き換えてから編集してください（例：`install -m 755 "$(readlink -f ~/workspace/scripts/home-tts.sh)" ~/workspace/scripts/home-tts.sh.new && mv ~/workspace/scripts/home-tts.sh.new ~/workspace/scripts/home-tts.sh`。以後 `install.sh` はその実コピーを保持します）。保険キューのトークンが無ければ権限600で生成し、値は表示せず、SHA-256ハッシュだけを提示・保存します。トークン・ハッシュ・heartbeat・runtime状態・キャッシュ・モデル／参照音声・生成音声はリンク対象ではなく、git対象外の実ファイルのままです。そのハッシュをgit対象外の実設定 `server/src/config.ts` の `VOICE_WORKER_TOKEN_SHA256` に書いて再ビルドしてください。最後にデーモンの `supervise` とhealth確認を行います（healthyな稼働中デーモンは再起動しません）。hook登録自体はClaude／Muse側の操作が必要なため、スクリプトは定義テンプレートへのリンクを置いて登録内容を表示します。
 
 初期化設定として残るのは、各自のTTS常駐サービスの用意とラッパー設定（上記環境変数。未設定の間はデーモンのhealthは通っても生成は端末音声へフォールバックします）、トークンハッシュの実設定への記入、hook登録の3つです。モデル・参照音声・生成音声・トークン・socket・キャッシュはgitに入りません（`.gitignore` でも除外しています）。
 
