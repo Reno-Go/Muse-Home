@@ -398,6 +398,7 @@ const COLLIDERS: Collider[] = [
   { kind: "box", x0: 2.08, x1: 3.55, z0: -1.08, z1: 1.5 },     // curved sofa (east)
   { kind: "box", x0: 2.7, x1: 3.55, z0: -2.5, z1: -1.2 },      // low TV shelf (NE)
   { kind: "circle", x: 2.38, z: -1.95, r: 0.26 },              // sphere lamp (NE)
+  { kind: "circle", x: 2.2, z: -1.4, r: 0.24 },                // floor lamp, in front of the sphere lamp
   { kind: "box", x0: -0.88, x1: 0.68, z0: -0.28, z1: 0.78 },   // glass table (centre)
   { kind: "circle", x: 1.25, z: 1.18, r: 0.36 },               // floor cushion
   // invisible filler in the dead gap between chair, cushion and sofa:
@@ -532,6 +533,7 @@ const isSpotChoice = (c: BreakChoice): c is SpotKind => c in SPOTS;
 /** What a tap landed on; seat/floor taps become walk commands. */
 export interface TapResult {
   kind: "character" | "lamp" | "plant" | "seat" | "floor" | "room";
+  circuit?: RoomLightCircuit; // for kind "lamp": which circuit the tapped lamp switches
   seat?: SeatKind;
   point?: THREE.Vector2; // floor-plane point for kind "floor"
   object?: THREE.Mesh; // the mesh the tap actually landed on
@@ -599,6 +601,10 @@ function groundHeightAt(x: number, z: number): number {
 
 const FIXED_DT = 1 / 120; // physics substep; render interpolates between states
 
+/** The room's four light circuits, switched from the light window. */
+export type RoomLightCircuit = "bed" | "sofa" | "floor" | "main";
+export type RoomLights = Record<RoomLightCircuit, boolean>;
+
 export class RoomScene {
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -607,10 +613,24 @@ export class RoomScene {
   private running = false;
   private visible = true;
   private lastT = 0;
+  // last size actually applied to the renderer: re-applying the
+  // same size reallocates and clears the drawing buffer (a
+  // whole-room flicker that reads as a page reload), so resize()
+  // is a no-op unless the size or pixel ratio really changed
+  private appliedW = 0;
+  private appliedH = 0;
+  private appliedPixelRatio = 0;
+  private contextLost = false;
   private elapsed = 0;
   private frameCount = 0;
   private qualityTier = 0;
   private slowTime = 0;
+  // quality-tier changes are held while a window is open or a
+  // light job runs (setQualityHold from App), and briefly after
+  // a light switch, so the drawing buffer is never reallocated
+  // mid-interaction — that flicker reads as a page reload
+  private qualityHeld = false;
+  private qualityHoldUntil = 0;
   private accumulator = 0;
   private reduced = false;
   private sprite: THREE.Texture;
@@ -622,6 +642,9 @@ export class RoomScene {
   private sun = new THREE.DirectionalLight(0xfff2dc, 2);
   private fill = new THREE.DirectionalLight(0xfff3e6, 0.5);
   private lampLight = new THREE.PointLight(0xffc98f, 0, 7, 1.9);
+  private bedLight = new THREE.PointLight(0xffc98f, 0, 6, 1.9);
+  private floorLight = new THREE.PointLight(0xffc98f, 0, 6.5, 1.9);
+  private mainLight = new THREE.PointLight(0xffd9a8, 0, 10, 1.8);
   private skyMat: THREE.ShaderMaterial;
   private seaMat: THREE.ShaderMaterial;
   private shaftMat: THREE.MeshBasicMaterial;
@@ -629,7 +652,21 @@ export class RoomScene {
   private cloudMat: THREE.MeshStandardMaterial;
   private lampShadeMat: THREE.MeshStandardMaterial;
   private lampGlowMat: THREE.SpriteMaterial;
-  private deskGlowMat: THREE.SpriteMaterial;
+  // one glow-sprite material per light circuit, so each circuit's
+  // halos switch together (bed: mushroom lamp + sconce; sofa: arc
+  // lamp, plus the sphere lamp's own lampGlowMat; floor: the floor
+  // lamp in front of the sphere lamp; main: pendant, cloud / star /
+  // moon lamps, desk lamp)
+  private circuitGlowMats: Record<RoomLightCircuit, THREE.SpriteMaterial>;
+  // emissive lamp-shade meshes per circuit. Registered at build
+  // time because the dollhouse fade clones materials per mesh, so
+  // a shared material reference would stop reaching cloned shades.
+  private circuitMeshes: Record<RoomLightCircuit, THREE.Mesh[]> = {
+    bed: [],
+    sofa: [],
+    floor: [],
+    main: [],
+  };
   private fogPlaneMat: THREE.MeshBasicMaterial;
   private screenMat: THREE.MeshStandardMaterial | null = null;
 
@@ -761,7 +798,8 @@ export class RoomScene {
    *  page can show placement guidance instead of a silent shadow. */
   onModelMissing: (() => void) | null = null;
   private charMeshes: THREE.Object3D[] = [];
-  private lampMeshes: THREE.Object3D[] = [];
+  private lampMeshes: THREE.Object3D[] = []; // sphere lamp (sofa circuit)
+  private floorLampMeshes: THREE.Object3D[] = []; // floor lamp (floor circuit)
   private plantMeshes: THREE.Object3D[] = [];
   private plantGroup = new THREE.Group();
   private curtains: Array<{ pivot: THREE.Group; mesh: THREE.Mesh; base: Float32Array }> = [];
@@ -795,7 +833,17 @@ export class RoomScene {
 
   // state
   private weather: WeatherKind = null;
-  private lampOn = true;
+  private lights: RoomLights = { bed: true, sofa: true, floor: true, main: true };
+  // eased 0..1 level per circuit: setLights only moves the
+  // target, frame() damps the level toward it over ~300-600ms,
+  // so a switch fades like a real lamp instead of flipping the
+  // whole room's lighting in a single frame
+  private lampLevels: Record<RoomLightCircuit, number> = {
+    bed: 1,
+    sofa: 1,
+    floor: 1,
+    main: 1,
+  };
   private dark = 0;
   private thunderFlash = 0;
   private nextThunder = 0;
@@ -897,6 +945,19 @@ export class RoomScene {
     this.renderer.domElement.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block";
     this.renderer.domElement.setAttribute("aria-hidden", "true");
     container.appendChild(this.renderer.domElement);
+    // A lost WebGL context (GPU reset / memory pressure) must not
+    // take the page with it: preventDefault opts into restoration,
+    // the loop pauses while lost, and on restore the size is
+    // re-applied and rendering resumes in place — no reload, so
+    // conversation state and any playing voice survive.
+    this.renderer.domElement.addEventListener(
+      "webglcontextlost",
+      this.onContextLost,
+    );
+    this.renderer.domElement.addEventListener(
+      "webglcontextrestored",
+      this.onContextRestored,
+    );
 
     // soft studio reflections so glass/metal/wood read as real materials
     this.pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -983,7 +1044,12 @@ export class RoomScene {
       map: this.sprite, color: 0xffd9a0, transparent: true, opacity: 0.4,
       depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
     });
-    this.deskGlowMat = this.lampGlowMat.clone();
+    this.circuitGlowMats = {
+      bed: this.lampGlowMat.clone(),
+      sofa: this.lampGlowMat.clone(),
+      floor: this.lampGlowMat.clone(),
+      main: this.lampGlowMat.clone(),
+    };
     this.fogPlaneMat = new THREE.MeshBasicMaterial({
       color: 0xeef4f8, transparent: true, opacity: 0, depthWrite: false, fog: false,
       alphaMap: shaftTexture(),
@@ -1015,6 +1081,12 @@ export class RoomScene {
     this.scene.add(this.fill);
     this.lampLight.position.set(2.38, 1.05, -1.95);
     this.scene.add(this.lampLight);
+    this.bedLight.position.set(-2.95, 0.85, -1.18);
+    this.scene.add(this.bedLight);
+    this.floorLight.position.set(2.2, 1.45, -1.4);
+    this.scene.add(this.floorLight);
+    this.mainLight.position.set(1.2, 2.9, 0.8);
+    this.scene.add(this.mainLight);
 
     // ---- particles ----
     const moteCount = 130;
@@ -1127,6 +1199,21 @@ export class RoomScene {
   }
 
   private onVis = () => this.syncRunning();
+
+  private onContextLost = (e: Event) => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.stop();
+  };
+
+  private onContextRestored = () => {
+    this.contextLost = false;
+    // force the renderer size to be re-applied on the new context
+    this.appliedW = 0;
+    this.appliedH = 0;
+    this.resize();
+    this.syncRunning();
+  };
 
   private makePoints(pos: Float32Array, color: number, size: number, opacity: number) {
     const geo = new THREE.BufferGeometry();
@@ -1449,10 +1536,11 @@ export class RoomScene {
       puff.scale.y = 0.78;
       puff.position.set(cx, cy, 0);
       cloudLamp.add(puff);
+      this.circuitMeshes.main.push(puff);
     }
     cloudLamp.position.set(2.95, 2.18, 2.98);
     south.add(cloudLamp);
-    const cloudGlow = new THREE.Sprite(this.deskGlowMat);
+    const cloudGlow = new THREE.Sprite(this.circuitGlowMats.main);
     cloudGlow.scale.set(1.1, 1.1, 1);
     cloudGlow.position.copy(cloudLamp.position);
     cloudGlow.renderOrder = 6;
@@ -1462,10 +1550,11 @@ export class RoomScene {
       new THREE.ExtrudeGeometry(starShape(0.17, 0.075), { depth: 0.07, bevelEnabled: true, bevelSize: 0.02, bevelThickness: 0.02, bevelSegments: 2 }),
       warmGlowMat,
     );
+    this.circuitMeshes.main.push(starLamp);
     starLamp.position.set(0.55, 2.55, 2.95);
     starLamp.rotation.y = Math.PI;
     south.add(starLamp);
-    const starGlow = new THREE.Sprite(this.deskGlowMat);
+    const starGlow = new THREE.Sprite(this.circuitGlowMats.main);
     starGlow.scale.set(1.25, 1.25, 1);
     starGlow.position.set(0.55, 2.55, 2.9);
     starGlow.renderOrder = 6;
@@ -1485,9 +1574,10 @@ export class RoomScene {
     mirror.position.set(-3.51, 2.45, 0.1);
     west.add(mirror);
     const sconce = new THREE.Mesh(new THREE.SphereGeometry(0.095, 18, 14), warmGlowMat);
+    this.circuitMeshes.bed.push(sconce);
     sconce.position.set(-3.44, 2.5, -1.35);
     west.add(sconce);
-    const sconceGlow = new THREE.Sprite(this.deskGlowMat);
+    const sconceGlow = new THREE.Sprite(this.circuitGlowMats.bed);
     sconceGlow.scale.set(1.2, 1.2, 1);
     sconceGlow.position.copy(sconce.position);
     sconceGlow.renderOrder = 6;
@@ -1519,10 +1609,11 @@ export class RoomScene {
       new THREE.ExtrudeGeometry(moonShape(0.17), { depth: 0.06, bevelEnabled: true, bevelSize: 0.015, bevelThickness: 0.015, bevelSegments: 2 }),
       warmGlowMat,
     );
+    this.circuitMeshes.main.push(moonLamp);
     moonLamp.rotation.y = -Math.PI / 2;
     moonLamp.position.set(3.4, 1.78, 0.95);
     east.add(moonLamp);
-    const moonGlow = new THREE.Sprite(this.deskGlowMat);
+    const moonGlow = new THREE.Sprite(this.circuitGlowMats.main);
     moonGlow.scale.set(1.1, 1.1, 1);
     moonGlow.position.set(3.32, 1.78, 0.95);
     moonGlow.renderOrder = 6;
@@ -1531,6 +1622,7 @@ export class RoomScene {
       new THREE.ExtrudeGeometry(starShape(0.11, 0.05), { depth: 0.05, bevelEnabled: true, bevelSize: 0.014, bevelThickness: 0.014, bevelSegments: 2 }),
       warmGlowMat,
     );
+    this.circuitMeshes.main.push(shelfStar);
     shelfStar.rotation.y = -Math.PI / 2;
     shelfStar.position.set(3.4, 1.68, 0.25);
     east.add(shelfStar);
@@ -1572,8 +1664,9 @@ export class RoomScene {
       pendant.add(bubble);
     }
     const pendantBulb = new THREE.Mesh(new THREE.SphereGeometry(0.11, 18, 14), warmGlowMat);
+    this.circuitMeshes.main.push(pendantBulb);
     pendant.add(pendantBulb);
-    const pendantGlow = new THREE.Sprite(this.deskGlowMat);
+    const pendantGlow = new THREE.Sprite(this.circuitGlowMats.main);
     pendantGlow.scale.set(1.7, 1.7, 1);
     pendantGlow.renderOrder = 6;
     pendant.add(pendantGlow);
@@ -1768,11 +1861,12 @@ export class RoomScene {
     mushStem.position.set(-2.95, 0.56, -1.18);
     (this.currentParent ?? this.scene).add(mushStem);
     const mushCap = new THREE.Mesh(new THREE.SphereGeometry(0.16, 24, 14, 0, Math.PI * 2, 0, Math.PI / 2), warmGlowMat);
+    this.circuitMeshes.bed.push(mushCap);
     mushCap.scale.y = 0.72;
     mushCap.position.set(-2.95, 0.66, -1.18);
     mushCap.castShadow = true;
     (this.currentParent ?? this.scene).add(mushCap);
-    const mushGlow = new THREE.Sprite(this.deskGlowMat);
+    const mushGlow = new THREE.Sprite(this.circuitGlowMats.bed);
     mushGlow.scale.set(1.05, 1.05, 1);
     mushGlow.position.set(-2.95, 0.66, -1.18);
     mushGlow.renderOrder = 6;
@@ -1859,11 +1953,12 @@ export class RoomScene {
     deskLampArm.rotation.z = -0.35;
     (this.currentParent ?? this.scene).add(deskLampArm);
     const deskShade = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.18, 24, 1, true), warmGlowMat);
+    this.circuitMeshes.main.push(deskShade);
     deskShade.position.set(1.12, 1.3, 2.86);
     deskShade.rotation.z = 0.5;
     deskShade.castShadow = true;
     (this.currentParent ?? this.scene).add(deskShade);
-    const deskGlow = new THREE.Sprite(this.deskGlowMat);
+    const deskGlow = new THREE.Sprite(this.circuitGlowMats.main);
     deskGlow.scale.set(1.35, 1.35, 1);
     deskGlow.position.set(1.12, 1.28, 2.82);
     deskGlow.renderOrder = 6;
@@ -1991,14 +2086,46 @@ export class RoomScene {
     arcBase.position.set(3.28, 0.025, -1.28);
     this.scene.add(arcBase);
     const arcShade = new THREE.Mesh(new THREE.SphereGeometry(0.24, 28, 20), warmGlowMat);
+    this.circuitMeshes.sofa.push(arcShade);
     arcShade.position.set(2.56, 1.92, -1.28);
     arcShade.castShadow = true;
     this.scene.add(arcShade);
-    const arcGlow = new THREE.Sprite(this.deskGlowMat);
+    const arcGlow = new THREE.Sprite(this.circuitGlowMats.sofa);
     arcGlow.scale.set(1.8, 1.8, 1);
     arcGlow.position.copy(arcShade.position);
     arcGlow.renderOrder = 6;
     this.scene.add(arcGlow);
+    // floor lamp standing in front of (south-west of) the sphere
+    // lamp, beside the sofa's north end: a tall drum-shade lamp on
+    // its own circuit, tappable like the sphere lamp. The shade
+    // gets its own material clone so this circuit's emissive switch
+    // never leaks into the other circuits' shared warmGlowMat.
+    this.contactShadow(2.2, -1.4, 0.3, 0.3, 0.24);
+    const floorLampGroup = new THREE.Group();
+    const floorLampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.17, 0.05, 24), metalMat);
+    floorLampBase.position.y = 0.025;
+    const floorLampPole = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 1.28, 12), metalMat);
+    floorLampPole.position.y = 0.69;
+    const floorLampShade = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.2, 0.24, 0.36, 28),
+      warmGlowMat.clone(),
+    );
+    this.circuitMeshes.floor.push(floorLampShade);
+    floorLampShade.position.y = 1.45;
+    const floorLampFinial = new THREE.Mesh(new THREE.SphereGeometry(0.035, 14, 10), metalMat);
+    floorLampFinial.position.y = 1.66;
+    const floorLampGlow = new THREE.Sprite(this.circuitGlowMats.floor);
+    floorLampGlow.scale.set(1.7, 1.7, 1);
+    floorLampGlow.position.y = 1.45;
+    floorLampGlow.renderOrder = 6;
+    for (const m of [floorLampBase, floorLampPole, floorLampShade, floorLampFinial]) {
+      m.castShadow = true;
+      floorLampGroup.add(m);
+      this.floorLampMeshes.push(m);
+    }
+    floorLampGroup.add(floorLampGlow);
+    floorLampGroup.position.set(2.2, 0, -1.4);
+    (this.currentParent ?? this.scene).add(floorLampGroup);
     (this.currentParent ?? this.scene).add(lampGroup);
     // small plant on the sill
     const sillPot = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.07, 0.14, 16), paleBlueMat);
@@ -2999,18 +3126,95 @@ export class RoomScene {
 
   private updateLamp(time: number) {
     const flicker = 1 + Math.sin(time * 13.7) * 0.018 + Math.sin(time * 5.3) * 0.022;
-    this.lampLight.intensity = this.lampOn ? (0.8 + this.dark * 3.0) * flicker : 0;
-    this.lampShadeMat.emissiveIntensity = this.lampOn ? 0.55 + this.dark * 1.45 : 0.02;
-    this.lampGlowMat.opacity = this.lampOn ? 0.24 + this.dark * 0.5 : 0;
-    this.deskGlowMat.opacity = 0.18 + this.dark * 0.38;
+    const { bed, sofa, floor, main } = this.lampLevels;
+    // sofa circuit: the tappable sphere lamp (shade + point light)
+    // and the arc lamp over the sofa
+    this.lampLight.intensity = (0.8 + this.dark * 3.0) * flicker * sofa;
+    this.lampShadeMat.emissiveIntensity =
+      0.02 + (0.55 + this.dark * 1.45 - 0.02) * sofa;
+    this.lampGlowMat.opacity = (0.24 + this.dark * 0.5) * sofa;
+    // bed circuit: mushroom lamp by the bed + west sconce
+    this.bedLight.intensity = (0.5 + this.dark * 2.2) * flicker * bed;
+    // floor circuit: the drum-shade floor lamp by the sofa
+    this.floorLight.intensity = (0.65 + this.dark * 2.6) * flicker * floor;
+    // main circuit: pendant and the decorative warm lamps
+    this.mainLight.intensity = (0.7 + this.dark * 2.6) * flicker * main;
+    for (const circuit of ["bed", "sofa", "floor", "main"] as const) {
+      const level = this.lampLevels[circuit];
+      this.circuitGlowMats[circuit].opacity =
+        (0.18 + this.dark * 0.38) * level;
+      for (const mesh of this.circuitMeshes[circuit]) {
+        const mats = Array.isArray(mesh.material)
+          ? mesh.material
+          : [mesh.material];
+        for (const m of mats) {
+          if (m instanceof THREE.MeshStandardMaterial) {
+            m.emissiveIntensity = 0.02 + (0.75 + this.dark * 0.9 - 0.02) * level;
+          }
+        }
+      }
+    }
+  }
+
+  /** Ease lamp levels toward their targets (called per frame). */
+  private easeLampLevels(frameDt: number) {
+    for (const circuit of ["bed", "sofa", "floor", "main"] as const) {
+      const target = this.lights[circuit] ? 1 : 0;
+      const current = this.lampLevels[circuit];
+      if (current === target) continue;
+      // lambda 6: ~63% in 170ms, ~95% in 500ms — a lamp fade,
+      // not a one-frame flip; reduced motion snaps instead
+      const next = this.reduced
+        ? target
+        : damp(current, target, 6, frameDt);
+      this.lampLevels[circuit] =
+        Math.abs(next - target) < 0.001 ? target : next;
+    }
+  }
+
+  /**
+   * Hold adaptive-quality tier changes while a window is open
+   * or a light job runs (App drives this imperatively).
+   */
+  setQualityHold(held: boolean) {
+    this.qualityHeld = held;
+    this.slowTime = 0;
+    if (!held) {
+      // Releasing the hold (light job finished / window closed)
+      // must not let a tier step land right at that moment:
+      // the buffer realloc flash then reads as the whole
+      // screen reloading after the operation. Require a fresh
+      // sustained slow stretch well after the release.
+      this.qualityHoldUntil = Math.max(
+        this.qualityHoldUntil,
+        performance.now() + 4000,
+      );
+    }
+  }
+
+  /** Switch the room's four light circuits (light window / sync). */
+  setLights(lights: RoomLights) {
+    if (
+      this.lights.bed === lights.bed &&
+      this.lights.sofa === lights.sofa &&
+      this.lights.floor === lights.floor &&
+      this.lights.main === lights.main
+    ) {
+      return;
+    }
+    this.lights = { ...lights };
+    // only the target moves here; frame() eases the levels.
+    // Hold quality changes through the fade as well.
+    this.qualityHoldUntil = performance.now() + 900;
+    this.slowTime = 0;
+    this.renderOnce();
   }
 
   toggleLamp(): boolean {
-    this.lampOn = !this.lampOn;
-    this.updateLamp(this.elapsed);
-    if (this.lampOn) this.burstAt(new THREE.Vector3(2.38, 1.0, -1.95), 0xffd9a0, 12, 0.7);
-    this.renderOnce();
-    return this.lampOn;
+    const on = !this.lights.sofa;
+    this.setLights({ ...this.lights, sofa: on });
+    if (on) this.burstAt(new THREE.Vector3(2.38, 1.0, -1.95), 0xffd9a0, 12, 0.7);
+    return on;
   }
 
   poke() {
@@ -3102,7 +3306,7 @@ export class RoomScene {
     this.raycaster.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
     const hits = this.raycaster
       .intersectObjects(
-        [...this.charMeshes, ...this.lampMeshes, ...this.plantMeshes, ...this.pickMeshes],
+        [...this.charMeshes, ...this.lampMeshes, ...this.floorLampMeshes, ...this.plantMeshes, ...this.pickMeshes],
         false,
       )
       .filter((h) => this.pickableVisible(h.object));
@@ -3117,6 +3321,7 @@ export class RoomScene {
     const firstIsSpecial =
       first !== undefined &&
       (this.lampMeshes.includes(first.object) ||
+        this.floorLampMeshes.includes(first.object) ||
         this.plantMeshes.includes(first.object) ||
         this.seatTagOf(first.object) !== null);
     if (
@@ -3128,7 +3333,8 @@ export class RoomScene {
     }
     if (first) {
       if (this.charMeshes.includes(first.object)) return { kind: "character" };
-      if (this.lampMeshes.includes(first.object)) return { kind: "lamp" };
+      if (this.lampMeshes.includes(first.object)) return { kind: "lamp", circuit: "sofa" };
+      if (this.floorLampMeshes.includes(first.object)) return { kind: "lamp", circuit: "floor" };
       if (this.plantMeshes.includes(first.object)) return { kind: "plant" };
       const tag = this.seatTagOf(first.object);
       if (tag) {
@@ -3161,7 +3367,7 @@ export class RoomScene {
       return { kind: "room" };
     }
     const lp = new THREE.Vector3(2.38, 0.95, -1.95).project(this.camera);
-    if (Math.hypot(lp.x - ndcX, (lp.y - ndcY) * 1.2) < 0.2) return { kind: "lamp" };
+    if (Math.hypot(lp.x - ndcX, (lp.y - ndcY) * 1.2) < 0.2) return { kind: "lamp", circuit: "sofa" };
     // missed every mesh (foreground deck / plinth edge): a floor-plane
     // point inside the room footprint still counts as a walk target;
     // sky/window taps land far beyond the north wall and do not
@@ -3491,11 +3697,21 @@ export class RoomScene {
 
   // ---------- loop: fixed-step physics + interpolated render ----------
   start() {
-    if (this.running) return;
+    if (this.running || this.contextLost) return;
     this.running = true;
     this.lastT = performance.now();
     const loop = (t: number) => {
       if (!this.running) return;
+      // Cap rendering at ~60fps: on 120Hz displays rAF otherwise
+      // renders this full-screen scene twice as often as it can
+      // be seen, doubling GPU/memory pressure for no visible
+      // gain — the kind of sustained load that gets a webview
+      // reloaded under memory pressure. Physics interpolation
+      // already handles the variable frame dt.
+      if (t - this.lastT < 15) {
+        this.raf = requestAnimationFrame(loop);
+        return;
+      }
       // clamp long frames (tab switch, GC) so physics never lurches
       const rawDt = (t - this.lastT) / 1000;
       const frameDt = clamp(rawDt, 0, 0.1);
@@ -3519,12 +3735,12 @@ export class RoomScene {
   }
 
   private syncRunning() {
-    if (this.visible && !document.hidden) this.start();
+    if (this.visible && !document.hidden && !this.contextLost) this.start();
     else this.stop();
   }
 
   renderOnce() {
-    if (!this.running) {
+    if (!this.running && !this.contextLost) {
       this.frame(FIXED_DT);
       this.renderer.render(this.scene, this.camera);
     }
@@ -3534,6 +3750,14 @@ export class RoomScene {
     this.charDisposed = true;
     this.stop();
     document.removeEventListener("visibilitychange", this.onVis);
+    this.renderer.domElement.removeEventListener(
+      "webglcontextlost",
+      this.onContextLost,
+    );
+    this.renderer.domElement.removeEventListener(
+      "webglcontextrestored",
+      this.onContextRestored,
+    );
     this.resizeObs?.disconnect();
     this.interObs?.disconnect();
     this.scene.traverse((obj) => {
@@ -3556,6 +3780,23 @@ export class RoomScene {
   private resize() {
     const w = this.container.clientWidth || 360;
     const h = this.container.clientHeight || 450;
+    // ResizeObserver also fires for sub-pixel / no-op changes;
+    // re-applying the same size reallocates and clears the
+    // drawing buffer, flickering the whole room like a reload
+    // and churning GPU memory. Only a real size or pixel-ratio
+    // change (adaptive quality, rotation, context restore)
+    // re-applies.
+    const pixelRatio = this.renderer.getPixelRatio();
+    if (
+      w === this.appliedW &&
+      h === this.appliedH &&
+      pixelRatio === this.appliedPixelRatio
+    ) {
+      return;
+    }
+    this.appliedW = w;
+    this.appliedH = h;
+    this.appliedPixelRatio = pixelRatio;
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     // Framing is interpolated by the room area's aspect. The camera is
@@ -3742,7 +3983,14 @@ export class RoomScene {
         }
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
         for (const m of mats) {
-          if (m === this.deskGlowMat || m === this.lampGlowMat || m === this.rainGlassMat) continue;
+          if (
+            m === this.lampGlowMat ||
+            m === this.circuitGlowMats.bed ||
+            m === this.circuitGlowMats.sofa ||
+            m === this.circuitGlowMats.floor ||
+            m === this.circuitGlowMats.main ||
+            m === this.rainGlassMat
+          ) continue;
           const base = (m.userData.baseOpacity as number | undefined) ??
             (m.userData.baseOpacity = m.opacity);
           const wasTransparent = m.transparent;
@@ -3756,21 +4004,42 @@ export class RoomScene {
   }
 
   /**
-   * Adaptive quality: if frames stay slow (software WebGL, low-end GPU),
-   * step down pixel ratio, then shadow resolution, then shadows, so the
-   * room stays smooth and capturable instead of freezing at ~1fps.
-   * Contact-shadow discs keep grounding when cast shadows go.
+   * Adaptive quality: if frames stay slow for a long stretch
+   * (low-end GPU under load), step the pixel ratio down a
+   * little, then the shadow resolution, so the room stays
+   * smooth instead of freezing. Deliberately conservative: each
+   * step is a visible whole-room change (the drawing buffer is
+   * reallocated / shadows redraw), so a brief slow patch — model
+   * loading, a voice chunk arriving, a window opening — must
+   * never trigger one, and shadows are never switched off
+   * mid-session (that recompiles every material: a freeze and
+   * flash). Software WebGL still starts fully stepped down
+   * (tier 3 in the constructor), where capturability matters
+   * more than the switch being seen.
    */
   private adaptQuality(rawDt: number) {
-    if (this.qualityTier >= 3 || rawDt <= 0 || rawDt > 2) return;
-    if (rawDt > 0.045) this.slowTime += rawDt;
+    if (this.qualityTier >= 2 || rawDt <= 0 || rawDt > 2) return;
+    // never step the tier while a window is open, a light job
+    // runs, or a lamp fade is settling: the buffer realloc /
+    // shadow redraw would flicker the whole room exactly when
+    // the user is looking at the change they just made. The
+    // slow-frame evidence is discarded, so a step after the
+    // hold needs a fresh sustained slow stretch.
+    if (this.qualityHeld || performance.now() < this.qualityHoldUntil) {
+      this.slowTime = 0;
+      return;
+    }
+    if (rawDt > 0.05) this.slowTime += rawDt;
     else this.slowTime = Math.max(0, this.slowTime - rawDt * 2);
-    if (this.slowTime < 2.2) return;
+    if (this.slowTime < 5) return;
     this.slowTime = 0;
     this.qualityTier++;
     this.applyFurVisibility();
     if (this.qualityTier === 1) {
-      this.renderer.setPixelRatio(1);
+      // one gentle step (1.25 → 1.1), never an increase
+      this.renderer.setPixelRatio(
+        Math.min(this.renderer.getPixelRatio(), 1.1),
+      );
       this.resize();
     } else if (this.qualityTier === 2) {
       this.sun.shadow.mapSize.set(512, 512);
@@ -3778,14 +4047,6 @@ export class RoomScene {
         this.sun.shadow.map.dispose();
         this.sun.shadow.map = null;
       }
-    } else {
-      this.renderer.shadowMap.enabled = false;
-      this.scene.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-          for (const m of mats) m.needsUpdate = true;
-        }
-      });
     }
   }
 
@@ -3885,6 +4146,7 @@ export class RoomScene {
       if (cloud.position.x > 8) cloud.position.x = -8;
     }
     (this.seaMat.uniforms.time as { value: number }).value = t;
+    this.easeLampLevels(frameDt);
     this.updateLamp(t);
 
     if (this.weather === "thunder") {

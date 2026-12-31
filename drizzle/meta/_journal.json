@@ -8,6 +8,111 @@
       "when": 1798526181695,
       "tag": "0001_initial",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1798630612320,
+      "tag": "0002_add_talk_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798631385387,
+      "tag": "0003_add_talk_awaiting_approval",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "6",
+      "when": 1798632434701,
+      "tag": "0004_add_lights_and_homekit_links",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1798633510037,
+      "tag": "0005_add_floor_lamp_circuit",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798637648893,
+      "tag": "0006_add_talk_voice_chunks",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798668804215,
+      "tag": "0007_add_talk_voice_playback_started",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798670087574,
+      "tag": "0008_add_talk_timings",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798675191026,
+      "tag": "0009_add_accessory_ids_and_talk_stage_timings",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1798677240248,
+      "tag": "0010_add_talk_voice_fail_reason",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798678588152,
+      "tag": "0011_add_light_request_auto_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1798682161707,
+      "tag": "0012_add_voice_worker_queue",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1798686789464,
+      "tag": "0013_add_talk_light_choice",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1798688895844,
+      "tag": "0014_one_circuit_many_lights",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1798690525087,
+      "tag": "0015_add_talk_awaiting_approval_light_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1798691736469,
+      "tag": "0016_add_voice_cache_class",
+      "breakpoints": true
     }
   ]
 }

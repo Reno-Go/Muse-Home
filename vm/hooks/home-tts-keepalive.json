@@ -1,0 +1,13 @@
+{
+  "delivery": {
+    "surface": "main"
+  },
+  "enabled": true,
+  "id": "home-tts-keepalive",
+  "poll_interval_secs": 300,
+  "presentation_locale": "ja-JP",
+  "prompt": "ホーム音声用VM側TTS常駐サービスの常駐維持が3回連続で失敗しました。~/workspace/scripts/home-tts.sh --warmup と、ラッパーの設定（HOME_TTS_PORT / HOME_TTS_URL / HOME_TTS_START_CMD 等）と常駐サービスのログ（既定 ~/workspace/tools/home-tts-runtime/serve.log）を確認し、復旧できる場合は復旧して、結果を報告してください。モデルや音声ファイルをgitに入れないでください。",
+  "script_path": "~/hooks/scripts/home-tts-keepalive.sh",
+  "script_timeout_secs": 120,
+  "version": 1
+}

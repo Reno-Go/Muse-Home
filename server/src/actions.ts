@@ -1,13 +1,151 @@
 // Full-screen 3D room + talk input. The room, weather, and
 // clock are client-side. Server actions:
-//  - talkToCharacter: Muse's AI (ctx.inference) answers as the
-//    character (CHARACTER_NAME in config.ts; prompts in prompts.ts) in the
-//    room's speech bubble. For the owner, each input/reply pair is
-//    saved to chat_messages and the last few saved turns are the
-//    context, so the conversation continues across visits; other
-//    viewers' talk is answered but never saved.
+//  - talkToCharacter: plain chat is answered directly by
+//    inference (ctx.inference.complete) inside the action.
+//    Voice-on replies are generated first, at reply-save time,
+//    by the privileged TTS call (ctx.executePrivileged,
+//    server/src/privileged.ts): its main leg is HTTP over a
+//    Unix socket to a resident daemon the user runs on the VM,
+//    so the socket request itself is the daemon's instant
+//    detection — it accepts (claim), generates the whole
+//    reply in one call, and returns the audio on the same
+//    socket (complete), with no agent spawn and no polling
+//    hook in between. That ordering is deliberate: measured,
+//    the agent round trip (a polling hook waking an agent,
+//    claim -> generate -> complete callbacks) was the main
+//    wait, while one warm daemon generation is about a
+//    second. Only when the privileged TTS fails or is
+//    unreachable does the reply fall back to the older
+//    authenticated voice-request queue (when
+//    VOICE_WORKER_TOKEN_SHA256 is configured in the
+//    gitignored real config): the same save enqueues the
+//    request, and a VM-side supervisor can later wake an
+//    agent to claimVoiceRequest -> generate ->
+//    completeVoiceRequest / failVoiceRequest as insurance.
+//    Scripts have no official route to call space actions
+//    directly, so this queue stays authenticated (SHA-256
+//    token hash in real config only, constant-time compare,
+//    per-claim id) — an unauthenticated claim endpoint would
+//    hand reply text to, and accept audio from, anyone who
+//    can call the action, so there is deliberately no
+//    unauthenticated route. With no worker hash configured
+//    the worker actions all refuse, and a privileged-TTS
+//    failure falls back to the device voice. Why
+//    inference-direct: the measured bottleneck was the
+//    background-agent round trip (spawn + judgement + tool
+//    calls + callbacks, tens of seconds), while one warm TTS
+//    generation measured ~1.8s, so
+//    tool-free chat skips the agent entirely. Chat light
+//    on/off requests split into two deterministic routes
+//    before that judgement (see parseChatLightRequest): a
+//    uniquely named target runs the fast route (room flip +
+//    the light button's minimal steps job + short reply, no
+//    inference or agent conversation), and an ambiguous
+//    target waits in the DB for the user's pick in a choice
+//    window instead of anyone guessing which real light to
+//    switch. Only the remaining tool requests — other
+//    HomeKit operation, memory, web, connected services,
+//    device commands — go to the owner's background agent
+//    (ctx.agent.spawnTask). The routing
+//    judgement is one structured inference call, deliberately
+//    conservative (ambiguous = agent), backed by a keyword guard
+//    for plain operation requests; if inference fails or cannot
+//    judge, the request falls to the agent route, and if that
+//    cannot start either, the request is marked failed (the
+//    client words an honest failure line) — a reply is never
+//    saved twice and never claims an operation happened when it
+//    did not. Owner only throughout: non-owners (including
+//    shared copies) cannot start inference, the agent, or the
+//    privileged TTS. Before an operation that may raise a
+//    permission card in the main chat, the agent reports it via
+//    reportTalkAwaitingApproval *before* the operation (while
+//    the card waits the agent is blocked inside it and cannot
+//    report) and clears the report as soon as the operation
+//    returns, so the guidance never lingers in the
+//    already-approved state. The room shows its "check the
+//    main chat" window only once the report (timestamped on
+//    the server, awaitingApprovalAt) is older than its grace
+//    period by the server clock — 5 seconds for a talk
+//    operation in general, 15 seconds for a manual light job
+//    and for a HomeKit light operation inside a talk
+//    (reported with lightOperation=true; measured rationale
+//    at LIGHT_APPROVAL_GRACE_MS in client/src/App.tsx); the
+//    background automatic sync never shows the window at
+//    all, since a check the user did not start must not pop
+//    a modal over the room on launch — so an operation that
+//    needed no approval, or was approved and ran, and
+//    cleared within the grace period never shows it;
+//    reopening the page measures from the stored report
+//    time, never restarting the grace. No hook or SDK API
+//    reports the card's approval to the space (see README),
+//    so report-before + clear-after + grace is the closest
+//    approximation. With no
+//    usable TTS (privileged TTS failed and the insurance
+//    queue absent/failed/timed out) the reply is saved alone
+//    and the client falls back to the device voice; voice
+//    off warms up, enqueues, and generates nothing, and
+//    fixed lines stay silent as before. The VM-side voice
+//    cache has two classes, decided here from the reply's
+//    route (never from text matching): the deterministic
+//    chat-light fast/choice replies (a finite set of fixed
+//    phrases) are "pinned" — cached without limit, never
+//    evicted — and ordinary inference/agent replies are
+//    "transient" — bounded to the newest 200 by default in
+//    the wrapper, so ordinary traffic can never push a fixed
+//    phrase out. The class travels with the privileged TTS
+//    call and the insurance claim, and the reported
+//    hit/miss/bypass is stored per reply and shown in the
+//    timings readout, so a pinned hit is never averaged
+//    into generation time. The reply text is
+//    hidden until playback actually starts — bubble and chat
+//    history alike ("…" only): getChatHistory masks the
+//    not-yet-heard reply (so the words cannot be read in the
+//    history before they are heard; the history differs from
+//    the bubble only in that it persists, which is exactly why
+//    it needs the same mask), and the client reports the start
+//    (markTalkVoiceStarted), which unmasks it. Each stage is
+//    timed from measured stamps only (send, inference
+//    start/done or agent spawned/reply-decided, privileged
+//    TTS start/done on the daemon route or voice request
+//    saved / worker claim / audio write-back on the
+//    insurance queue, reply save, playback start; unmeasured
+//    = null) and
+//    returned as `timings`, so a slow reply can be split into
+//    inference/agent, TTS, save round-trip, and client parts.
 //  - getChatHistory: the saved talk history for the translucent
 //    history window (owner only; others get available=false).
+//  - lights: the room's four circuits (bed / sofa / floor / main) from
+//    the right-side light button. Their on/off state and the
+//    "real link" toggle are saved (light_settings). In settings,
+//    each circuit links several HomeKit lights by name+room,
+//    while each HomeKit light belongs to at most one circuit
+//    (light_links — see schema.ts for why and for how
+//    pre-restriction rows are migrated), picked from the
+//    discovered list (homekit_accessories, filled by the agent
+//    via discoverAccessories → saveDiscoveredAccessories).
+//    accessory_id is stored in this owner-only DB only (never in
+//    client responses, the UI, logs, README, or git) so light
+//    jobs can hand the agent saved ids and skip the list/name
+//    resolution round trip, operating the linked lights in
+//    one steps call; rows without an id fall back to
+//    name+room. With real link on, toggling a circuit spawns
+//    the agent to set all its linked lights together
+//    (setRoomLight → saveLightResult), with the
+//    awaiting-approval guidance at the 15-second light grace. A chat light switch
+//    reflects into the room circuits on every route — fast,
+//    choice, and background agent (saveAgentReply lightResults)
+//    — because turning the real light off by chat while the
+//    room lamp stayed on left the two disagreeing; only a
+//    confirmed success flips the room, never a failure.
+//    Owner only throughout: non-owners get
+//    available=false and their toggles stay local to the room
+//    view. The client reads lights through three split queries
+//    — config (settings / links / accessories), room (circuit
+//    on/off), job (running job + approval report + last result)
+//    — so a running job polls only the small job payload and no
+//    intermediate state invalidates the whole window; only
+//    final results invalidate the parts they changed. getLights
+//    remains as the combined read for compatibility.
 //  - task status (beside the clock, right-aligned): what is running
 //    in the main chat / sub chats. There is no API for that, so the
 //    user's own agent (ctx.agent.spawnTask) checks and writes the
@@ -27,14 +165,25 @@ import {
   type ActionsModule,
   type Ctx,
 } from "@hatch/space-sdk";
-import { desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, ne } from "drizzle-orm";
 import * as schema from "./schema";
-import { CHARACTER_NAME, SPACE_SLUG, USER_NAME } from "./config";
 import {
-  buildTalkPrompt,
-  characterSystemPrompt,
+  CHARACTER_NAME,
+  SPACE_SLUG,
+  USER_NAME,
+  VOICE_WORKER_TOKEN_SHA256,
+} from "./config";
+import { contracts } from "@space/privileged";
+import {
+  agentTalkPrompt,
+  directTalkPrompt,
+  lightDiscoverPrompt,
+  lightSetAllPrompt,
+  lightSetPrompt,
+  lightSyncPrompt,
   taskStatusCheckPrompt,
   type Lang,
+  type LightCircuit,
   type TalkTurn,
 } from "./prompts";
 
@@ -45,8 +194,12 @@ function normaliseRole(role: string): "user" | "character" {
   return role === "user" ? "user" : "character";
 }
 
-// Task status is the owner's own work information: only the owner
-// (or the owner's agent acting as delegate) may read or refresh it.
+// Talk (which starts the owner's agent, with its tools and memory)
+// and task status (the owner's own work information) are owner-only:
+// only the owner (or the owner's agent acting as delegate) may use
+// them. A callback with no viewer at all is the spawned task itself
+// and is authenticated by its nonce instead (see saveAgentReply /
+// saveTaskStatus).
 function isOwnerViewer(ctx: Ctx): boolean {
   const v = ctx.viewer;
   if (!v) return false;
@@ -54,6 +207,54 @@ function isOwnerViewer(ctx: Ctx): boolean {
   if (v.source === "local" && v.delegate === "agent" && !v.onBehalfOf)
     return true;
   return false;
+}
+
+// Event-driven talk updates: whenever server state the page
+// is waiting on changes (reply saved, voice ready/failed,
+// approval report started/cleared, a timeout flip), invalidate
+// only that request's ["talkReply", requestId] query. The
+// client keeps an active observer on exactly that key, so the
+// invalidation refetches just the talk reply at once instead
+// of the page polling getTalkReply every few hundred
+// milliseconds (which added up to a poll interval of
+// detection delay plus a steady stream of no-change reads).
+// A low-frequency insurance refetch on the same query covers
+// a missed event; nothing here invalidates the whole query
+// client, so partial updates stay partial (chatHistory is
+// invalidated separately, only where it already was).
+function invalidateTalkReply(ctx: Ctx, requestId: number): void {
+  ctx.invalidateQueries({ queryKey: ["talkReply", requestId] });
+}
+
+// One operation, one invalidation event. Each
+// ctx.invalidateQueries call crosses the host bridge as its
+// own message, and the client refetches (and re-renders the
+// subscribing leaves) per message — so a completion that
+// invalidated two keys in two calls landed as two successive
+// refetch/render waves a beat apart, which over the animated
+// room and the frosted windows read as the whole screen
+// switching/reloading after every light operation. There is
+// no page reload anywhere in this space (no location.reload;
+// the room canvas, buttons, and windows are memoised leaves
+// that never remount on a status change); the reload feel was
+// these stacked waves plus the lamp/quality effects already
+// held elsewhere. The SDK accepts a batch ({ queryKeys }), so
+// every same-moment multi-key invalidation goes through here
+// as a single event: the affected leaves refetch together and
+// paint once. Invalidations that are deliberately separated
+// in time (the room flip before voice generation on the chat
+// routes, the user message at send) stay separate — those are
+// distinct partial updates, not one completion.
+function invalidateKeys(
+  ctx: Ctx,
+  queryKeys: readonly (readonly (string | number)[])[],
+): void {
+  ctx.invalidateQueries({ queryKeys });
+}
+
+/** Reply-state change + history refresh, as one event. */
+function invalidateTalkReplyAndHistory(ctx: Ctx, requestId: number): void {
+  invalidateKeys(ctx, [["talkReply", requestId], ["chatHistory"]]);
 }
 
 const TASK_CHECK_MIN_INTERVAL_MS = 5 * 60 * 1000;
@@ -76,6 +277,8 @@ const MESSAGES: Record<
     checking: string;
     timeout: string;
     ownerOnly: string;
+    talkBusy: string;
+    talkOwnerOnly: string;
   }
 > = {
   ja: {
@@ -85,6 +288,8 @@ const MESSAGES: Record<
     checking: "確認中…",
     timeout: "前回の確認が時間内に終わらなかったよ",
     ownerOnly: "この操作は所有者だけが実行できます",
+    talkBusy: "今考えてるから、ちょっと待っててね",
+    talkOwnerOnly: "ごめんね、ここでは所有者さんとだけお話できるんだ",
   },
   en: {
     checkingNow: "I'm checking right now",
@@ -93,6 +298,8 @@ const MESSAGES: Record<
     checking: "Checking…",
     timeout: "The last check didn't finish in time",
     ownerOnly: "Only the owner can do this",
+    talkBusy: "I'm still thinking, give me a moment",
+    talkOwnerOnly: "Sorry, I can only talk with my owner here",
   },
 };
 
@@ -142,90 +349,3506 @@ const taskStatusOut = z.object({
   updatedAt: z.string().nullable(),
 });
 
-const replySchema = z.object({
-  reply: z.string().min(1).max(200),
+// How long a talk reply may take before it counts as failed. An
+// agent that checks HomeKit state, operates a light, and re-checks
+// needs minutes, not seconds; the client polls for the same span.
+const TALK_TIMEOUT_MS = 5 * 60 * 1000;
+// Once the agent reports an operation that may be waiting on a
+// permission card in the main chat, the user needs time to notice
+// and approve, so the reply deadline stretches well past the
+// usual 5 minutes. The extension is kept even after the report
+// clears (awaitingApprovalAt stays set): approval may have taken
+// most of the wait, and the final reply still needs its time.
+const TALK_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000;
+
+type TalkRequestRow = typeof schema.talkRequests.$inferSelect;
+
+function isTalkTimedOut(row: TalkRequestRow): boolean {
+  // Awaiting the light-choice pick: the deadline is the
+  // choice expiry, not the reply timeout — the user may take
+  // a while to choose, and past the expiry the stored choice
+  // is dead (choosing then must not operate anything).
+  if (row.lightChoiceTargetOn !== null && row.lightChoiceExpiresAt) {
+    return Date.now() > row.lightChoiceExpiresAt.getTime();
+  }
+  const deadline = row.awaitingApprovalAt
+    ? Math.max(
+        row.createdAt.getTime() + TALK_TIMEOUT_MS,
+        row.awaitingApprovalAt.getTime() + TALK_APPROVAL_TIMEOUT_MS,
+      )
+    : row.createdAt.getTime() + TALK_TIMEOUT_MS;
+  return Date.now() > deadline;
+}
+
+// The still-pending talk request, if any. One at a time: a second
+// send while the agent is working would race the first reply and
+// the shared history, so talkToCharacter answers "busy" instead.
+// A request pending past the timeout is marked failed here, which
+// also unblocks the next send; a late saveAgentReply is still
+// accepted (see there) so an operation result is never lost.
+async function loadPendingTalk(
+  ctx: Ctx,
+): Promise<TalkRequestRow | null> {
+  const db = ctx.db<typeof schema>();
+  // Sweep first: every timed-out pending row fails (not just
+  // the latest — an older stuck row must never resurface as
+  // "pending" once a newer one finishes), and any approval
+  // flag left standing on a finished row is cleared, so a
+  // stale report can never pop the guidance window up while
+  // nothing is running.
+  const pendingRows = await db
+    .select()
+    .from(schema.talkRequests)
+    .where(eq(schema.talkRequests.state, "pending"))
+    .orderBy(desc(schema.talkRequests.id));
+  let current: TalkRequestRow | null = null;
+  for (const row of pendingRows) {
+    if (isTalkTimedOut(row)) {
+      await db
+        .update(schema.talkRequests)
+        .set({
+          state: "failed",
+          awaitingApproval: false,
+          // an expired light choice is cleared with the
+          // failure, so a late pick can never operate
+          lightChoiceTargetOn: null,
+          lightChoiceExpiresAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.talkRequests.id, row.id));
+      invalidateTalkReply(ctx, row.id);
+    } else if (current === null) {
+      current = row;
+    }
+  }
+  const cleared = await db
+    .update(schema.talkRequests)
+    .set({ awaitingApproval: false })
+    .where(
+      and(
+        ne(schema.talkRequests.state, "pending"),
+        eq(schema.talkRequests.awaitingApproval, true),
+      ),
+    )
+    .returning({ id: schema.talkRequests.id });
+  for (const row of cleared) invalidateTalkReply(ctx, row.id);
+  return current;
+}
+
+// ---------- talk voice (resident daemon, insurance queue) ----------
+
+// A reply is at most ~300 characters; the whole reply's audio is
+// generated in one TTS call at save time by the privileged TTS
+// (main leg: the VM-side resident daemon over its Unix socket)
+// and stored as one chunk (seq=0, total=1). Only when that
+// fails does the authenticated insurance queue take over (the
+// worker generates and writes back the same one chunk). The caps bound what a callback can store: 12MB covers a
+// full reply even as raw WAV. The chunk caps only bound the
+// legacy chunk callback kept for compatibility.
+const VOICE_MAX_AUDIO_BYTES = 12 * 1024 * 1024;
+const VOICE_MAX_CHUNKS = 8;
+const VOICE_MAX_CHUNK_BYTES = 6 * 1024 * 1024;
+// Legacy path only: if a reply was saved without its audio (an
+// older agent) and no chunk lands within this span, the voice
+// counts as failed and the client falls back to the device voice
+// instead of speaking a stale reply late.
+const VOICE_TIMEOUT_MS = 90 * 1000;
+// Insurance-queue timing (only reached when the daemon route
+// already failed). The deadline bounds the whole wait from
+// enqueue to audio write-back: a supervisor noticing the
+// leftover request, waking the worker agent, and one
+// whole-reply TTS generation (cold start included) is tens of
+// seconds on a good run and can approach a couple of minutes,
+// so it is longer than the old in-space 90s — but it is a hard
+// cap, so the
+// bubble can never sit on "…" forever: past it the voice fails
+// as worker-timeout and the client reads the reply with the
+// device voice. A claim lease is shorter than the deadline so a
+// worker that dies mid-generation frees the request for a
+// re-claim while time remains; attempts are capped so repeated
+// deaths end as worker-failed instead of looping.
+const VOICE_WORKER_DEADLINE_MS = 180 * 1000;
+const VOICE_WORKER_CLAIM_LEASE_MS = 120 * 1000;
+const VOICE_WORKER_MAX_ATTEMPTS = 3;
+// How long a not-yet-heard reply stays masked as "…" in the chat
+// history (the same freshness window getPendingTalk offers for
+// voice resume). After it, the reply is plain history again even
+// if playback never started on any device.
+const VOICE_MASK_MS = 15 * 60 * 1000;
+
+const VOICE_CONTENT_TYPES = {
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/mpeg": "mp3",
+  "audio/ogg": "ogg",
+  "audio/mp4": "m4a",
+} as const;
+type VoiceContentType = keyof typeof VOICE_CONTENT_TYPES;
+
+// Magic-byte check so only real audio of the declared kind is
+// stored (the callback is nonce-authenticated, but a wrong file
+// must not become a blob the client tries to play).
+function looksLikeAudio(
+  bytes: Uint8Array,
+  contentType: VoiceContentType,
+): boolean {
+  const ascii = (from: number, to: number) =>
+    String.fromCharCode(...bytes.slice(from, to));
+  if (bytes.length < 12) return false;
+  switch (contentType) {
+    case "audio/wav":
+    case "audio/x-wav":
+      return ascii(0, 4) === "RIFF" && ascii(8, 12) === "WAVE";
+    case "audio/mpeg":
+      // ID3 tag, or an MPEG audio frame sync
+      return (
+        ascii(0, 3) === "ID3" ||
+        (bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xe0) === 0xe0)
+      );
+    case "audio/ogg":
+      return ascii(0, 4) === "OggS";
+    case "audio/mp4":
+      return ascii(4, 8) === "ftyp";
+  }
+}
+
+function decodeBase64(raw: string): Uint8Array | null {
+  try {
+    const binary = atob(raw.replace(/\s+/g, ""));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+// Authenticate an agent voice callback (same pattern as
+// saveAgentReply). Returns the talk request, or null on mismatch.
+async function loadTalkCallback(
+  ctx: Ctx,
+  requestId: number,
+  nonce: string,
+): Promise<TalkRequestRow | null> {
+  if (ctx.viewer && !isOwnerViewer(ctx)) {
+    throw new Error("この操作は所有者とそのエージェントだけが実行できます");
+  }
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.talkRequests)
+    .where(eq(schema.talkRequests.id, requestId));
+  const row = rows[0];
+  if (!row || row.nonce !== nonce) return null;
+  return row;
+}
+
+// Generated audio is short-lived: when a new talk starts, the
+// previous requests' chunks and blobs are deleted so they never
+// accumulate in storage.
+async function pruneOldVoiceChunks(
+  ctx: Ctx,
+  keepRequestId: number,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const old = await db
+    .select()
+    .from(schema.talkVoiceChunks)
+    .where(ne(schema.talkVoiceChunks.requestId, keepRequestId));
+  for (const chunk of old) {
+    await ctx.blobs.delete(chunk.blobKey).catch(() => undefined);
+  }
+  if (old.length > 0) {
+    await db
+      .delete(schema.talkVoiceChunks)
+      .where(ne(schema.talkVoiceChunks.requestId, keepRequestId));
+  }
+}
+
+// ---------- voice worker authentication + queue expiry ----------
+
+// The worker is configured only when the gitignored real config
+// holds a well-formed SHA-256 hex digest. The sample config
+// ships it empty, so a fresh install (or a shared copy, which
+// never carries the real config) has the worker actions fully
+// disabled and uses the privileged-TTS / device-voice fallback.
+function isVoiceWorkerConfigured(): boolean {
+  return /^[0-9a-f]{64}$/.test(VOICE_WORKER_TOKEN_SHA256);
+}
+
+// Constant-time comparison of two equal-length hex digests, so
+// the hash check does not leak how much of a guessed digest
+// matched through timing.
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+// Authenticate a voice-worker call by its token: only the
+// token's SHA-256 hash is stored (real config), the token
+// itself is never stored, logged, or echoed. Missing token,
+// wrong token, and unconfigured worker all refuse identically.
+async function isVoiceWorkerTokenValid(
+  token: string | undefined,
+): Promise<boolean> {
+  if (!isVoiceWorkerConfigured() || !token) return false;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(token),
+  );
+  const hex = [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return constantTimeEqual(hex, VOICE_WORKER_TOKEN_SHA256);
+}
+
+// Join a new failure stage code onto one already recorded
+// (the daemon route's codes, kept while the insurance queue
+// was still trying), so a final failure shows both legs
+// instead of only the last one. Short codes only — never
+// reply text, paths, or command output.
+function joinVoiceFailReason(
+  prior: string | null,
+  next: string,
+): string {
+  if (!prior) return next;
+  return prior.split("+").includes(next) ? prior : `${prior}+${next}`;
+}
+
+// Fail a queued voice request whose wait is over: past the
+// deadline (worker-timeout — nobody came, or generation ran
+// long), or out of attempts with the last claim lease expired
+// (worker-failed — workers kept dying). Returns the row as it
+// stands after any flip, so callers read the fresh state and
+// fail reason for the timings / device-voice fallback. Only
+// rows that actually entered the queue are touched; the update
+// is conditional on still being pending so a write-back racing
+// the expiry is never overwritten.
+async function expireVoiceRequestIfNeeded(
+  ctx: Ctx,
+  row: TalkRequestRow,
+): Promise<TalkRequestRow> {
+  if (
+    row.voiceState !== "pending" ||
+    !row.voiceRequestedAt ||
+    !row.voiceDeadlineAt
+  ) {
+    return row;
+  }
+  const now = new Date();
+  const reason =
+    now.getTime() > row.voiceDeadlineAt.getTime()
+      ? "worker-timeout"
+      : row.voiceAttempts >= VOICE_WORKER_MAX_ATTEMPTS &&
+          row.voiceClaimExpiresAt !== null &&
+          now.getTime() > row.voiceClaimExpiresAt.getTime()
+        ? "worker-failed"
+        : null;
+  if (!reason) return row;
+  const db = ctx.db<typeof schema>();
+  const updated = await db
+    .update(schema.talkRequests)
+    .set({
+      voiceState: "failed",
+      voiceFailReason: joinVoiceFailReason(row.voiceFailReason, reason),
+      voiceUpdatedAt: now,
+    })
+    .where(
+      and(
+        eq(schema.talkRequests.id, row.id),
+        eq(schema.talkRequests.voiceState, "pending"),
+      ),
+    )
+    .returning();
+  if (updated[0]) {
+    invalidateTalkReplyAndHistory(ctx, row.id);
+  }
+  return updated[0] ?? row;
+}
+
+// Sweep every queued request through the expiry check (used
+// before claiming, so an expired request is never handed out
+// and never blocks the queue behind it).
+async function sweepExpiredVoiceRequests(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const queued = await db
+    .select()
+    .from(schema.talkRequests)
+    .where(
+      and(
+        eq(schema.talkRequests.voiceState, "pending"),
+        isNotNull(schema.talkRequests.voiceRequestedAt),
+      ),
+    );
+  for (const row of queued) {
+    await expireVoiceRequestIfNeeded(ctx, row);
+  }
+}
+
+// ---------- lights (bed / sofa / floor / main + HomeKit real link) ----------
+
+const CIRCUITS = ["bed", "sofa", "floor", "main"] as const;
+const circuitSchema = z.enum(CIRCUITS);
+
+// Same timing shape as talk: an agent operating HomeKit needs
+// minutes, and a permission card in the main chat stretches the
+// deadline so the user has time to approve.
+const LIGHT_TIMEOUT_MS = 5 * 60 * 1000;
+const LIGHT_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000;
+// Discovery and sync are agent jobs too; keep them from being
+// spammed (the sync interval itself is user-configurable).
+const LIGHT_DISCOVER_MIN_INTERVAL_MS = 60 * 1000;
+const LIGHT_SYNC_MIN_INTERVAL_MS = 60 * 1000;
+
+type LightSettingsRow = typeof schema.lightSettings.$inferSelect;
+type LightRequestRow = typeof schema.lightRequests.$inferSelect;
+
+async function loadLightSettings(
+  ctx: Ctx,
+): Promise<LightSettingsRow> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.lightSettings)
+    .where(eq(schema.lightSettings.id, 1));
+  if (rows[0]) return rows[0];
+  const inserted = await db
+    .insert(schema.lightSettings)
+    .values({ id: 1 })
+    .returning();
+  return inserted[0] as LightSettingsRow;
+}
+
+// The light_settings column update that sets one circuit on/off.
+function circuitUpdate(
+  circuit: LightCircuit,
+  on: boolean,
+): Partial<LightSettingsRow> {
+  return circuit === "bed"
+    ? { bedOn: on }
+    : circuit === "sofa"
+      ? { sofaOn: on }
+      : circuit === "floor"
+        ? { floorOn: on }
+        : { mainOn: on };
+}
+
+function isLightTimedOut(row: LightRequestRow): boolean {
+  // A background automatic sync gets no approval extension (and
+  // no guidance window — see schema.ts): if it is stuck behind
+  // a permission card the user never asked about, it clears at
+  // the plain deadline instead of blocking manual jobs for the
+  // whole approval window. A late result is still accepted.
+  const deadline =
+    row.awaitingApprovalAt && !row.auto
+    ? Math.max(
+        row.createdAt.getTime() + LIGHT_TIMEOUT_MS,
+        row.awaitingApprovalAt.getTime() + LIGHT_APPROVAL_TIMEOUT_MS,
+      )
+    : row.createdAt.getTime() + LIGHT_TIMEOUT_MS;
+  return Date.now() > deadline;
+}
+
+// The still-pending light job, if any. One at a time: discovery,
+// a circuit set, and a sync would race each other's view of the
+// real lights. A job pending past the timeout is marked failed
+// here, which also unblocks the next one; a late callback is
+// still accepted so a result is never lost.
+async function loadPendingLight(
+  ctx: Ctx,
+): Promise<LightRequestRow | null> {
+  const db = ctx.db<typeof schema>();
+  // Same sweep as loadPendingTalk: fail every timed-out
+  // pending job and clear approval flags left on finished
+  // jobs, so no stale report guides while nothing runs.
+  const pendingRows = await db
+    .select()
+    .from(schema.lightRequests)
+    .where(eq(schema.lightRequests.state, "pending"))
+    .orderBy(desc(schema.lightRequests.id));
+  let current: LightRequestRow | null = null;
+  for (const row of pendingRows) {
+    if (isLightTimedOut(row)) {
+      const failedAt = new Date();
+      await db
+        .update(schema.lightRequests)
+        .set({
+          state: "failed",
+          awaitingApproval: false,
+          finishedAt: failedAt,
+          updatedAt: failedAt,
+        })
+        .where(eq(schema.lightRequests.id, row.id));
+      // close the talk-side HomeKit span as failed, measured
+      await stampTalkLightJobDone(ctx, row.id, false, failedAt);
+    } else if (current === null) {
+      current = row;
+    }
+  }
+  await db
+    .update(schema.lightRequests)
+    .set({ awaitingApproval: false })
+    .where(
+      and(
+        ne(schema.lightRequests.state, "pending"),
+        eq(schema.lightRequests.awaitingApproval, true),
+      ),
+    );
+  return current;
+}
+
+// Authenticate an agent light callback: the spawned task runs
+// without a viewer, a present non-owner viewer is rejected, and
+// the nonce must match the request either way (same pattern as
+// saveAgentReply). Returns the row, or null on mismatch.
+async function loadLightCallback(
+  ctx: Ctx,
+  requestId: number,
+  nonce: string,
+): Promise<LightRequestRow | null> {
+  if (ctx.viewer && !isOwnerViewer(ctx)) {
+    throw new Error("この操作は所有者とそのエージェントだけが実行できます");
+  }
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.lightRequests)
+    .where(eq(schema.lightRequests.id, requestId));
+  const row = rows[0];
+  if (!row || row.nonce !== nonce) return null;
+  return row;
+}
+
+// Spawn one agent light job and record it as pending. The caller
+// builds the instruction from the nonce/requestId it is handed.
+async function spawnLightJob(
+  ctx: Ctx,
+  job: {
+    kind: "discover" | "set" | "sync";
+    circuit: LightCircuit | null;
+    targetOn: boolean | null;
+    // background automatic sync only (see schema.ts)
+    auto?: boolean;
+    expectsAction: string;
+    prompt: (nonce: string, requestId: number) => string;
+  },
+): Promise<{ requestId: number; started: boolean }> {
+  const db = ctx.db<typeof schema>();
+  const nonce = crypto.randomUUID();
+  const inserted = await db
+    .insert(schema.lightRequests)
+    .values({
+      nonce,
+      kind: job.kind,
+      circuit: job.circuit,
+      targetOn: job.targetOn,
+      auto: job.auto ?? false,
+      state: "pending",
+    })
+    .returning({ id: schema.lightRequests.id });
+  const requestId = inserted[0]?.id as number;
+  const spawned = await ctx.agent.spawnTask(job.prompt(nonce, requestId), {
+    expectsAction: job.expectsAction,
+    dedupeKey: `${SPACE_SLUG}-light-${nonce}`,
+  });
+  // No query invalidation for this intermediate state: the
+  // caller returns the requestId and the client seeds its small
+  // job query from the mutation result, then polls only that.
+  // Invalidating here (and again on every approval report) is
+  // what made one toggle look like several full reloads.
+  if (!spawned.ok) {
+    const failedAt = new Date();
+    await db
+      .update(schema.lightRequests)
+      .set({
+        state: "failed",
+        awaitingApproval: false,
+        finishedAt: failedAt,
+        updatedAt: failedAt,
+      })
+      .where(eq(schema.lightRequests.id, requestId));
+    return { requestId, started: false };
+  }
+  return { requestId, started: true };
+}
+
+// A real-light job's result landed: stamp its completion
+// back onto the talk that started it (chat fast/choice
+// route), so that talk's timings close the HomeKit span at
+// the measured finish instead of at the earlier reply save,
+// and invalidate only that talk's reply query so the
+// readout updates in place (partial update, no reload).
+// Jobs started from the light button have no talk row and
+// simply match nothing here.
+async function stampTalkLightJobDone(
+  ctx: Ctx,
+  jobId: number,
+  ok: boolean | null,
+  at: Date,
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const talks = await db
+    .select({ id: schema.talkRequests.id })
+    .from(schema.talkRequests)
+    .where(eq(schema.talkRequests.lightJobId, jobId));
+  for (const talk of talks) {
+    await db
+      .update(schema.talkRequests)
+      .set({ lightJobDoneAt: at, lightJobOk: ok })
+      .where(eq(schema.talkRequests.id, talk.id));
+    invalidateTalkReply(ctx, talk.id);
+  }
+}
+
+// Round-trip timings for one talk request, split so a slow reply
+// can be attributed instead of guessed at — and split per
+// route, because each route's slow part is a different one:
+// inference direct (send → inference → TTS → save → playback),
+// chat light fast (send → room flip + real-light job start →
+// reply save, with the HomeKit job completing after the
+// reply), chat light choice (send → choice shown → pick →
+// save, the pick wait kept separate from processing), and
+// background agent (send → spawn → agent-measured deciding →
+// TTS → save → playback). The route name rides along so the
+// readout says whose spans these are; without it a fast-route
+// reply (no inference, no agent) read as a row of "—" and a
+// choice wait read as a slow save. Every value is a measured
+// stamp or a span between two of them; anything unmeasured
+// stays null, never estimated. Derived spans are computed
+// here from the stored timestamps; a span whose end has not
+// happened yet is null.
+// Two-class voice cache. The class is decided from the
+// reply's route alone — never by matching reply text, which
+// would pin an ordinary reply that happens to repeat a stock
+// phrase and miss a fixed phrase whose wording changed:
+//   pinned    the deterministic chat-light fast/choice
+//             replies (incl. the choice cancel line): a
+//             finite set of fixed phrases, cached on the VM
+//             without limit and never evicted.
+//   transient ordinary inference/agent replies: bounded
+//             cache (newest 200 by default in the wrapper),
+//             so ordinary traffic cannot push fixed phrases
+//             out — the two classes live in separate
+//             directories on the VM side.
+// Fixed lines that never get voice generation (greetings,
+// idle/interaction lines in client/src/lines.ts) are not
+// part of either class; they stay bubble-only as before.
+type VoiceCacheClass = "pinned" | "transient";
+type VoiceCacheStatus =
+  | "pinned-hit"
+  | "pinned-miss"
+  | "transient-hit"
+  | "transient-miss"
+  | "bypass";
+type TalkRoute = "inference" | "chat-light-fast" | "chat-light-choice" | "agent";
+function voiceCacheClassForRoute(
+  route: TalkRoute | null | undefined,
+): VoiceCacheClass | null {
+  if (!route) return null;
+  return route === "chat-light-fast" || route === "chat-light-choice"
+    ? "pinned"
+    : "transient";
+}
+
+const talkTimingsOut = z.object({
+  // which route handled the talk (null only on pre-route rows
+  // whose stamps do not identify one)
+  route: z
+    .enum(["inference", "chat-light-fast", "chat-light-choice", "agent"])
+    .nullable(),
+  voiceRequested: z.boolean(),
+  sentAt: z.string(),
+  spawnedAt: z.string().nullable(),
+  // direct-inference route stamps (null on the agent route)
+  inferenceStartedAt: z.string().nullable(),
+  inferenceDoneAt: z.string().nullable(),
+  inferenceMs: z.number().nullable(),
+  // the privileged TTS call's stamps (daemon route, and the
+  // failed daemon attempt before an insurance enqueue; null
+  // when voice was off or TTS never ran)
+  ttsStartedAt: z.string().nullable(),
+  ttsDoneAt: z.string().nullable(),
+  // insurance-queue stamps: voice request enqueued (only after
+  // the daemon route failed), first claim, audio write-back;
+  // null when the daemon route produced the audio itself
+  voiceRequestedAt: z.string().nullable(),
+  voiceClaimedAt: z.string().nullable(),
+  voiceCompletedAt: z.string().nullable(),
+  // worker wait (enqueue → first claim) and worker generation
+  // (claim → write-back, TTS + return trip together)
+  workerWaitMs: z.number().nullable(),
+  workerGenerateMs: z.number().nullable(),
+  replySavedAt: z.string().nullable(),
+  voiceStartedAt: z.string().nullable(),
+  agentMs: z.number().nullable(),
+  ttsMs: z.number().nullable(),
+  sendToSpawnMs: z.number().nullable(),
+  sendToSaveMs: z.number().nullable(),
+  saveToPlaybackMs: z.number().nullable(),
+  // voice settled (audio saved, or failure recorded) →
+  // playback actually starting: the client detection +
+  // audio-load span, so event-driven detection delay can be
+  // told apart from generation time
+  voiceReadyToPlaybackMs: z.number().nullable(),
+  sendToPlaybackMs: z.number().nullable(),
+  // whole round trip as the user experienced it: send →
+  // playback start with voice on, send → reply save with
+  // voice off (nothing to play, the saved reply is the end);
+  // null while that end has not happened
+  totalMs: z.number().nullable(),
+  // choice route: send → choice shown, the pick wait itself,
+  // pick → reply save (null off that route / before each end)
+  sendToChoiceMs: z.number().nullable(),
+  choiceWaitMs: z.number().nullable(),
+  choiceToSaveMs: z.number().nullable(),
+  // fast/choice real-light job: send → job start, job start →
+  // result save; lightJobPending while it runs (its span is
+  // null until it lands — never closed early), lightJobOk
+  // once known. All null/false when no job was started.
+  sendToLightJobMs: z.number().nullable(),
+  lightJobMs: z.number().nullable(),
+  lightJobPending: z.boolean(),
+  lightJobOk: z.boolean().nullable(),
+  // stage code when generated audio failed (diagnostic readout);
+  // null when audio was saved or voice was off
+  voiceFailReason: z.string().nullable(),
+  // two-class voice cache: which class this reply belongs to
+  // (pinned = fixed/deterministic phrase, unlimited cache;
+  // transient = ordinary reply, bounded cache) and what the
+  // cache did (hit/miss per class, or bypass when no cache
+  // sat on the producing leg). Status null = unmeasured
+  // (old daemon, supplied audio, unreported insurance) —
+  // never inferred from the TTS span. Class null only when
+  // voice was off or the route is unknown on an old row.
+  voiceCacheClass: z.enum(["pinned", "transient"]).nullable(),
+  voiceCacheStatus: z
+    .enum([
+      "pinned-hit",
+      "pinned-miss",
+      "transient-hit",
+      "transient-miss",
+      "bypass",
+    ])
+    .nullable(),
 });
+
+function talkTimings(
+  row: TalkRequestRow,
+): z.infer<typeof talkTimingsOut> {
+  const sent = row.createdAt.getTime();
+  // rows saved before reply_saved_at existed fall back to the
+  // last update once done, so old replies still show a span
+  const saved =
+    row.replySavedAt?.getTime() ??
+    (row.state === "done" ? (row.updatedAt?.getTime() ?? null) : null);
+  const started = row.voiceStartedAt?.getTime() ?? null;
+  const span = (from: number, to: number | null) =>
+    to === null ? null : Math.max(0, to - from);
+  const inferenceMs =
+    row.inferenceStartedAt && row.inferenceDoneAt
+      ? Math.max(
+          0,
+          row.inferenceDoneAt.getTime() - row.inferenceStartedAt.getTime(),
+        )
+      : null;
+  // TTS duration: the privileged-call stamps when present (the
+  // daemon route, including a failed attempt before an
+  // insurance enqueue), else the agent-measured value from
+  // older rows.
+  const ttsMs =
+    row.ttsStartedAt && row.ttsDoneAt
+      ? Math.max(0, row.ttsDoneAt.getTime() - row.ttsStartedAt.getTime())
+      : row.ttsMs;
+  // Rows saved before the route column: derive from the
+  // stamps they carry (spawned = agent, inference stamps
+  // without a spawn = direct, a stored choice = choice);
+  // anything else stays null rather than guessed.
+  const route =
+    row.route ??
+    (row.spawnedAt
+      ? ("agent" as const)
+      : row.lightChoiceShownAt || row.lightChoicePickedAt
+        ? ("chat-light-choice" as const)
+        : row.inferenceStartedAt
+          ? ("inference" as const)
+          : null);
+  return {
+    route,
+    voiceRequested: row.voiceRequested,
+    sentAt: row.createdAt.toISOString(),
+    spawnedAt: row.spawnedAt ? row.spawnedAt.toISOString() : null,
+    inferenceStartedAt: row.inferenceStartedAt
+      ? row.inferenceStartedAt.toISOString()
+      : null,
+    inferenceDoneAt: row.inferenceDoneAt
+      ? row.inferenceDoneAt.toISOString()
+      : null,
+    inferenceMs,
+    ttsStartedAt: row.ttsStartedAt ? row.ttsStartedAt.toISOString() : null,
+    ttsDoneAt: row.ttsDoneAt ? row.ttsDoneAt.toISOString() : null,
+    voiceRequestedAt: row.voiceRequestedAt
+      ? row.voiceRequestedAt.toISOString()
+      : null,
+    voiceClaimedAt: row.voiceClaimedAt
+      ? row.voiceClaimedAt.toISOString()
+      : null,
+    voiceCompletedAt: row.voiceCompletedAt
+      ? row.voiceCompletedAt.toISOString()
+      : null,
+    // Daemon route: there was no queue to wait in — the
+    // socket request was accepted as it was made — so the
+    // worker wait is definitionally 0 (not an estimate of a
+    // hidden span) and the generation time is the TTS span
+    // above. Insurance route: enqueue → first claim, measured.
+    workerWaitMs:
+      row.voiceRequestedAt && row.voiceClaimedAt
+        ? Math.max(
+            0,
+            row.voiceClaimedAt.getTime() - row.voiceRequestedAt.getTime(),
+          )
+        : row.ttsStartedAt && row.voiceState === "ready"
+          ? 0
+          : null,
+    workerGenerateMs:
+      row.voiceClaimedAt && row.voiceCompletedAt
+        ? Math.max(
+            0,
+            row.voiceCompletedAt.getTime() - row.voiceClaimedAt.getTime(),
+          )
+        : null,
+    replySavedAt: saved === null ? null : new Date(saved).toISOString(),
+    voiceStartedAt: row.voiceStartedAt
+      ? row.voiceStartedAt.toISOString()
+      : null,
+    agentMs: row.agentMs,
+    ttsMs,
+    sendToSpawnMs: span(sent, row.spawnedAt?.getTime() ?? null),
+    sendToSaveMs: span(sent, saved),
+    saveToPlaybackMs:
+      saved === null ? null : span(saved, started),
+    voiceReadyToPlaybackMs: (() => {
+      const settled =
+        row.voiceCompletedAt?.getTime() ??
+        (row.voiceState === "failed"
+          ? (row.voiceUpdatedAt?.getTime() ?? null)
+          : null);
+      return settled === null ? null : span(settled, started);
+    })(),
+    sendToPlaybackMs: span(sent, started),
+    totalMs: row.voiceRequested
+      ? span(sent, started)
+      : span(sent, saved),
+    sendToChoiceMs: span(sent, row.lightChoiceShownAt?.getTime() ?? null),
+    choiceWaitMs:
+      row.lightChoiceShownAt && row.lightChoicePickedAt
+        ? Math.max(
+            0,
+            row.lightChoicePickedAt.getTime() -
+              row.lightChoiceShownAt.getTime(),
+          )
+        : null,
+    choiceToSaveMs:
+      row.lightChoicePickedAt && saved !== null
+        ? Math.max(0, saved - row.lightChoicePickedAt.getTime())
+        : null,
+    sendToLightJobMs: span(sent, row.lightJobStartedAt?.getTime() ?? null),
+    lightJobMs:
+      row.lightJobStartedAt && row.lightJobDoneAt
+        ? Math.max(
+            0,
+            row.lightJobDoneAt.getTime() - row.lightJobStartedAt.getTime(),
+          )
+        : null,
+    lightJobPending:
+      row.lightJobStartedAt !== null && row.lightJobDoneAt === null,
+    lightJobOk: row.lightJobOk,
+    // While the insurance queue is still trying, the recorded
+    // daemon failure codes are not a final failure and are not
+    // shown as one; they surface (joined with the queue's own
+    // code) only once the voice has actually failed.
+    voiceFailReason:
+      row.voiceState === "failed" ? (row.voiceFailReason ?? null) : null,
+    // Stored class wins; on rows saved before the column the
+    // class follows deterministically from the (stored or
+    // stamp-derived) route, so old fast/choice replies still
+    // read as pinned. Status is only ever the reported one.
+    voiceCacheClass:
+      row.voiceCacheClass ??
+      (row.voiceRequested ? voiceCacheClassForRoute(route) : null),
+    voiceCacheStatus: row.voiceCacheStatus ?? null,
+  };
+}
+
+// Voice for a reply (only when the toggle was on at send time):
+// state none/pending/ready/failed, the audio total once known
+// (1 on the normal one-shot path), and the saved audio rows in
+// playback order. The client keeps the bubble on "…" until the
+// audio starts playing; on "failed" it reads the reply (or, for
+// legacy chunk rows, the unplayed part) with the device voice.
+const talkVoiceOut = z.object({
+  state: z.enum(["none", "pending", "ready", "failed"]),
+  total: z.number().nullable(),
+  chunks: z.array(
+    z.object({
+      seq: z.number(),
+      text: z.string(),
+      url: z.string(),
+    }),
+  ),
+});
+
+const talkReplyOut = z.object({
+  state: z.enum(["pending", "done", "failed", "none"]),
+  reply: z.string().nullable(),
+  // true from the agent's pre-operation approval report until
+  // the operation returns and the agent clears it (or the
+  // final reply / failure arrives); the client shows the
+  // guidance window only once the report is several seconds
+  // old, and closes it the moment the report clears
+  awaitingApproval: z.boolean(),
+  // when the report was first made, and the server's clock at
+  // read time: the client measures the grace period as
+  // serverNow − awaitingApprovalAt, so reopening the page (or a
+  // slow first poll) never restarts the grace period
+  awaitingApprovalAt: z.string().nullable(),
+  // the standing report is for a HomeKit light operation
+  // inside this talk: the client uses the 15-second light
+  // grace instead of the plain 5 seconds (see
+  // LIGHT_APPROVAL_GRACE_MS in client/src/App.tsx)
+  awaitingApprovalLight: z.boolean(),
+  serverNow: z.string(),
+  voice: talkVoiceOut,
+  timings: talkTimingsOut.nullable(),
+  // Ambiguous chat light request awaiting the user's pick:
+  // on/off is known, the target circuit is not, so the page
+  // shows the choice window (all / bed / sofa / floor / main
+  // / cancel) instead of anyone guessing. Null otherwise.
+  // Carried here and in getPendingTalk so reopening the page
+  // resumes the window from stored state.
+  lightChoice: z
+    .object({
+      targetOn: z.boolean(),
+      expiresAt: z.string(),
+    })
+    .nullable(),
+});
+
+// The stored light choice as the client sees it, only while
+// the request is still pending and unexpired.
+function lightChoiceOf(
+  row: TalkRequestRow,
+): { targetOn: boolean; expiresAt: string } | null {
+  if (
+    row.state !== "pending" ||
+    row.lightChoiceTargetOn === null ||
+    !row.lightChoiceExpiresAt ||
+    Date.now() > row.lightChoiceExpiresAt.getTime()
+  ) {
+    return null;
+  }
+  return {
+    targetOn: row.lightChoiceTargetOn,
+    expiresAt: row.lightChoiceExpiresAt.toISOString(),
+  };
+}
+
+const NO_VOICE = { state: "none" as const, total: null, chunks: [] };
+
+// Voice snapshot for one talk request: state/total plus the saved
+// audio rows (blob URLs) in playback order — one row for the
+// whole reply on the normal path. Shared by getTalkReply
+// (polling) and getPendingTalk (resuming a reply's voice after
+// the page was reloaded before it could be heard). Query
+// invalidation is deliberately targeted: invalidating the whole
+// query client on every agent callback made every open client
+// refetch lights/task status for data that had not changed.
+async function loadVoiceSnapshot(
+  ctx: Ctx,
+  row: TalkRequestRow,
+  state: TalkRequestRow["voiceState"],
+) {
+  if (state === "none") return NO_VOICE;
+  const db = ctx.db<typeof schema>();
+  const chunkRows = await db
+    .select()
+    .from(schema.talkVoiceChunks)
+    .where(eq(schema.talkVoiceChunks.requestId, row.id))
+    .orderBy(asc(schema.talkVoiceChunks.seq));
+  return {
+    state,
+    total: row.voiceTotal,
+    chunks: await Promise.all(
+      chunkRows.map(async (chunk) => ({
+        seq: chunk.seq,
+        text: chunk.text,
+        url: await ctx.blobs.getUrl(chunk.blobKey),
+      })),
+    ),
+  };
+}
+
+// Approval-report timing for the client: when the agent's one
+// pre-operation report was first made, plus the server's clock
+// now. The grace period before the guidance window opens is
+// measured between these two server timestamps, never from
+// when a client happened to poll or reopen the page.
+// awaitingApprovalLight rides along so a light operation
+// inside a talk gets the 15-second light grace; it is only
+// true while that report actually stands.
+function approvalTiming(row: {
+  awaitingApproval: boolean;
+  awaitingApprovalAt: Date | null;
+  awaitingApprovalLight: boolean;
+}): {
+  awaitingApprovalAt: string | null;
+  awaitingApprovalLight: boolean;
+  serverNow: string;
+} {
+  return {
+    awaitingApprovalAt: row.awaitingApprovalAt
+      ? row.awaitingApprovalAt.toISOString()
+      : null,
+    awaitingApprovalLight: row.awaitingApproval && row.awaitingApprovalLight,
+    serverNow: new Date().toISOString(),
+  };
+}
+
+
+// ---------- split light reads (config / room / job) ----------
+// The client keeps three small queries instead of one combined
+// ["lights"] query: config changes only when settings/links/
+// accessories change, room only when a circuit flips, and the
+// job payload (the only one polled while an agent job runs) is
+// just the running job, its approval report, and the last
+// result. A toggle therefore never refetches the accessory
+// list, and a job poll never re-renders the whole window.
+const lightConfigOut = z.object({
+  available: z.boolean(),
+  realLink: z.boolean(),
+  syncIntervalMin: z.number(),
+  lastSyncAt: z.string().nullable(),
+  circuits: z.array(
+    z.object({
+      circuit: circuitSchema,
+      links: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          room: z.string().nullable(),
+        }),
+      ),
+    }),
+  ),
+  accessories: z.array(
+    z.object({
+      id: z.number(),
+      name: z.string(),
+      room: z.string().nullable(),
+      kind: z.string().nullable(),
+      isOn: z.boolean().nullable(),
+      reachable: z.boolean().nullable(),
+    }),
+  ),
+  accessoriesUpdatedAt: z.string().nullable(),
+});
+
+const lightRoomOut = z.object({
+  available: z.boolean(),
+  bed: z.boolean(),
+  sofa: z.boolean(),
+  floor: z.boolean(),
+  main: z.boolean(),
+});
+
+const lightJobOut = z.object({
+  available: z.boolean(),
+  serverNow: z.string(),
+  pending: z
+    .object({
+      requestId: z.number(),
+      kind: z.enum(["discover", "set", "sync"]),
+      circuit: circuitSchema.nullable(),
+      // background automatic sync: no approval guidance window
+      auto: z.boolean(),
+      awaitingApproval: z.boolean(),
+      awaitingApprovalAt: z.string().nullable(),
+      // job round-trip stamps for the diagnostic readout
+      // (start → approval report → command return); spans
+      // are computed in loadLightJob, null until measured
+      startedAt: z.string(),
+      approvalClearedAt: z.string().nullable(),
+      startToApprovalMs: z.number().nullable(),
+      approvalToClearMs: z.number().nullable(),
+    })
+    .nullable(),
+  lastResult: z
+    .object({
+      requestId: z.number(),
+      kind: z.enum(["discover", "set", "sync"]),
+      circuit: circuitSchema.nullable(),
+      // background automatic sync, told apart from a manual
+      // job in the timings readout
+      auto: z.boolean(),
+      ok: z.boolean().nullable(),
+      note: z.string().nullable(),
+      at: z.string().nullable(),
+      startedAt: z.string(),
+      approvalReportedAt: z.string().nullable(),
+      approvalClearedAt: z.string().nullable(),
+      finishedAt: z.string().nullable(),
+      startToApprovalMs: z.number().nullable(),
+      approvalToClearMs: z.number().nullable(),
+      startToFinishMs: z.number().nullable(),
+    })
+    .nullable(),
+});
+
+// Measured spans of one light job for the diagnostic
+// readout: start → approval report (agent round trip to
+// the HomeKit command), report → clear (the command
+// itself, including any permission-card wait), start →
+// result save (the whole button-route round trip). Null
+// wherever an end has not happened; never estimated.
+function lightJobSpans(row: LightRequestRow): {
+  startToApprovalMs: number | null;
+  approvalToClearMs: number | null;
+  startToFinishMs: number | null;
+} {
+  const start = row.createdAt.getTime();
+  const span = (from: number, to: Date | null) =>
+    to === null ? null : Math.max(0, to.getTime() - from);
+  return {
+    startToApprovalMs: span(start, row.awaitingApprovalAt),
+    approvalToClearMs:
+      row.awaitingApprovalAt && row.approvalClearedAt
+        ? Math.max(
+            0,
+            row.approvalClearedAt.getTime() -
+              row.awaitingApprovalAt.getTime(),
+          )
+        : null,
+    startToFinishMs: span(start, row.finishedAt),
+  };
+}
+
+async function loadLightConfig(
+  ctx: Ctx,
+): Promise<z.infer<typeof lightConfigOut>> {
+  if (!isOwnerViewer(ctx)) {
+    return {
+      available: false,
+      realLink: false,
+      syncIntervalMin: 5,
+      lastSyncAt: null,
+      circuits: CIRCUITS.map((circuit) => ({ circuit, links: [] })),
+      accessories: [],
+      accessoriesUpdatedAt: null,
+    };
+  }
+  const db = ctx.db<typeof schema>();
+  const settings = await loadLightSettings(ctx);
+  const links = await db.select().from(schema.lightLinks);
+  const accessories = await db
+    .select()
+    .from(schema.homekitAccessories)
+    .orderBy(schema.homekitAccessories.roomName, schema.homekitAccessories.name);
+  return {
+    available: true,
+    realLink: settings.realLink,
+    syncIntervalMin: settings.syncIntervalMin,
+    lastSyncAt: settings.lastSyncAt
+      ? settings.lastSyncAt.toISOString()
+      : null,
+    circuits: CIRCUITS.map((circuit) => ({
+      circuit,
+      links: links
+        .filter((l) => l.circuit === circuit)
+        .map((l) => ({ id: l.id, name: l.accessoryName, room: l.roomName })),
+    })),
+    accessories: accessories.map((a) => ({
+      id: a.id,
+      name: a.name,
+      room: a.roomName,
+      kind: a.kind,
+      isOn: a.isOn,
+      reachable: a.reachable,
+    })),
+    accessoriesUpdatedAt: accessories[0]
+      ? accessories[0].updatedAt.toISOString()
+      : null,
+  };
+}
+
+async function loadLightRoom(
+  ctx: Ctx,
+): Promise<z.infer<typeof lightRoomOut>> {
+  if (!isOwnerViewer(ctx)) {
+    return { available: false, bed: true, sofa: true, floor: true, main: true };
+  }
+  const settings = await loadLightSettings(ctx);
+  return {
+    available: true,
+    bed: settings.bedOn,
+    sofa: settings.sofaOn,
+    floor: settings.floorOn,
+    main: settings.mainOn,
+  };
+}
+
+async function loadLightJob(ctx: Ctx): Promise<z.infer<typeof lightJobOut>> {
+  const serverNow = new Date().toISOString();
+  if (!isOwnerViewer(ctx)) {
+    return { available: false, serverNow, pending: null, lastResult: null };
+  }
+  const db = ctx.db<typeof schema>();
+  const pending = await loadPendingLight(ctx);
+  const finished = await db
+    .select()
+    .from(schema.lightRequests)
+    .orderBy(desc(schema.lightRequests.id))
+    .limit(1);
+  const last = finished[0];
+  return {
+    available: true,
+    serverNow,
+    pending: pending
+      ? {
+          requestId: pending.id,
+          kind: pending.kind,
+          circuit: pending.circuit,
+          auto: pending.auto,
+          awaitingApproval: pending.awaitingApproval,
+          awaitingApprovalAt: pending.awaitingApprovalAt
+            ? pending.awaitingApprovalAt.toISOString()
+            : null,
+          startedAt: pending.createdAt.toISOString(),
+          approvalClearedAt: pending.approvalClearedAt
+            ? pending.approvalClearedAt.toISOString()
+            : null,
+          startToApprovalMs: lightJobSpans(pending).startToApprovalMs,
+          approvalToClearMs: lightJobSpans(pending).approvalToClearMs,
+        }
+      : null,
+    lastResult:
+      last && last.state !== "pending"
+        ? {
+            requestId: last.id,
+            kind: last.kind,
+            circuit: last.circuit,
+            auto: last.auto,
+            ok: last.ok,
+            note: last.note,
+            at: last.updatedAt ? last.updatedAt.toISOString() : null,
+            startedAt: last.createdAt.toISOString(),
+            approvalReportedAt: last.awaitingApprovalAt
+              ? last.awaitingApprovalAt.toISOString()
+              : null,
+            approvalClearedAt: last.approvalClearedAt
+              ? last.approvalClearedAt.toISOString()
+              : null,
+            finishedAt: last.finishedAt
+              ? last.finishedAt.toISOString()
+              : null,
+            ...lightJobSpans(last),
+          }
+        : null,
+  };
+}
+
+
+// ---------- direct inference + reply save / voice queue ----------
+
+// Plain operation requests that must never be answered by direct
+// inference claiming it acted: a deterministic guard in front of
+// the structured judgement, so even a misjudged inference call
+// cannot swallow "turn the light on". False positives only cost
+// the slower agent route; false negatives are what this prevents.
+const TOOL_REQUEST_HINT =
+  /(つけて|消して|オンにして|オフにして|調べて|検索して|覚えて|思い出して|ホームキット|homekit|turn (on|off)|switch (on|off)|search for|look up|remember that)/i;
+
+// One structured inference call both routes and (for plain chat)
+// answers. needsTools=true must come with reply=null (see
+// directTalkPrompt), so a routed request never also yields a
+// direct reply to save.
+const directTalkOut = z.object({
+  needsTools: z.boolean(),
+  reply: z.string().trim().min(1).max(300).nullable(),
+});
+
+interface ReplyAudio {
+  bytes: Uint8Array;
+  contentType: VoiceContentType;
+}
+
+// Main route: generate the whole reply's audio in one
+// privileged TTS call (server/src/privileged.ts; generic
+// contract, no product named), whose first leg is the
+// resident daemon over its Unix socket — the request itself
+// is the daemon's instant detection, so no agent spawn or
+// polling hook sits between the reply and its audio. Only
+// ever reached after the owner check in talkToCharacter, or
+// from the nonce-authenticated saveAgentReply callback for a
+// request the owner created — never for non-owners or shared
+// copies. Any failure (daemon unreachable, generation failed,
+// timeout, invalid audio) returns audio=null with the stage
+// code(s); the caller then enqueues the insurance queue (when
+// configured) or saves the reply alone for the device-voice
+// fallback. The stamps bracket the actual call, so ttsMs is
+// measured, never estimated. Generation runs server-side at
+// save time, so it completes whether or not the page stays
+// open; reopening resumes from the saved state instead of
+// generating again.
+async function generateReplyVoice(
+  ctx: Ctx,
+  args: { lang: Lang; replyText: string; cacheClass: VoiceCacheClass },
+): Promise<{
+  audio: ReplyAudio | null;
+  failReason: string | null;
+  // pinned/transient hit/miss or bypass as reported by the
+  // daemon/wrapper; null when unreported (old daemon) or the
+  // generation failed — never inferred from duration
+  cacheStatus: VoiceCacheStatus | null;
+  ttsStartedAt: Date;
+  ttsDoneAt: Date;
+}> {
+  const ttsStartedAt = new Date();
+  let audio: ReplyAudio | null = null;
+  let failReason: string | null = null;
+  let cacheStatus: VoiceCacheStatus | null = null;
+  try {
+    const result = await ctx.executePrivileged(
+      contracts.synthesizeHomeVoice,
+      {
+        lang: args.lang,
+        text: args.replyText,
+        cacheClass: args.cacheClass,
+      },
+    );
+    if (result.ok && result.audioBase64 && result.contentType) {
+      const bytes = decodeBase64(result.audioBase64);
+      if (
+        bytes &&
+        bytes.length >= 100 &&
+        bytes.length <= VOICE_MAX_AUDIO_BYTES &&
+        looksLikeAudio(bytes, result.contentType)
+      ) {
+        audio = { bytes, contentType: result.contentType };
+        cacheStatus = result.cacheStatus ?? null;
+      } else {
+        failReason = "invalid-audio";
+      }
+    } else {
+      // keep the stage code(s) (http-unreachable+no-command / …) so
+      // the diagnostic readout can tell a generation failure
+      // apart from a playback failure instead of guessing
+      failReason = result.detail ?? result.reason;
+    }
+  } catch {
+    audio = null;
+    failReason = "error";
+  }
+  return {
+    audio,
+    failReason,
+    cacheStatus: audio ? cacheStatus : null,
+    ttsStartedAt,
+    ttsDoneAt: new Date(),
+  };
+}
+
+// Save one talk reply exactly once. When voice was requested,
+// the privileged TTS (resident daemon over its socket) first
+// generates the whole reply here — one call, never chunked —
+// even when the insurance worker is configured: queueing
+// first would put the supervisor/agent round trip back in
+// front of every reply. Success saves reply + audio in this
+// one save (voice_state="ready"). Only a privileged-TTS
+// failure/unreachable enqueues the authenticated insurance
+// queue (voice_state="pending" with its deadline) for the
+// supervisor/agent path to claim and write back later, and
+// only when a worker is configured; otherwise the reply is
+// saved alone for the device-voice fallback. Usable audio
+// supplied by an older agent callback is stored as-is and
+// skips both. Insert the character
+// message, store any audio blob/chunk, and flip the request to
+// done in the same save. Shared by the direct-inference route
+// and saveAgentReply
+// so the two routes cannot drift or double-save: a request that
+// is already done is left untouched. A reply arriving after the
+// timeout marked the request failed is still saved, so the
+// result of something the agent did (e.g. switching a light) is
+// never lost; only its audio is dropped when a newer talk has
+// superseded it.
+async function saveTalkReplyOnce(
+  ctx: Ctx,
+  args: {
+    requestId: number;
+    replyText: string;
+    agentMs?: number | null;
+    ttsMs?: number | null;
+    inferenceStartedAt?: Date | null;
+    inferenceDoneAt?: Date | null;
+    // route that produced this reply, for the per-route
+    // timings readout; omitted keeps the stored route (the
+    // agent route stamps its own at spawn time)
+    route?: TalkRoute;
+    suppliedAudio?: ReplyAudio | null;
+    // resolves when the privileged-TTS warmup started at send
+    // time finished; awaited before generating so a daemon /
+    // resident-TTS cold start overlaps the reply instead of
+    // serialising after it
+    beforeVoice?: Promise<unknown> | null;
+  },
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.talkRequests)
+    .where(eq(schema.talkRequests.id, args.requestId));
+  const row = rows[0];
+  if (!row || row.state === "done") return false;
+  const replyText = args.replyText.trim().slice(0, 300);
+  let audio: ReplyAudio | null = args.suppliedAudio ?? null;
+  let ttsStartedAt: Date | null = null;
+  let ttsDoneAt: Date | null = null;
+  let voiceFailReason: string | null = null;
+  // Cache class from the route (fast/choice = pinned fixed
+  // phrase, inference/agent = transient ordinary reply).
+  // The agent route stamps its route at spawn time, so fall
+  // back to the stored route; a reply whose route is somehow
+  // unknown is transient — the bounded class is the safe
+  // default, never the unlimited one.
+  const voiceCacheClass: VoiceCacheClass =
+    voiceCacheClassForRoute(args.route ?? row.route) ?? "transient";
+  let voiceCacheStatus: VoiceCacheStatus | null = null;
+  // Daemon route first, always: generate here before any
+  // queueing (see the header comment for why the order
+  // matters). Supplied audio (older agent) skips generation —
+  // it is already here. Only a generation failure enqueues
+  // the insurance queue, and only when a worker is configured.
+  let enqueueVoice = false;
+  if (row.voiceRequested && !audio) {
+    if (args.beforeVoice) await args.beforeVoice.catch(() => undefined);
+    const generated = await generateReplyVoice(ctx, {
+      lang: row.lang,
+      replyText,
+      cacheClass: voiceCacheClass,
+    });
+    audio = generated.audio;
+    voiceFailReason = generated.failReason;
+    voiceCacheStatus = generated.cacheStatus;
+    ttsStartedAt = generated.ttsStartedAt;
+    ttsDoneAt = generated.ttsDoneAt;
+    enqueueVoice = !audio && isVoiceWorkerConfigured();
+  }
+  if (audio) {
+    // a newer send superseded this reply's audio
+    const latest = await db
+      .select({ id: schema.talkRequests.id })
+      .from(schema.talkRequests)
+      .orderBy(desc(schema.talkRequests.id))
+      .limit(1);
+    if (latest[0]?.id !== row.id) audio = null;
+  }
+  const now = new Date();
+  const inserted = await db
+    .insert(schema.chatMessages)
+    .values({ role: "character", text: replyText, createdAt: now })
+    .returning({ id: schema.chatMessages.id });
+  if (audio) {
+    const ext = VOICE_CONTENT_TYPES[audio.contentType];
+    const blobKey = `talk-voice/${row.id}/0.${ext}`;
+    await ctx.blobs.put(blobKey, audio.bytes, {
+      contentType: audio.contentType,
+    });
+    await db.insert(schema.talkVoiceChunks).values({
+      requestId: row.id,
+      seq: 0,
+      text: replyText,
+      blobKey,
+      contentType: audio.contentType,
+    });
+  }
+  await db
+    .update(schema.talkRequests)
+    .set({
+      state: "done",
+      replyMessageId: inserted[0]?.id ?? null,
+      // the result is back: the approval guidance window closes
+      awaitingApproval: false,
+      awaitingApprovalLight: false,
+      // a saved reply ends any light-choice wait with it
+      lightChoiceTargetOn: null,
+      lightChoiceExpiresAt: null,
+      voiceTotal: audio || enqueueVoice ? 1 : row.voiceTotal,
+      voiceState: !row.voiceRequested
+        ? ("none" as const)
+        : audio
+          ? ("ready" as const)
+          : enqueueVoice
+            ? ("pending" as const)
+            : ("failed" as const),
+      voiceUpdatedAt: row.voiceRequested ? now : row.voiceUpdatedAt,
+      // On enqueue the daemon failure codes are kept (not
+      // shown as a final failure while pending — see
+      // talkTimings) so an insurance failure can report both
+      // legs; success clears them.
+      voiceFailReason: audio ? null : voiceFailReason,
+      // two-class cache record: class always (when voice was
+      // requested) so the insurance claim can hand it on;
+      // status only as reported — on enqueue it stays null
+      // until the insurance complete reports its own, and
+      // supplied audio (older agent) stays unmeasured
+      voiceCacheClass: row.voiceRequested
+        ? voiceCacheClass
+        : row.voiceCacheClass,
+      voiceCacheStatus: audio
+        ? voiceCacheStatus
+        : row.voiceCacheStatus,
+      // the insurance queue entry, stamped with the reply save
+      // itself so the worker wait is measured from the moment
+      // the request became claimable; cleared claim state,
+      // fresh attempts. On the daemon route these stay null:
+      // there was no queue, and the TTS stamps carry the time.
+      voiceRequestedAt: enqueueVoice ? now : row.voiceRequestedAt,
+      voiceDeadlineAt: enqueueVoice
+        ? new Date(now.getTime() + VOICE_WORKER_DEADLINE_MS)
+        : row.voiceDeadlineAt,
+      voiceClaimedAt: enqueueVoice ? null : row.voiceClaimedAt,
+      voiceClaimExpiresAt: enqueueVoice ? null : row.voiceClaimExpiresAt,
+      voiceClaimId: enqueueVoice ? null : row.voiceClaimId,
+      voiceAttempts: enqueueVoice ? 0 : row.voiceAttempts,
+      voiceCompletedAt: audio ? now : row.voiceCompletedAt,
+      // measured stage stamps for the timings split; fields this
+      // route did not measure stay null (never estimated)
+      inferenceStartedAt:
+        args.inferenceStartedAt ?? row.inferenceStartedAt,
+      inferenceDoneAt: args.inferenceDoneAt ?? row.inferenceDoneAt,
+      ttsStartedAt: ttsStartedAt ?? row.ttsStartedAt,
+      ttsDoneAt: ttsDoneAt ?? row.ttsDoneAt,
+      replySavedAt: now,
+      route: args.route ?? row.route,
+      agentMs: args.agentMs ?? row.agentMs,
+      ttsMs: args.ttsMs ?? row.ttsMs,
+      updatedAt: now,
+    })
+    .where(eq(schema.talkRequests.id, row.id));
+  // The history may refresh now; getChatHistory still masks the
+  // reply as "…" until playback actually starts, so the words
+  // never surface before they are heard. Targeted
+  // invalidations only — this request's talkReply query (the
+  // event the waiting page refetches on) and the history — no
+  // whole-client refetch (partial updates).
+  invalidateTalkReplyAndHistory(ctx, row.id);
+  return true;
+}
+
+// ---------- chat light requests: fast route + choice route ----------
+//
+// Why two routes: a chat light request used to travel the
+// whole background-agent conversation route (spawn, judgement,
+// list/name resolution, operate, reply wording, callback),
+// and that round trip — not the HomeKit command itself — was
+// the measured bottleneck. Measured on the real setup: one
+// batched home.accessory.set steps call for 2 lights averaged
+// ~2.00s, while the same two lights as separate calls
+// averaged ~4.79s, and one accessory list fetch averaged
+// ~2.85s on its own. So when the message deterministically
+// names exactly one target circuit (or all) and on/off, the
+// fast route below skips inference and the agent's
+// conversational judgement entirely: flip the room circuit,
+// and when real link is on with linked lights, start the
+// same minimal light job the light button starts (saved
+// accessory ids, one steps call, name+room fallback only for
+// missing/stale ids — see prompts.ts), then save a short
+// reply that never claims the real lights finished before
+// they did. When on/off is clear but the target is not
+// ("電気つけて", several targets named), guessing which
+// light the user meant could switch the wrong real light, so
+// nobody guesses: the choice route stores the wait in the DB
+// and the page shows a pick window (all / bed / sofa / floor
+// / main / cancel); the pick then runs this same fast route.
+// Anything that is not clearly a simple light on/off (state
+// checks, scenes, dimming/colour, other devices, memory/web,
+// mixed on+off, unclear wording) returns null here and keeps
+// the existing inference/agent routing, so a reply never
+// claims an operation that did not happen.
+
+type ChatLightTarget = LightCircuit | "all";
+type ChatLightParse =
+  | { kind: "fast"; target: ChatLightTarget; on: boolean }
+  | { kind: "choice"; on: boolean }
+  | null;
+
+// How long a stored light choice stays pickable. Long enough
+// to close and reopen the page; past it the choice is dead
+// and must not operate anything.
+const LIGHT_CHOICE_TTL_MS = 10 * 60 * 1000;
+
+const CHAT_LIGHT_GUARD =
+  /(エアコン|テレビ|鍵|カーテン|音楽|シーン|暖房|冷房|除湿|加湿|空気清浄|扇風機|換気|お風呂|給湯|明るく|暗く|明るさ|調光|色を|色に|暖色|寒色|調べて|検索|覚えて|思い出|教えて|天気|ニュース|メール|予定|ついてる|ついてます|ついている|点いてる|消えてる|消えている|状態|つけないで|消さないで|つけない|消さない|air ?condition|television|\btv\b|lock|curtain|music|scene|heater|\bfan\b|dim|brighten|brightness|colou?r|warmer|cooler|search|look up|remember|weather|news|email|calendar|don't turn|do not turn|never turn|is the|are the|on or off)/i;
+
+function parseChatLightRequest(message: string): ChatLightParse {
+  const text = message.trim();
+  // A long message is almost never just "switch one light";
+  // let the agent route read it whole instead of acting on a
+  // fragment and silently dropping the rest.
+  if (text.length > 80 || CHAT_LIGHT_GUARD.test(text)) return null;
+  const on =
+    /(つけて|点けて|つけてもら|つけてくれ|つけてほしい|つけといて|点けといて|オンにして|オンにし|オンでお願い|点灯して|点灯お願い)/.test(
+      text,
+    ) ||
+    /(電気|ライト|照明|明かり|ランプ)を?入れて/.test(text) ||
+    /\b(turn|switch|put)\b[^.?!]*\bon\b/i.test(text) ||
+    /\blights? on\b/i.test(text);
+  const off =
+    /(消して|けして|消してもら|消してほしい|消しといて|オフにして|オフにし|オフでお願い|消灯して|消灯お願い)/.test(
+      text,
+    ) ||
+    /(電気|ライト|照明|明かり|ランプ)を?切って/.test(text) ||
+    /\b(turn|switch|put)\b[^.?!]*\boff\b/i.test(text) ||
+    /\blights? off\b/i.test(text);
+  // No clear on/off, or both ("bed on, sofa off" — the choice
+  // window cannot express that either): not this route.
+  if (on === off) return null;
+  const targets = new Set<LightCircuit>();
+  if (
+    /(ベッドライト|ベッドサイド|ベッドの(電気|ライト|照明|ランプ|明かり|灯り)|bedside|bed (light|lamp))/i.test(
+      text,
+    )
+  )
+    targets.add("bed");
+  if (
+    /(ソファーライト|ソファーの?(電気|ライト|照明|ランプ|明かり|灯り)|ソファ(電気|ライト|照明|ランプ)|sofa (light|lamp)|couch (light|lamp))/i.test(
+      text,
+    )
+  )
+    targets.add("sofa");
+  if (
+    /(フロアランプ|フロアライト|フロアの(電気|ライト|照明|ランプ|明かり|灯り)|スタンドライト|floor (lamp|light)|standing lamp)/i.test(
+      text,
+    )
+  )
+    targets.add("floor");
+  // 照明 on its own names the main circuit (that is its
+  // label); 照明 inside another circuit's phrase
+  // (ベッドの照明 etc.) or in 全照明 does not.
+  const withoutQualifiedShoumei = text
+    .replace(/全照明/g, "")
+    .replace(/(ベッド|ソファー?|フロア|天井|メイン)の?照明/g, "");
+  const explicitMain =
+    /(シーリングライト|天井の(電気|ライト|照明|明かり)|メイン(ライト|照明|の電気)|main light|ceiling light|overhead light)/i.test(
+      text,
+    );
+  const bareShoumei = withoutQualifiedShoumei.includes("照明");
+  if (explicitMain || bareShoumei) targets.add("main");
+  const all =
+    /(全部|全て|すべて|全照明|all (the )?lights|all of the lights|every light)/i.test(
+      text,
+    );
+  const generic =
+    /(電気|ライト|明かり|灯り|あかり|\blights?\b|\blamps?\b)/i.test(text);
+  if (
+    all &&
+    (targets.size === 0 ||
+      // "照明を全部消して": bare 照明 there is the generic
+      // word, not the main circuit competing with "all"
+      (targets.size === 1 && targets.has("main") && !explicitMain))
+  ) {
+    // "電気全部消して" is unambiguous; a bare "全部消して"
+    // might mean more than lights, so it goes to the pick
+    // window rather than switching everything on a guess.
+    return generic || bareShoumei
+      ? { kind: "fast", target: "all", on }
+      : { kind: "choice", on };
+  }
+  if (targets.size === 1 && !all) {
+    const [target] = [...targets];
+    return target ? { kind: "fast", target, on } : null;
+  }
+  // Several targets named, or all-plus-a-target: conflicting,
+  // so the user picks instead of the server guessing.
+  if (targets.size > 0 || all) return { kind: "choice", on };
+  // On/off with a generic light word but no circuit
+  // ("電気つけて" / "turn the light off"): the choice route.
+  // Without even a generic light word ("つけて" / "turn it
+  // on") it may not be a light at all — the agent route.
+  return generic ? { kind: "choice", on } : null;
+}
+
+type RealLightStatus =
+  | "off"
+  | "no-links"
+  | "pending"
+  | "busy"
+  | "failed"
+  | "unavailable";
+
+// Start the real-light job for one circuit (or all) exactly
+// as the light button does — same saved accessory ids, same
+// one-steps-call prompt, same name+room fallback for
+// missing/stale ids — shared by setRoomLight /
+// setAllRoomLights and the chat fast route so the three can
+// never drift. The room flip itself is the caller's; this
+// only decides and starts the HomeKit side. Accessory ids go
+// only into the agent instruction, never a client response.
+async function spawnRealLightJob(
+  ctx: Ctx,
+  args: {
+    settings: LightSettingsRow;
+    target: ChatLightTarget;
+    on: boolean;
+  },
+): Promise<{ realStatus: RealLightStatus; requestId: number | null }> {
+  if (!args.settings.realLink) {
+    return { realStatus: "off", requestId: null };
+  }
+  const db = ctx.db<typeof schema>();
+  const links =
+    args.target === "all"
+      ? await db.select().from(schema.lightLinks)
+      : await db
+          .select()
+          .from(schema.lightLinks)
+          .where(eq(schema.lightLinks.circuit, args.target));
+  // an accessory belongs to one circuit only, so the "all"
+  // job cannot meet it twice; the de-duplication stays as a
+  // belt-and-braces guard so a legacy or hand-edited row could
+  // never set one light twice
+  const seen = new Set<string>();
+  const targets = links
+    .filter((l) => {
+      const key = l.accessoryId ?? `${l.accessoryName}\n${l.roomName ?? ""}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map((l) => ({
+      name: l.accessoryName,
+      room: l.roomName,
+      accessoryId: l.accessoryId,
+    }));
+  if (targets.length === 0) {
+    return { realStatus: "no-links", requestId: null };
+  }
+  if (await loadPendingLight(ctx)) {
+    return { realStatus: "busy", requestId: null };
+  }
+  const { requestId, started } = await spawnLightJob(ctx, {
+    kind: "set",
+    circuit: args.target === "all" ? null : args.target,
+    targetOn: args.on,
+    expectsAction: "saveLightResult",
+    prompt: (nonce, id) =>
+      args.target === "all"
+        ? lightSetAllPrompt({
+            slug: SPACE_SLUG,
+            nonce,
+            requestId: id,
+            on: args.on,
+            targets,
+          })
+        : lightSetPrompt({
+            slug: SPACE_SLUG,
+            nonce,
+            requestId: id,
+            circuit: args.target,
+            on: args.on,
+            targets,
+          }),
+  });
+  return {
+    realStatus: started ? "pending" : "failed",
+    requestId,
+  };
+}
+
+const CHAT_LIGHT_LABEL: Record<Lang, Record<ChatLightTarget, string>> = {
+  ja: {
+    bed: "ベッドライト",
+    sofa: "ソファーライト",
+    floor: "フロアランプ",
+    main: "照明",
+    all: "全部の電気",
+  },
+  en: {
+    bed: "the bed light",
+    sofa: "the sofa light",
+    floor: "the floor lamp",
+    main: "the main light",
+    all: "all the lights",
+  },
+};
+
+// The short fast-route reply. The room flip has happened by
+// the time this is saved; the real lights have not finished
+// (pending), could not start (busy/failed), or were never
+// asked (off/no-links) — the wording says exactly that and
+// never claims the real side completed. A later real-side
+// failure surfaces through the existing light-job result
+// display, not by rewriting this reply.
+function chatLightReply(
+  lang: Lang,
+  target: ChatLightTarget,
+  on: boolean,
+  realStatus: RealLightStatus,
+): string {
+  const label = CHAT_LIGHT_LABEL[lang][target];
+  if (lang === "en") {
+    const verb = on ? "turned on" : "turned off";
+    switch (realStatus) {
+      case "pending":
+        return `I ${verb} ${label} in the room, and I'm switching the real lights now.`;
+      case "busy":
+        return `I ${verb} ${label} in the room. The real lights are busy with another operation, so try the light button again in a moment.`;
+      case "failed":
+        return `I ${verb} ${label} in the room, but I couldn't start switching the real lights.`;
+      case "no-links":
+        return `I ${verb} ${label} in the room (no real light is linked to it).`;
+      default:
+        return `I ${verb} ${label}.`;
+    }
+  }
+  const verb = on ? "つけた" : "消した";
+  switch (realStatus) {
+    case "pending":
+      return `${label}を${verb}よ。リアルの照明も今切り替えてるよ。`;
+    case "busy":
+      return `部屋の${label}は${verb}よ。リアルは今ほかの操作中だから、少し待ってから電気ボタンで試してね。`;
+    case "failed":
+      return `部屋の${label}は${verb}けど、リアルの操作を始められなかったよ。`;
+    case "no-links":
+      return `${label}を${verb}よ（リアルは紐づけがないから部屋だけだよ）。`;
+    default:
+      return `${label}を${verb}よ。`;
+  }
+}
+
+interface ChatLightOutcome {
+  room: { bed: boolean; sofa: boolean; floor: boolean; main: boolean };
+  realStatus: RealLightStatus;
+  lightJobRequestId: number | null;
+  lightJobCircuit: LightCircuit | null;
+}
+
+// The fast route itself, shared by a uniquely-targeted chat
+// message and a pick from the choice window: flip the room
+// circuit(s) first — a chat switch must land in the room as
+// well as on the real light, or the room lamp keeps showing
+// the old state after "電気消して" (the reported mismatch);
+// the room flips even with real link off or nothing linked,
+// because the room circuit is what the user named — then
+// start the minimal real-light job when real link + links
+// call for it, then save the short reply
+// (voice exactly as any other reply — generated at save,
+// bubble/history masked until playback starts). Partial
+// updates only: the room key is invalidated and the caller
+// returns the room/job snapshot for the page to seed its
+// small queries from; nothing refetches config, history
+// beyond the reply save's own, or the whole page.
+async function executeChatLight(
+  ctx: Ctx,
+  args: {
+    requestId: number;
+    target: ChatLightTarget;
+    on: boolean;
+    lang: Lang;
+    // fast (unique target in the message) or choice (picked
+    // from the window): same operation, different timings
+    // route — the choice wait must not read as processing
+    route: "chat-light-fast" | "chat-light-choice";
+    beforeVoice?: Promise<unknown> | null;
+  },
+): Promise<ChatLightOutcome> {
+  const db = ctx.db<typeof schema>();
+  const settings = await loadLightSettings(ctx);
+  const room = {
+    bed: settings.bedOn,
+    sofa: settings.sofaOn,
+    floor: settings.floorOn,
+    main: settings.mainOn,
+  };
+  if (args.target === "all") {
+    room.bed = room.sofa = room.floor = room.main = args.on;
+    await db
+      .update(schema.lightSettings)
+      .set({
+        bedOn: args.on,
+        sofaOn: args.on,
+        floorOn: args.on,
+        mainOn: args.on,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.lightSettings.id, 1));
+  } else {
+    room[args.target] = args.on;
+    await db
+      .update(schema.lightSettings)
+      .set({ ...circuitUpdate(args.target, args.on), updatedAt: new Date() })
+      .where(eq(schema.lightSettings.id, 1));
+  }
+  ctx.invalidateQueries({ queryKey: ["lights", "room"] });
+  const { realStatus, requestId: lightJobRequestId } =
+    await spawnRealLightJob(ctx, {
+      settings,
+      target: args.target,
+      on: args.on,
+    });
+  // Stamp the route and the real-light job on the talk row
+  // before saving the reply: the reply (and its voice) can
+  // complete while the HomeKit job is still running, and
+  // the timings readout must keep that job's span open —
+  // started, not yet done — until its result save stamps
+  // the completion back (see stampTalkLightJobDone). A job
+  // that somehow already finished in the meantime (an
+  // instant failure) is stamped from its own row instead.
+  const jobStartedAt = lightJobRequestId !== null ? new Date() : null;
+  let jobDoneAt: Date | null = null;
+  let jobOk: boolean | null = null;
+  if (lightJobRequestId !== null) {
+    const jobRows = await db
+      .select()
+      .from(schema.lightRequests)
+      .where(eq(schema.lightRequests.id, lightJobRequestId));
+    const job = jobRows[0];
+    if (job && job.state !== "pending") {
+      jobDoneAt = job.finishedAt ?? job.updatedAt ?? new Date();
+      jobOk = job.ok;
+    }
+  }
+  await db
+    .update(schema.talkRequests)
+    .set({
+      route: args.route,
+      lightJobId: lightJobRequestId,
+      lightJobStartedAt: jobStartedAt,
+      lightJobDoneAt: jobDoneAt,
+      lightJobOk: jobOk,
+    })
+    .where(eq(schema.talkRequests.id, args.requestId));
+  await saveTalkReplyOnce(ctx, {
+    requestId: args.requestId,
+    replyText: chatLightReply(args.lang, args.target, args.on, realStatus),
+    route: args.route,
+    beforeVoice: args.beforeVoice ?? null,
+  });
+  return {
+    room,
+    realStatus,
+    lightJobRequestId,
+    lightJobCircuit: args.target === "all" ? null : args.target,
+  };
+}
+
+// Response fields the chat light routes add to
+// talkToCharacter / chooseTalkLight so the page can seed its
+// room/job queries from the result alone (partial update —
+// no refetch of config/history/task status, no reload).
+const chatLightOutcomeOut = {
+  room: z
+    .object({
+      bed: z.boolean(),
+      sofa: z.boolean(),
+      floor: z.boolean(),
+      main: z.boolean(),
+    })
+    .nullable(),
+  realStatus: z
+    .enum(["off", "no-links", "pending", "busy", "failed", "unavailable"])
+    .nullable(),
+  lightJobRequestId: z.number().nullable(),
+  lightJobCircuit: circuitSchema.nullable(),
+};
+const NO_CHAT_LIGHT_OUTCOME = {
+  room: null,
+  realStatus: null,
+  lightJobRequestId: null,
+  lightJobCircuit: null,
+} as const;
+
+// One confirmed circuit result from the background-agent chat
+// route (saveAgentReply). The agent operated (or, with real
+// link off / nothing linked, deliberately did not operate) the
+// real side and reports per circuit whether that succeeded.
+const agentLightResult = z.object({
+  circuit: z.enum(["bed", "sofa", "floor", "main", "all"]),
+  on: z.boolean(),
+  ok: z.boolean(),
+});
+
+// Reflect the agent route's confirmed light results into the
+// room circuits — the same room flip the fast/choice routes
+// make, so every chat switch lands in the room whichever
+// route handled it. Only ok=true entries flip anything: a
+// failed / denied / unreachable real operation must not make
+// the room look switched when it was not. Conflicting reports
+// for one circuit cancel that circuit out (failure wins)
+// rather than guessing. Partial update only: the small room
+// query is invalidated, nothing else refetches or reloads.
+async function applyAgentLightResults(
+  ctx: Ctx,
+  results: z.infer<typeof agentLightResult>[] | undefined,
+): Promise<void> {
+  if (!results || results.length === 0) return;
+  const byCircuit = new Map<string, { on: boolean; ok: boolean }>();
+  for (const r of results) {
+    const prev = byCircuit.get(r.circuit);
+    if (prev && (prev.on !== r.on || prev.ok !== r.ok)) {
+      byCircuit.set(r.circuit, { on: prev.on, ok: false });
+    } else {
+      byCircuit.set(r.circuit, { on: r.on, ok: r.ok });
+    }
+  }
+  const update: Partial<LightSettingsRow> = {};
+  // A per-circuit entry always wins over "all" for that
+  // circuit — including ok=false, so an "all succeeded" plus
+  // one circuit's failure never flips the failed circuit.
+  // "all" fills in only the circuits with no entry of their own.
+  const all = byCircuit.get("all");
+  for (const circuit of CIRCUITS) {
+    const r = byCircuit.get(circuit) ?? all;
+    if (r?.ok) Object.assign(update, circuitUpdate(circuit, r.on));
+  }
+  if (Object.keys(update).length === 0) return;
+  const db = ctx.db<typeof schema>();
+  await loadLightSettings(ctx);
+  await db
+    .update(schema.lightSettings)
+    .set({ ...update, updatedAt: new Date() })
+    .where(eq(schema.lightSettings.id, 1));
+  ctx.invalidateQueries({ queryKey: ["lights", "room"] });
+}
 
 export const Actions = {
   talkToCharacter: defineAction({
     description:
-      `${CHARACTER_NAME}（部屋に住むふわふわのキャラクター）として、ユーザーの話しかけにAIで短く返答する。直近の会話履歴と現在時刻・天気のラベルを文脈として受け取り、吹き出し表示用の返答文だけを返す。所有者の入力と返答はチャット履歴に保存される。`,
+      `${CHARACTER_NAME}（部屋に住むふわふわのキャラクター）への話しかけを受け取る。通常のおしゃべりは背景エージェントを起動せず、サーバー内の推論で直接返答を決める。音声オン時は送信時に特権TTSのウォームアップを開始し、返答保存の場でまず特権TTS（VM側常駐デーモンへのUnix socket依頼が本線）で返答全文を一括生成して返答文＋音声を1回で保存する。VM側音声キャッシュは2系統で、電気高速／選択経由の定型返答はpinned（無制限・追い出しなし）、通常の推論／エージェント返答はtransient（既定で最新200件まで）として区別して生成・記録する。特権TTSが失敗・到達不可の場合だけ、認証付き音声依頼キュー（保険）へ入れて監督経由のエージェントが claim→生成→complete/fail で拾えるようにする（ワーカー未設定なら端末音声フォールバック）。電気のオン／オフ依頼は2ルートに分かれる：対象回路（ベッドライト／ソファーライト／フロアランプ／照明／全部）とオン／オフが文から一意に決まる場合は、推論も背景エージェントの会話判断も挟まず即時に部屋側を切り替え、リアル連動オンで紐づけがあれば電気ボタン経路と同じ保存済みaccessory_idで home.accessory.set のsteps一括ジョブを起動して短い返答を保存する（リアル完了前に完了とは言わない）。オン／オフは分かるが対象が特定できない・競合する場合は推測で操作せず、選択待ちをDBに残して画面に選択ウィンドウ（全部／各回路／やめる）を出させ、選択は chooseTalkLight が同じ高速処理で実行する。電気以外のツール依頼（記憶・Web・接続済みサービス・端末コマンド・状態確認・シーン等）は従来どおり所有者の背景エージェントへ回し、返答は saveAgentReply で書き戻される。背景エージェント経由で電気をオン／オフした場合も、確定した回路結果（saveAgentReply の lightResults、成功分だけ）が部屋側の電気に即時反映され、高速・選択・背景エージェントのどの経路でもチャット操作と部屋表示が食い違わない（リアル連動オフ／紐づけなしでも部屋回路名の依頼は部屋側を切り替え、失敗時は成功したように見せない）。発言はチャット履歴に保存される。所有者専用（非所有者・共有コピーでは推論も音声依頼も特権TTSも実行しない）。`,
+    // privileged TTS (synthesize + warmup, the daemon main
+    // route) is declared here and reached only after the
+    // owner check below
+    privileged: [contracts.synthesizeHomeVoice, contracts.warmupHomeVoice],
     request: z.object({
       // display language from the client's device language setting
       lang: langSchema,
       message: z.string().trim().min(1).max(200),
-      history: z
-        .array(
-          z.object({
-            role: z.enum(["user", "character"]),
-            text: z.string().min(1).max(300),
-          }),
-        )
-        .max(8)
-        .default([]),
       // e.g. "2026年12月27日 14:43（昼）" — the client's local clock
       nowLabel: z.string().max(60).default(""),
       // e.g. "晴れ 12°" — current-location weather label, no place info
       weatherLabel: z.string().max(40).nullable().default(null),
+      // voice toggle state at send time; off = no audio is generated
+      voiceOn: z.boolean().default(false),
     }),
-    response: z.object({ reply: z.string() }),
+    response: z.object({
+      status: z.enum(["pending", "busy", "unavailable", "failed"]),
+      requestId: z.number().nullable(),
+      // character-toned line for busy / unavailable; null otherwise
+      // (the client words the failure line itself)
+      message: z.string().nullable(),
+      // ambiguous light request: the page shows the choice
+      // window for this pick (also in getTalkReply /
+      // getPendingTalk, so reopening resumes it)
+      lightChoice: z
+        .object({ targetOn: z.boolean(), expiresAt: z.string() })
+        .nullable(),
+      // fast light route outcome, for seeding the page's
+      // room/job queries without a refetch; null otherwise
+      ...chatLightOutcomeOut,
+    }),
     async handler(ctx, args) {
-      const owner = isOwnerViewer(ctx);
-      // Owner: the saved history is the context (it already contains
-      // this page's earlier turns), so the conversation carries over
-      // between visits. Others: only what the open page passes in.
-      let turns: TalkTurn[] = args.history;
-      if (owner) {
-        const db = ctx.db<typeof schema>();
-        const recent = await db
-          .select()
-          .from(schema.chatMessages)
-          .orderBy(desc(schema.chatMessages.id))
-          .limit(8);
-        if (recent.length > 0) {
-          turns = recent
-            .reverse()
-            .map((m) => ({ role: normaliseRole(m.role), text: m.text }));
+      // Owner check first: inference, the agent, and the
+      // privileged TTS below are all unreachable for non-owners
+      // and shared copies.
+      if (!isOwnerViewer(ctx)) {
+        return {
+          status: "unavailable" as const,
+          requestId: null,
+          message: MESSAGES[args.lang].talkOwnerOnly,
+          lightChoice: null,
+          ...NO_CHAT_LIGHT_OUTCOME,
+        };
+      }
+      const pendingTalk = await loadPendingTalk(ctx);
+      if (pendingTalk && pendingTalk.lightChoiceTargetOn === null) {
+        return {
+          status: "busy" as const,
+          requestId: null,
+          message: MESSAGES[args.lang].talkBusy,
+          lightChoice: null,
+          ...NO_CHAT_LIGHT_OUTCOME,
+        };
+      }
+      if (pendingTalk) {
+        // A new send supersedes a still-unpicked light
+        // choice: the old request fails and its stored choice
+        // is cleared, so picking from a stale window can
+        // never operate a light after the user moved on.
+        const db0 = ctx.db<typeof schema>();
+        await db0
+          .update(schema.talkRequests)
+          .set({
+            state: "failed",
+            awaitingApproval: false,
+            lightChoiceTargetOn: null,
+            lightChoiceExpiresAt: null,
+            voiceState: pendingTalk.voiceRequested ? "failed" : "none",
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.talkRequests.id, pendingTalk.id));
+        invalidateTalkReply(ctx, pendingTalk.id);
+      }
+      // the send instant for the round-trip timings
+      const sentAt = new Date();
+      const db = ctx.db<typeof schema>();
+      // Context: the last few saved turns, so the conversation
+      // carries over between visits. Read before saving this
+      // message, which the prompt carries separately. The same
+      // history / time / weather / language / character setting
+      // feeds both routes.
+      const recent = await db
+        .select()
+        .from(schema.chatMessages)
+        .orderBy(desc(schema.chatMessages.id))
+        .limit(8);
+      const turns: TalkTurn[] = recent
+        .reverse()
+        .map((m) => ({ role: normaliseRole(m.role), text: m.text }));
+      const inserted = await db
+        .insert(schema.chatMessages)
+        .values({ role: "user", text: args.message, createdAt: sentAt })
+        .returning({ id: schema.chatMessages.id });
+      const userMessageId = inserted[0]?.id;
+      if (userMessageId === undefined) {
+        return {
+          status: "failed" as const,
+          requestId: null,
+          message: null,
+          lightChoice: null,
+          ...NO_CHAT_LIGHT_OUTCOME,
+        };
+      }
+      const nonce = crypto.randomUUID();
+      const requestRows = await db
+        .insert(schema.talkRequests)
+        .values({
+          nonce,
+          state: "pending",
+          userMessageId,
+          lang: args.lang,
+          voiceRequested: args.voiceOn,
+          voiceState: args.voiceOn ? "pending" : "none",
+          createdAt: sentAt,
+        })
+        .returning({ id: schema.talkRequests.id });
+      const requestId = requestRows[0]?.id;
+      if (requestId === undefined) {
+        return {
+          status: "failed" as const,
+          requestId: null,
+          message: null,
+          lightChoice: null,
+          ...NO_CHAT_LIGHT_OUTCOME,
+        };
+      }
+      // a new talk supersedes any earlier reply's audio
+      await pruneOldVoiceChunks(ctx, requestId);
+      ctx.invalidateQueries({ queryKey: ["chatHistory"] });
+      // Privileged-TTS warmup overlaps inference / the agent's
+      // work whenever the voice is on — worker configured or
+      // not, because the daemon route is tried first either
+      // way — so a stopped daemon / resident TTS cold-starts
+      // in parallel instead of serially after the reply. Voice
+      // off: no warmup, no generation, no voice request.
+      // Failure is silent (generation itself reports the stage
+      // codes later; the insurance queue / device voice then
+      // take over).
+      // Chat light routing, decided deterministically before
+      // any inference/agent judgement (see the two-route
+      // comment at parseChatLightRequest): a unique target
+      // runs the fast route below, an ambiguous target waits
+      // for the user's pick, and everything else (null) keeps
+      // the existing routing. The choice route warms nothing
+      // up yet — the pick may come minutes later, and
+      // chooseTalkLight warms up then.
+      const chatLight = parseChatLightRequest(args.message);
+      const warmup =
+        args.voiceOn && chatLight?.kind !== "choice"
+          ? ctx
+              .executePrivileged(contracts.warmupHomeVoice, {})
+              .catch(() => null)
+          : null;
+      if (chatLight?.kind === "fast") {
+        try {
+          const outcome = await executeChatLight(ctx, {
+            requestId,
+            target: chatLight.target,
+            on: chatLight.on,
+            lang: args.lang,
+            route: "chat-light-fast",
+            beforeVoice: warmup,
+          });
+          return {
+            status: "pending" as const,
+            requestId,
+            message: null,
+            lightChoice: null,
+            ...outcome,
+          };
+        } catch {
+          await db
+            .update(schema.talkRequests)
+            .set({
+              state: "failed",
+              awaitingApproval: false,
+              voiceState: args.voiceOn ? "failed" : "none",
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.talkRequests.id, requestId));
+          invalidateTalkReply(ctx, requestId);
+          return {
+            status: "failed" as const,
+            requestId,
+            message: null,
+            lightChoice: null,
+            ...NO_CHAT_LIGHT_OUTCOME,
+          };
         }
       }
-      const prompt = buildTalkPrompt({
-        characterName: CHARACTER_NAME,
-        userName: USER_NAME,
-        message: args.message,
-        turns,
-        nowLabel: args.nowLabel,
-        weatherLabel: args.weatherLabel,
-        lang: args.lang,
-      });
-
-      const { reply } = await ctx.inference.complete(prompt, {
-        schema: replySchema,
-        timeout_secs: 30,
-        system: characterSystemPrompt(CHARACTER_NAME, USER_NAME, args.lang),
-      });
-      const replyText = reply.trim().slice(0, 200);
-      if (owner) {
-        // Save the pair only once the reply exists, so the history
-        // never shows an input whose answer never arrived.
-        const db = ctx.db<typeof schema>();
-        const at = new Date();
-        await db.insert(schema.chatMessages).values([
-          { role: "user", text: args.message, createdAt: at },
-          {
-            role: "character",
-            text: replyText,
-            createdAt: new Date(at.getTime() + 1),
+      if (chatLight?.kind === "choice") {
+        // Store the wait; the page shows the pick window from
+        // this response, and getTalkReply / getPendingTalk
+        // resume it after a reopen. No inference, no agent,
+        // no operation until the user picks (or cancels).
+        const expiresAt = new Date(Date.now() + LIGHT_CHOICE_TTL_MS);
+        await db
+          .update(schema.talkRequests)
+          .set({
+            route: "chat-light-choice",
+            lightChoiceTargetOn: chatLight.on,
+            lightChoiceExpiresAt: expiresAt,
+            // send → choice shown, for the timings split
+            lightChoiceShownAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.talkRequests.id, requestId));
+        invalidateTalkReply(ctx, requestId);
+        return {
+          status: "pending" as const,
+          requestId,
+          message: null,
+          lightChoice: {
+            targetOn: chatLight.on,
+            expiresAt: expiresAt.toISOString(),
           },
-        ]);
-        ctx.invalidateQueries();
+          ...NO_CHAT_LIGHT_OUTCOME,
+        };
       }
-      return { reply: replyText };
+
+      // Agent route, shared by the keyword guard, a needsTools
+      // judgement, and an inference failure. The inference stamps
+      // (when an attempt was measured) are recorded either way.
+      const spawnAgent = async (stamps: {
+        inferenceStartedAt: Date | null;
+        inferenceDoneAt: Date | null;
+      }) => {
+        // The agent route can also switch lights (a named
+        // HomeKit light, a scene, a mixed request the fast
+        // route would not touch), and that switch must reflect
+        // into the room circuits just like the fast route's —
+        // otherwise chat turns the real light off while the
+        // room lamp stays on. The prompt therefore carries the
+        // circuit ↔ HomeKit link mapping (name + room only, never
+        // accessory_id) and the real-link state, and the agent
+        // reports each confirmed circuit result back through
+        // saveAgentReply's lightResults; only successes flip
+        // the room there.
+        const lightSettings = await loadLightSettings(ctx);
+        const lightLinkRows = await db.select().from(schema.lightLinks);
+        const spawned = await ctx.agent.spawnTask(
+          agentTalkPrompt({
+            slug: SPACE_SLUG,
+            nonce,
+            requestId,
+            characterName: CHARACTER_NAME,
+            userName: USER_NAME,
+            message: args.message,
+            turns,
+            nowLabel: args.nowLabel,
+            weatherLabel: args.weatherLabel,
+            lang: args.lang,
+            voiceOn: args.voiceOn,
+            realLink: lightSettings.realLink,
+            lightLinks: lightLinkRows.map((l) => ({
+              circuit: l.circuit,
+              name: l.accessoryName,
+              room: l.roomName,
+            })),
+          }),
+          {
+            expectsAction: "saveAgentReply",
+            dedupeKey: `${SPACE_SLUG}-talk-${nonce}`,
+          },
+        );
+        // when starting the agent returned, for the timings split
+        await db
+          .update(schema.talkRequests)
+          .set({
+            route: "agent",
+            spawnedAt: new Date(),
+            inferenceStartedAt: stamps.inferenceStartedAt,
+            inferenceDoneAt: stamps.inferenceDoneAt,
+          })
+          .where(eq(schema.talkRequests.id, requestId));
+        if (!spawned.ok) {
+          await db
+            .update(schema.talkRequests)
+            .set({
+              state: "failed",
+              awaitingApproval: false,
+              voiceState: args.voiceOn ? "failed" : "none",
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.talkRequests.id, requestId));
+          invalidateTalkReply(ctx, requestId);
+          return {
+            status: "failed" as const,
+            requestId,
+            message: null,
+            lightChoice: null,
+            ...NO_CHAT_LIGHT_OUTCOME,
+          };
+        }
+        return {
+          status: "pending" as const,
+          requestId,
+          message: null,
+          lightChoice: null,
+          ...NO_CHAT_LIGHT_OUTCOME,
+        };
+      };
+
+      // Plain operation requests go straight to the agent; the
+      // structured judgement below is the second, conservative
+      // layer (ambiguous = needsTools), never the only one.
+      if (TOOL_REQUEST_HINT.test(args.message)) {
+        return spawnAgent({
+          inferenceStartedAt: null,
+          inferenceDoneAt: null,
+        });
+      }
+
+      // Direct route: one structured inference call routes and
+      // answers. Stamps bracket the actual call.
+      const inferenceStartedAt = new Date();
+      let judged: z.infer<typeof directTalkOut> | null = null;
+      try {
+        const { system, prompt } = directTalkPrompt({
+          characterName: CHARACTER_NAME,
+          userName: USER_NAME,
+          message: args.message,
+          turns,
+          nowLabel: args.nowLabel,
+          weatherLabel: args.weatherLabel,
+          lang: args.lang,
+        });
+        judged = await ctx.inference.complete(prompt, {
+          schema: directTalkOut,
+          system,
+          timeout_secs: 60,
+        });
+      } catch {
+        judged = null;
+      }
+      const inferenceDoneAt = new Date();
+      if (!judged || judged.needsTools || !judged.reply) {
+        // Tool-needing, ambiguous, unjudgeable, or inference
+        // failed: the agent route decides — never a direct reply
+        // claiming something was done or checked.
+        return spawnAgent({ inferenceStartedAt, inferenceDoneAt });
+      }
+      // Plain chat: save the reply with its one-shot daemon
+      // audio (or enqueue the insurance queue when generation
+      // failed), then let the client's talkReply subscription
+      // pick the done reply up (bubble stays "…" until
+      // playback actually starts).
+      try {
+        await saveTalkReplyOnce(ctx, {
+          requestId,
+          replyText: judged.reply,
+          inferenceStartedAt,
+          inferenceDoneAt,
+          route: "inference",
+          beforeVoice: warmup,
+        });
+      } catch {
+        await db
+          .update(schema.talkRequests)
+          .set({
+            state: "failed",
+            awaitingApproval: false,
+            voiceState: args.voiceOn ? "failed" : "none",
+            inferenceStartedAt,
+            inferenceDoneAt,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.talkRequests.id, requestId));
+        invalidateTalkReply(ctx, requestId);
+        return {
+          status: "failed" as const,
+          requestId,
+          message: null,
+          lightChoice: null,
+          ...NO_CHAT_LIGHT_OUTCOME,
+        };
+      }
+      return {
+          status: "pending" as const,
+          requestId,
+          message: null,
+          lightChoice: null,
+          ...NO_CHAT_LIGHT_OUTCOME,
+        };
+    },
+  }),
+
+  getTalkReply: defineAction({
+    description:
+      "話しかけへの返答の状態（pending/done/failed）、許可カードが出る可能性のある操作の直前報告が立っているかどうか（awaitingApproval）、完了していれば返答文と一括生成音声（voice.chunks、全体で1件。本線は返答保存時の特権TTS＝常駐デーモン生成で同時保存され、失敗時だけ保険キューの生成待ち voice.state=pending になり、期限を過ぎれば worker-timeout として failed になる）、往復の計測内訳（timings：ルート名（推論直行／高速照明／選択経由／エージェント）と、送信・推論開始／完了またはエージェント起動／返答決定・選択表示／選択待ち／選択→保存・リアルジョブ開始／完了（未完了は未計測）・TTS開始／完了（デーモン経路。ワーカー待ちは0）・保険時の音声依頼保存／ワーカーclaim／音声書き戻し（ワーカー待ち・ワーカー生成の区間含む）・保存完了・音声確定→再生開始・再生開始の各実測、送信→保存・保存→再生開始・合計（音声オフ時は送信→保存）の各区間。音声キャッシュは voiceCacheClass（pinned=定型返答で無制限、transient=通常返答で既定200件上限）と voiceCacheStatus（pinned-hit／pinned-miss／transient-hit／transient-miss／bypass。未報告はnullでTTS時間から推測しない）で区別する。未計測はnullで推測しない）を返す。画面は [\"talkReply\", requestId] クエリを購読し、サーバー側の状態変化（返答保存・音声ready／failed・許可報告開始／取り下げ）でそのキーだけが無効化されて即再取得する（高頻度ポーリングはせず、低頻度の保険再取得だけ）。許可待ち報告（awaitingApprovalAt／serverNow でサーバー時刻基準）が猶予（通常の操作は5秒、awaitingApprovalLight=true の照明操作は15秒）を超えて続いたらメインチャット確認の案内ウィンドウを出す（許可不要で猶予内に終わった操作では出ず、開き直しで猶予はやり直さない）。音声オンの場合は音声が再生開始するまで「…」のみを表示する（音声生成中の案内は出さない）。音声が使えない・失敗した場合は voice.state=failed になり、クライアントが端末の声で読み上げる。所有者専用。",
+    request: z.object({ requestId: z.number().int().positive() }),
+    response: talkReplyOut,
+    async handler(ctx, args): Promise<z.infer<typeof talkReplyOut>> {
+      if (!isOwnerViewer(ctx))
+        return {
+          state: "none" as const,
+          reply: null,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          awaitingApprovalLight: false,
+          serverNow: new Date().toISOString(),
+          voice: NO_VOICE,
+          timings: null,
+          lightChoice: null,
+        };
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(eq(schema.talkRequests.id, args.requestId));
+      const row = rows[0];
+      if (!row)
+        return {
+          state: "none" as const,
+          reply: null,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          awaitingApprovalLight: false,
+          serverNow: new Date().toISOString(),
+          voice: NO_VOICE,
+          timings: null,
+          lightChoice: null,
+        };
+      if (row.state === "pending" && isTalkTimedOut(row)) {
+        await db
+          .update(schema.talkRequests)
+          .set({
+            state: "failed",
+            awaitingApproval: false,
+            lightChoiceTargetOn: null,
+            lightChoiceExpiresAt: null,
+            voiceState: row.voiceRequested ? "failed" : "none",
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.talkRequests.id, row.id));
+        invalidateTalkReply(ctx, row.id);
+        return {
+          state: "failed" as const,
+          reply: null,
+          awaitingApproval: false,
+          ...approvalTiming(row),
+          voice: row.voiceRequested
+            ? { state: "failed", total: row.voiceTotal, chunks: [] }
+            : NO_VOICE,
+          timings: talkTimings(row),
+          lightChoice: null,
+        };
+      }
+      // Voice deadline: a queued insurance request past its deadline
+      // (or out of attempts) fails here as worker-timeout /
+      // worker-failed, and a legacy reply saved without its audio
+      // whose chunks never land fails past the old span — either
+      // way the client falls back to the device voice instead of
+      // speaking a stale reply late or waiting on "…" forever.
+      let effectiveRow = row;
+      if (row.state === "done" && row.voiceState === "pending") {
+        effectiveRow = await expireVoiceRequestIfNeeded(ctx, row);
+        if (
+          effectiveRow.voiceState === "pending" &&
+          !row.voiceRequestedAt
+        ) {
+          const since = Math.max(
+            row.updatedAt?.getTime() ?? row.createdAt.getTime(),
+            row.voiceUpdatedAt?.getTime() ?? 0,
+          );
+          if (Date.now() - since > VOICE_TIMEOUT_MS) {
+            const now = new Date();
+            const updated = await db
+              .update(schema.talkRequests)
+              .set({
+                voiceState: "failed",
+                voiceFailReason: row.voiceFailReason ?? "timeout",
+                voiceUpdatedAt: now,
+              })
+              .where(eq(schema.talkRequests.id, row.id))
+              .returning();
+            if (updated[0]) invalidateTalkReply(ctx, row.id);
+            effectiveRow = updated[0] ?? effectiveRow;
+          }
+        }
+        if (effectiveRow.voiceState === "failed") {
+          // timed out into the device-voice fallback: let the
+          // history refresh (still masked until playback starts);
+          // the talkReply invalidation already fired inside
+          // expireVoiceRequestIfNeeded / the legacy flip above
+          ctx.invalidateQueries({ queryKey: ["chatHistory"] });
+        }
+      }
+      const voiceState = effectiveRow.voiceState;
+      // While the reply itself is still pending no audio can have
+      // been saved yet (generation happens at the reply save),
+      // so skip the audio/blob lookup and keep this read cheap.
+      const voice =
+        row.state === "pending"
+          ? row.voiceRequested
+            ? { state: "pending" as const, total: null, chunks: [] }
+            : NO_VOICE
+          : await loadVoiceSnapshot(ctx, effectiveRow, voiceState);
+      if (row.state === "done" && row.replyMessageId !== null) {
+        const messages = await db
+          .select()
+          .from(schema.chatMessages)
+          .where(eq(schema.chatMessages.id, row.replyMessageId));
+        return {
+          state: "done" as const,
+          reply: messages[0]?.text ?? null,
+          awaitingApproval: false,
+          ...approvalTiming(row),
+          voice,
+          timings: talkTimings(effectiveRow),
+          lightChoice: null,
+        };
+      }
+      return {
+        state: row.state,
+        reply: null,
+        awaitingApproval: row.state === "pending" && row.awaitingApproval,
+        ...approvalTiming(row),
+        voice,
+        timings: talkTimings(effectiveRow),
+        lightChoice: lightChoiceOf(row),
+      };
+    },
+  }),
+
+  getPendingTalk: defineAction({
+    description:
+      "返答待ちの話しかけがあればその requestId と許可待ち報告が立っているかどうかを返す（画面を開き直した時に考え中表示・talkReply購読・許可案内ウィンドウ・電気の選択ウィンドウ（lightChoice：対象が曖昧な電気依頼の選択待ち）を再開するため）。返答済みでも音声が要求されていた直近の返答は、音声生成中（pending）・ready未聴・failed のいずれでも resume に入れて返す（画面を閉じている間もデーモン生成／保険キューの claim→生成→complete/fail はサーバー側で進み、開き直した画面はこの初回取得で最新状態を読み、再生成・二重保存なしに「…」→音声到着検知→再生開始で返答文表示まで再開できる。再生済みかどうかは画面側が端末に記録して判定し、二重再生しない）。所有者以外には requestId=null・resume=null を返す。",
+    request: z.object({}),
+    response: z.object({
+      requestId: z.number().nullable(),
+      awaitingApproval: z.boolean(),
+      awaitingApprovalAt: z.string().nullable(),
+      // standing report is for a light operation: 15-second
+      // light grace on reopen, not the plain 5 seconds
+      awaitingApprovalLight: z.boolean(),
+      serverNow: z.string(),
+      timings: talkTimingsOut.nullable(),
+      // stored light-choice wait, so reopening the page
+      // resumes the pick window (null when not waiting)
+      lightChoice: z
+        .object({ targetOn: z.boolean(), expiresAt: z.string() })
+        .nullable(),
+      resume: z
+        .object({
+          requestId: z.number(),
+          reply: z.string(),
+          voice: talkVoiceOut,
+          timings: talkTimingsOut,
+        })
+        .nullable(),
+    }),
+    async handler(ctx) {
+      if (!isOwnerViewer(ctx))
+        return {
+          requestId: null,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          awaitingApprovalLight: false,
+          serverNow: new Date().toISOString(),
+          timings: null,
+          lightChoice: null,
+          resume: null,
+        };
+      const pending = await loadPendingTalk(ctx);
+      if (pending) {
+        return {
+          requestId: pending.id,
+          awaitingApproval: pending.awaitingApproval,
+          ...approvalTiming(pending),
+          timings: talkTimings(pending),
+          lightChoice: lightChoiceOf(pending),
+          resume: null,
+        };
+      }
+      // No pending talk: offer the latest finished reply for voice
+      // resume when its voice was requested and it is still fresh
+      // (15 minutes) — generating (insurance queue still
+      // pending), ready but unheard, or failed alike. Voice
+      // generation never depends on the page being open: the
+      // daemon route completes inside the reply save, and the
+      // insurance queue is driven by the VM-side supervisor /
+      // agent, so closing the page neither pauses nor restarts
+      // it, and this read only reports the saved state (no
+      // re-generation, no double save; claim lease / attempts /
+      // idempotent complete keep the queue single-flight). A
+      // page reload between the reply landing and its audio
+      // playing used to lose the voice entirely; the client
+      // replays it unless it already marked this request as
+      // heard on this device. State changes that happened
+      // while the page was closed are picked up by this fresh
+      // read plus the talkReply subscription's first fetch and
+      // its bounded insurance refetch, never by replaying
+      // missed invalidations.
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.talkRequests)
+        .orderBy(desc(schema.talkRequests.id))
+        .limit(1);
+      const latest = rows[0];
+      // A queued voice request already past its deadline fails
+      // before the resume is offered, so the reopened page goes
+      // straight to the device-voice fallback instead of waiting
+      // on a dead request; one still in its window resumes the
+      // subscription (event + insurance refetch).
+      const row = latest
+        ? await expireVoiceRequestIfNeeded(ctx, latest)
+        : latest;
+      const freshAt = Math.max(
+        row?.updatedAt?.getTime() ?? 0,
+        row?.voiceUpdatedAt?.getTime() ?? 0,
+        row?.voiceCompletedAt?.getTime() ?? 0,
+      );
+      if (
+        !row ||
+        row.state !== "done" ||
+        !row.voiceRequested ||
+        row.voiceState === "none" ||
+        row.replyMessageId === null ||
+        Date.now() - freshAt > 15 * 60 * 1000
+      ) {
+        return {
+          requestId: null,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          awaitingApprovalLight: false,
+          serverNow: new Date().toISOString(),
+          timings: null,
+          lightChoice: null,
+          resume: null,
+        };
+      }
+      const messages = await db
+        .select()
+        .from(schema.chatMessages)
+        .where(eq(schema.chatMessages.id, row.replyMessageId));
+      const reply = messages[0]?.text;
+      if (!reply) {
+        return {
+          requestId: null,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          awaitingApprovalLight: false,
+          serverNow: new Date().toISOString(),
+          timings: null,
+          lightChoice: null,
+          resume: null,
+        };
+      }
+      return {
+        requestId: null,
+        awaitingApproval: false,
+        awaitingApprovalAt: null,
+        awaitingApprovalLight: false,
+        serverNow: new Date().toISOString(),
+        timings: talkTimings(row),
+        lightChoice: null,
+        resume: {
+          requestId: row.id,
+          reply,
+          voice: await loadVoiceSnapshot(ctx, row, row.voiceState),
+          timings: talkTimings(row),
+        },
+      };
+    },
+  }),
+
+  chooseTalkLight: defineAction({
+    description:
+      "対象が曖昧だったチャット電気依頼（talkToCharacter が選択待ちをDBに残したもの）への選択を受け取る。全部／ベッドライト／ソファーライト／フロアランプ／照明を選ぶと、対象が一意だった場合と同じ高速処理（部屋側を先に切り替え、リアル連動オンで紐づけがあれば電気ボタン経路と同じ保存済みaccessory_idで home.accessory.set のsteps一括ジョブを起動し、短い返答を保存する。リアル完了前に完了とは言わない）を実行する。「やめる」では何も操作せず短い返答だけ保存する。選択待ちが期限切れ・別送信で置き換わった・既に処理済みの場合は古い選択で操作せず、その旨のstatusを返す。音声オンだった場合は返答保存時の特権TTS生成も通常どおり行う。所有者専用。",
+    // privileged TTS for the saved reply, reached only after
+    // the owner check and a live stored choice
+    privileged: [contracts.synthesizeHomeVoice, contracts.warmupHomeVoice],
+    request: z.object({
+      requestId: z.number().int().positive(),
+      choice: z.enum(["all", "bed", "sofa", "floor", "main", "cancel"]),
+    }),
+    response: z.object({
+      status: z.enum([
+        "ok",
+        "cancelled",
+        "expired",
+        "superseded",
+        "unavailable",
+        "failed",
+      ]),
+      ...chatLightOutcomeOut,
+    }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) {
+        return { status: "unavailable" as const, ...NO_CHAT_LIGHT_OUTCOME };
+      }
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(eq(schema.talkRequests.id, args.requestId));
+      const row = rows[0];
+      // Not waiting on a choice any more (already picked,
+      // cancelled, failed, or never was): never operate.
+      if (!row || row.state !== "pending" || row.lightChoiceTargetOn === null) {
+        return { status: "superseded" as const, ...NO_CHAT_LIGHT_OUTCOME };
+      }
+      if (
+        !row.lightChoiceExpiresAt ||
+        Date.now() > row.lightChoiceExpiresAt.getTime()
+      ) {
+        await db
+          .update(schema.talkRequests)
+          .set({
+            state: "failed",
+            awaitingApproval: false,
+            lightChoiceTargetOn: null,
+            lightChoiceExpiresAt: null,
+            voiceState: row.voiceRequested ? "failed" : "none",
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.talkRequests.id, row.id));
+        invalidateTalkReply(ctx, row.id);
+        return { status: "expired" as const, ...NO_CHAT_LIGHT_OUTCOME };
+      }
+      // A newer send replaced this choice (talkToCharacter
+      // already fails it then, so this is belt-and-braces):
+      // the stale pick must not operate anything.
+      const latest = await db
+        .select({ id: schema.talkRequests.id })
+        .from(schema.talkRequests)
+        .orderBy(desc(schema.talkRequests.id))
+        .limit(1);
+      if (latest[0]?.id !== row.id) {
+        return { status: "superseded" as const, ...NO_CHAT_LIGHT_OUTCOME };
+      }
+      // The pick landed (cancel included): stamp it before
+      // any processing, so the timings split the choice
+      // wait from pick → save instead of merging them.
+      await db
+        .update(schema.talkRequests)
+        .set({ route: "chat-light-choice", lightChoicePickedAt: new Date() })
+        .where(eq(schema.talkRequests.id, row.id));
+      const warmup = row.voiceRequested
+        ? ctx
+            .executePrivileged(contracts.warmupHomeVoice, {})
+            .catch(() => null)
+        : null;
+      try {
+        if (args.choice === "cancel") {
+          await saveTalkReplyOnce(ctx, {
+            requestId: row.id,
+            replyText:
+              row.lang === "en"
+                ? "Okay, I'll leave the lights as they are."
+                : "わかった、そのままにしておくね。",
+            route: "chat-light-choice",
+            beforeVoice: warmup,
+          });
+          return { status: "cancelled" as const, ...NO_CHAT_LIGHT_OUTCOME };
+        }
+        const outcome = await executeChatLight(ctx, {
+          requestId: row.id,
+          target: args.choice,
+          on: row.lightChoiceTargetOn,
+          lang: row.lang,
+          route: "chat-light-choice",
+          beforeVoice: warmup,
+        });
+        return { status: "ok" as const, ...outcome };
+      } catch {
+        return { status: "failed" as const, ...NO_CHAT_LIGHT_OUTCOME };
+      }
+    },
+  }),
+
+  reportTalkAwaitingApproval: defineAction({
+    description:
+      "背景エージェントが、許可カードが出る可能性のある操作（ペアリング済み端末／HomeKitコマンド、外部への送信・書き込み・購入・削除など）の直前に呼ぶコールバック。許可カード待ちの間エージェントは操作の中で止まっていて報告できないため、事前報告が唯一の経路。操作が戻ったら（許可・拒否・失敗いずれでも）速やかに clear=true で報告を取り下げ、許可済みの状態で案内ウィンドウが出続けないようにすること。連続する操作は1回の報告でまとめてよいが、許可不要の作業に移る前には必ず clear し、後でまた許可の可能性がある操作をする時は改めて報告する。HomeKit照明の操作（オン／オフ、そのための一覧取得、照明に影響するシーン等）の場合は lightOperation=true を付けて報告すること。画面側は報告がサーバー時刻で猶予（照明操作は15秒、それ以外は5秒）を超えて続いた場合にだけメインチャット確認の案内ウィンドウを出すので、許可不要・許可済みで猶予内に終わった操作では出ない（猶予は「5秒以内にclearすれば出ない」という一律の基準ではない。照明操作でlightOperationを付け忘れると5秒で誤表示しうる）。最終返答が saveAgentReply で保存されると自動で閉じる。requestId と nonce が一致する呼び出しだけを受け付ける。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      nonce: z.string().min(1).max(100),
+      clear: z.boolean().optional(),
+      // the operation about to run is a HomeKit light
+      // operation: selects the 15-second light grace
+      lightOperation: z.boolean().optional(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      // Same authentication as saveAgentReply: the spawned task's
+      // callback runs without a viewer, a present non-owner viewer
+      // is rejected, and the nonce must match either way.
+      if (ctx.viewer && !isOwnerViewer(ctx)) {
+        throw new Error("この操作は所有者とそのエージェントだけが実行できます");
+      }
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(eq(schema.talkRequests.id, args.requestId));
+      const row = rows[0];
+      if (!row || row.nonce !== args.nonce) return { ok: false };
+      const now = new Date();
+      // Already finished: nothing left to guide the user to,
+      // and any flag left standing is swept away.
+      if (row.state !== "pending") {
+        if (row.awaitingApproval) {
+          await db
+            .update(schema.talkRequests)
+            .set({
+              awaitingApproval: false,
+              awaitingApprovalLight: false,
+              updatedAt: now,
+            })
+            .where(eq(schema.talkRequests.id, row.id));
+          invalidateTalkReply(ctx, row.id);
+        }
+        return { ok: true };
+      }
+      if (args.clear) {
+        // The operation returned (approved / denied / failed):
+        // take the report down at once so the guidance window
+        // closes instead of lingering in the approved state.
+        // awaitingApprovalAt stays set — it extends the reply
+        // deadline (approval may have taken most of the wait).
+        // The light flag goes with the report, so a later
+        // non-light operation in this talk is back to 5s.
+        if (row.awaitingApproval) {
+          await db
+            .update(schema.talkRequests)
+            .set({
+              awaitingApproval: false,
+              awaitingApprovalLight: false,
+              updatedAt: now,
+            })
+            .where(eq(schema.talkRequests.id, row.id));
+          // event: the guidance window closes at once, without
+          // waiting for an insurance refetch
+          invalidateTalkReply(ctx, row.id);
+        }
+        return { ok: true };
+      }
+      // A repeat report while one already stands keeps the
+      // first start, so the grace period is not restarted
+      // mid-operation; a report after a clear is a new
+      // operation and starts a fresh grace period. The one
+      // upgrade allowed mid-report is to a light operation
+      // (a mixed batch reaching its light part): the start
+      // stays, the grace lengthens to 15s, and the page
+      // reschedules its candidate from the same server stamp.
+      if (row.awaitingApproval) {
+        if (args.lightOperation && !row.awaitingApprovalLight) {
+          await db
+            .update(schema.talkRequests)
+            .set({ awaitingApprovalLight: true, updatedAt: now })
+            .where(eq(schema.talkRequests.id, row.id));
+          invalidateTalkReply(ctx, row.id);
+        }
+        return { ok: true };
+      }
+      await db
+        .update(schema.talkRequests)
+        .set({
+          awaitingApproval: true,
+          awaitingApprovalAt: now,
+          awaitingApprovalLight: args.lightOperation ?? false,
+          updatedAt: now,
+        })
+        .where(eq(schema.talkRequests.id, row.id));
+      // event: the page starts the grace measurement (15s for a
+      // light operation, 5s otherwise)
+      // from awaitingApprovalAt as soon as this lands
+      invalidateTalkReply(ctx, row.id);
+      return { ok: true };
+    },
+  }),
+
+  saveAgentReply: defineAction({
+    description:
+      `背景エージェントが${CHARACTER_NAME}としての返答を保存するコールバック（1回だけ呼ぶこと）。音声はエージェントが生成しない：音声オンの場合はこの保存の場でまず特権TTS（VM側常駐デーモンへのsocket依頼が本線）で返答全文を一括生成して返答文＋音声を1回で保存し、失敗・到達不可の場合だけ認証付き音声依頼キュー（保険）へ入れる（ワーカー未設定・生成不可の場合は画面が端末の声で読み上げる）。戻り値 voiceQueued=true は保険依頼を受け付けたという意味で、エージェント側で音声生成や再送はしないこと。チャットで電気をオン／オフした場合は lightResults に回路ごとの確定結果（circuit=bed/sofa/floor/main/all、on、ok=成功したか）を含めること：ok=true の回路だけが部屋側の電気にも即時反映され（部分更新のみ）、失敗・許可拒否・到達不可は ok=false として部屋を変えない。リアル連動オフ／紐づけなしで部屋回路名の依頼を受け、リアルを操作せず部屋だけ切り替える場合も ok=true で報告すること。紐づけのない特定照明だけを操作した場合や、状態確認だけの場合は lightResults を付けない（対応回路を推測しない）。計測のため、実測できた場合は agentMs（エージェント開始→返答決定まで）を渡すこと（測れなければ省略し、推測値を入れない）。talkToCharacter が発行した requestId と nonce が一致する呼び出しだけを受け付ける。`,
+    // privileged TTS (the daemon main route) runs here for the
+    // agent route too, reached only via the nonce-authenticated
+    // callback for a request the owner created (a present
+    // non-owner viewer is rejected)
+    privileged: [contracts.synthesizeHomeVoice],
+    request: z.object({
+      requestId: z.number().int().positive(),
+      nonce: z.string().min(1).max(100),
+      reply: z.string().trim().min(1).max(300),
+      // Compatibility only: an older agent may still pass
+      // whole-reply audio it generated itself ({"$file": path}).
+      // Normally omitted — the privileged TTS daemon route
+      // generates at save time — and invalid/missing audio
+      // never blocks the reply.
+      audioBase64: z.string().min(1).max(17_000_000).optional(),
+      contentType: z
+        .enum(["audio/wav", "audio/x-wav", "audio/mpeg", "audio/ogg", "audio/mp4"])
+        .optional(),
+      // agent-measured durations for the timings split; omitted
+      // (stored null) when the agent could not measure them
+      agentMs: z.number().int().min(0).max(30 * 60 * 1000).optional(),
+      ttsMs: z.number().int().min(0).max(30 * 60 * 1000).optional(),
+      // confirmed per-circuit light results when this chat
+      // switched lights (see applyAgentLightResults); omitted
+      // for every other reply
+      lightResults: z.array(agentLightResult).max(5).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      // audio already stored (supplied, or daemon route)
+      voiceAccepted: z.boolean(),
+      // a voice request was enqueued for the insurance worker
+      voiceQueued: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      // The spawned task's callback runs without a viewer; a present
+      // non-owner viewer is rejected, and the nonce must match the
+      // request either way (same pattern as saveTaskStatus). The
+      // request itself was created only after talkToCharacter's
+      // owner check, which is what authorises the privileged
+      // TTS generation (or, on its failure, enqueueing the
+      // insurance voice request) in saveTalkReplyOnce.
+      if (ctx.viewer && !isOwnerViewer(ctx)) {
+        throw new Error("この操作は所有者とそのエージェントだけが実行できます");
+      }
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(eq(schema.talkRequests.id, args.requestId));
+      const row = rows[0];
+      if (!row || row.nonce !== args.nonce)
+        return { ok: false, voiceAccepted: false, voiceQueued: false };
+      // Already answered: a duplicate callback must not save the
+      // reply (or enqueue/generate its voice) twice.
+      if (row.state === "done") {
+        return {
+          ok: true,
+          voiceAccepted: row.voiceState === "ready",
+          voiceQueued:
+            row.voiceState === "pending" && row.voiceRequestedAt !== null,
+        };
+      }
+      let suppliedAudio: ReplyAudio | null = null;
+      if (row.voiceRequested && args.audioBase64 && args.contentType) {
+        const bytes = decodeBase64(args.audioBase64);
+        if (
+          bytes &&
+          bytes.length >= 100 &&
+          bytes.length <= VOICE_MAX_AUDIO_BYTES &&
+          looksLikeAudio(bytes, args.contentType)
+        ) {
+          suppliedAudio = { bytes, contentType: args.contentType };
+        }
+      }
+      // Reflect confirmed light results into the room first,
+      // before the reply save (which may spend seconds on
+      // voice generation): the operation already happened, so
+      // the room flips at confirmation time, not after TTS.
+      // A duplicate callback returned above and never
+      // re-applies.
+      await applyAgentLightResults(ctx, args.lightResults);
+      const saved = await saveTalkReplyOnce(ctx, {
+        requestId: row.id,
+        replyText: args.reply,
+        agentMs: args.agentMs ?? null,
+        // only meaningful when the agent supplied the audio itself
+        ttsMs: suppliedAudio ? (args.ttsMs ?? null) : null,
+        suppliedAudio,
+      });
+      const after = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(eq(schema.talkRequests.id, row.id));
+      return {
+        ok: true,
+        voiceAccepted: after[0]?.voiceState === "ready",
+        voiceQueued:
+          after[0]?.voiceState === "pending" &&
+          after[0]?.voiceRequestedAt !== null,
+      };
+    },
+  }),
+
+  saveTalkVoiceChunk: defineAction({
+    description:
+      "後方互換用：背景エージェントが返答文の音声チャンクを保存する旧コールバック。通常経路では使わないこと（音声は返答保存時の特権TTS＝常駐デーモンが本線で、失敗時だけ保険キューが claimVoiceRequest→completeVoiceRequest で書き戻す）。talkToCharacter が発行した requestId と nonce が一致し、音声が要求されていた呼び出しだけを受け付ける。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      nonce: z.string().min(1).max(100),
+      seq: z.number().int().min(0).max(VOICE_MAX_CHUNKS - 1),
+      total: z.number().int().min(1).max(VOICE_MAX_CHUNKS),
+      text: z.string().trim().min(1).max(200),
+      contentType: z.enum([
+        "audio/wav",
+        "audio/x-wav",
+        "audio/mpeg",
+        "audio/ogg",
+        "audio/mp4",
+      ]),
+      // base64 of the audio file; the agent passes {"$file": path}
+      // and the runtime delivers the bytes base64-encoded
+      audioBase64: z.string().min(1).max(9_000_000),
+    }),
+    response: z.object({ ok: z.boolean(), accepted: z.boolean() }),
+    async handler(ctx, args) {
+      const row = await loadTalkCallback(ctx, args.requestId, args.nonce);
+      if (!row) return { ok: false, accepted: false };
+      // Voice was not requested (toggle off), the reply is not
+      // saved yet, or a newer talk has superseded this one: drop
+      // the chunk quietly so the agent does not retry a stale reply.
+      const db = ctx.db<typeof schema>();
+      const latest = await db
+        .select({ id: schema.talkRequests.id })
+        .from(schema.talkRequests)
+        .orderBy(desc(schema.talkRequests.id))
+        .limit(1);
+      if (
+        !row.voiceRequested ||
+        row.state !== "done" ||
+        latest[0]?.id !== row.id ||
+        args.seq >= args.total
+      ) {
+        return { ok: true, accepted: false };
+      }
+      const bytes = decodeBase64(args.audioBase64);
+      if (
+        !bytes ||
+        bytes.length < 100 ||
+        bytes.length > VOICE_MAX_CHUNK_BYTES ||
+        !looksLikeAudio(bytes, args.contentType)
+      ) {
+        return { ok: false, accepted: false };
+      }
+      const ext = VOICE_CONTENT_TYPES[args.contentType];
+      const blobKey = `talk-voice/${row.id}/${args.seq}.${ext}`;
+      const existing = await db
+        .select()
+        .from(schema.talkVoiceChunks)
+        .where(eq(schema.talkVoiceChunks.requestId, row.id));
+      const duplicate = existing.find((c) => c.seq === args.seq);
+      if (!duplicate) {
+        await ctx.blobs.put(blobKey, bytes, {
+          contentType: args.contentType,
+        });
+        await db.insert(schema.talkVoiceChunks).values({
+          requestId: row.id,
+          seq: args.seq,
+          text: args.text,
+          blobKey,
+          contentType: args.contentType,
+        });
+      }
+      const savedCount = duplicate ? existing.length : existing.length + 1;
+      const now = new Date();
+      await db
+        .update(schema.talkRequests)
+        .set({
+          voiceTotal: args.total,
+          voiceState: savedCount >= args.total ? "ready" : "pending",
+          voiceUpdatedAt: now,
+        })
+        .where(eq(schema.talkRequests.id, row.id));
+      // Legacy path: a chunk landing is a state change the
+      // waiting page refetches on at once; the first chunk also
+      // lets the history refresh (still masked until playback
+      // actually starts).
+      if (args.seq === 0) invalidateTalkReplyAndHistory(ctx, row.id);
+      else invalidateTalkReply(ctx, row.id);
+      return { ok: true, accepted: true };
+    },
+  }),
+
+  reportTalkVoiceUnavailable: defineAction({
+    description:
+      "後方互換用：返答文の音声を生成できなかったことを知らせる旧コールバック。通常経路では使わないこと（保険キューの生成失敗は failVoiceRequest で知らせる。画面が端末の声で読み上げる）。talkToCharacter が発行した requestId と nonce が一致する呼び出しだけを受け付ける。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      nonce: z.string().min(1).max(100),
+      reason: z
+        .enum(["unavailable", "failed", "timeout"])
+        .default("unavailable"),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const row = await loadTalkCallback(ctx, args.requestId, args.nonce);
+      if (!row) return { ok: false };
+      if (!row.voiceRequested || row.voiceState === "ready") {
+        return { ok: true };
+      }
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.talkRequests)
+        .set({ voiceState: "failed", voiceUpdatedAt: new Date() })
+        .where(eq(schema.talkRequests.id, row.id));
+      // Voice failed: the device-voice fallback is about to
+      // start, so the waiting page refetches at once and the
+      // history may refresh (the reply stays masked until that
+      // playback actually starts).
+      invalidateTalkReplyAndHistory(ctx, row.id);
+      return { ok: true };
+    },
+  }),
+
+  // ---------- authenticated insurance voice worker ----------
+  // Insurance only: a request reaches this queue solely when
+  // the daemon route failed at reply-save time. The VM-side
+  // supervisor (which wakes the agent only when a leftover
+  // request exists; neither it nor the worker is bundled —
+  // see README "Voice") drives these three actions with its
+  // token, whether or not the page is open.
+  // Token authentication is the whole gate: claim hands out the
+  // reply text and complete accepts audio for it, so there is no
+  // unauthenticated variant, and with no hash configured every
+  // call refuses. The token and the reply text are never logged
+  // or echoed back beyond the claim response itself.
+
+  claimVoiceRequest: defineAction({
+    description:
+      "認証付き保険音声ワーカー用（デーモン経路が失敗した依頼だけが入る）：未claim（またはclaim期限切れ）で期限内の最古の音声生成依頼を1件claimし、requestId・返答文（replyText）・言語（lang）・音声キャッシュ区分（cacheClass：pinned=定型返答で無制限キャッシュ、transient=通常返答で上限200件のキャッシュ）・期限（deadlineAt）・claimId・claim期限（claimExpiresAt）を返す。依頼が無ければ request=null。token は必須で、ワーカー用トークンと一致しない・未設定の場合は ok=false で何も渡さない。claimした依頼は返答全文を分割せず1回で生成し（汎用ラッパーには --cache-class に cacheClass をそのまま渡すこと。旧ラッパーが未知引数で失敗したら --cache-class 無しで1回だけ再試行する）、claim期限内に completeVoiceRequest（生成できた場合。ラッパーが標準出力に出した home-voice-cache: の値があれば cacheStatus としてそのまま渡すこと）か failVoiceRequest（失敗した場合。ラッパーが home-voice-cache: 行を出していたら cacheStatus としてそのまま渡すこと）を同じ token・requestId・claimId で1回呼ぶこと。返答文とトークンはログ・チャット・画面に出さないこと。",
+    request: z.object({
+      // required in effect: missing/wrong token is refused
+      token: z.string().max(512).optional().default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      request: z
+        .object({
+          requestId: z.number(),
+          replyText: z.string(),
+          lang: z.enum(["ja", "en"]),
+          // pinned = fixed phrase (unlimited cache),
+          // transient = ordinary reply (bounded cache);
+          // pass to the wrapper as --cache-class verbatim
+          cacheClass: z.enum(["pinned", "transient"]),
+          deadlineAt: z.string(),
+          claimId: z.string(),
+          claimExpiresAt: z.string(),
+          attempts: z.number(),
+        })
+        .nullable(),
+    }),
+    async handler(ctx, args) {
+      if (!(await isVoiceWorkerTokenValid(args.token))) {
+        return { ok: false, request: null };
+      }
+      await sweepExpiredVoiceRequests(ctx);
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      // Oldest claimable first. Eligibility (deadline, attempts,
+      // claim lease) is checked here and again in the conditional
+      // claim update below, so two workers racing the same
+      // request cannot both be handed it: only the update that
+      // still sees the old claim state wins.
+      const candidates = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(
+          and(
+            eq(schema.talkRequests.state, "done"),
+            eq(schema.talkRequests.voiceState, "pending"),
+            isNotNull(schema.talkRequests.voiceRequestedAt),
+            isNotNull(schema.talkRequests.voiceDeadlineAt),
+          ),
+        )
+        .orderBy(
+          asc(schema.talkRequests.voiceRequestedAt),
+          asc(schema.talkRequests.id),
+        )
+        .limit(10);
+      for (const candidate of candidates) {
+        if (
+          !candidate.voiceDeadlineAt ||
+          now.getTime() > candidate.voiceDeadlineAt.getTime() ||
+          candidate.voiceAttempts >= VOICE_WORKER_MAX_ATTEMPTS ||
+          (candidate.voiceClaimId !== null &&
+            candidate.voiceClaimExpiresAt !== null &&
+            now.getTime() <= candidate.voiceClaimExpiresAt.getTime())
+        ) {
+          continue;
+        }
+        if (candidate.replyMessageId === null) continue;
+        const messages = await db
+          .select()
+          .from(schema.chatMessages)
+          .where(eq(schema.chatMessages.id, candidate.replyMessageId));
+        const replyText = messages[0]?.text;
+        if (!replyText) {
+          // a queued request whose reply row is gone can never be
+          // generated; fail it so it does not block the queue
+          await db
+            .update(schema.talkRequests)
+            .set({
+              voiceState: "failed",
+              voiceFailReason: joinVoiceFailReason(
+                candidate.voiceFailReason,
+                "worker-failed",
+              ),
+              voiceUpdatedAt: now,
+            })
+            .where(
+              and(
+                eq(schema.talkRequests.id, candidate.id),
+                eq(schema.talkRequests.voiceState, "pending"),
+              ),
+            );
+          invalidateTalkReplyAndHistory(ctx, candidate.id);
+          continue;
+        }
+        const claimId = crypto.randomUUID();
+        const claimExpiresAt = new Date(
+          Math.min(
+            now.getTime() + VOICE_WORKER_CLAIM_LEASE_MS,
+            candidate.voiceDeadlineAt.getTime(),
+          ),
+        );
+        const claimed = await db
+          .update(schema.talkRequests)
+          .set({
+            voiceClaimId: claimId,
+            voiceClaimExpiresAt: claimExpiresAt,
+            // first claim only: the worker-wait timing measures
+            // enqueue → first pickup, a re-claim does not restart it
+            voiceClaimedAt: candidate.voiceClaimedAt ?? now,
+            voiceAttempts: candidate.voiceAttempts + 1,
+          })
+          .where(
+            and(
+              eq(schema.talkRequests.id, candidate.id),
+              eq(schema.talkRequests.voiceState, "pending"),
+              candidate.voiceClaimId === null
+                ? isNull(schema.talkRequests.voiceClaimId)
+                : eq(
+                    schema.talkRequests.voiceClaimId,
+                    candidate.voiceClaimId,
+                  ),
+            ),
+          )
+          .returning();
+        const row = claimed[0];
+        if (!row) continue; // another worker won this one; try next
+        return {
+          ok: true,
+          request: {
+            requestId: row.id,
+            replyText,
+            lang: row.lang,
+            cacheClass:
+              row.voiceCacheClass ??
+              voiceCacheClassForRoute(row.route) ??
+              "transient",
+            deadlineAt: candidate.voiceDeadlineAt.toISOString(),
+            claimId,
+            claimExpiresAt: claimExpiresAt.toISOString(),
+            attempts: row.voiceAttempts,
+          },
+        };
+      }
+      return { ok: true, request: null };
+    },
+  }),
+
+  completeVoiceRequest: defineAction({
+    description:
+      "認証付き保険音声ワーカー用：claimした音声生成依頼へ、返答全文を一括生成した音声ファイル（audioBase64 に {\"$file\": パス} で渡す。wav/mp3/ogg/m4a、12MB以下、マジックバイト検証あり）と contentType を書き戻す。生成時に汎用ラッパーが標準出力へ home-voice-cache: pinned-hit|pinned-miss|transient-hit|transient-miss|bypass を出した場合は、その値を cacheStatus としてそのまま渡すこと（計測表示で定型／通常とhit／missを区別するため。推測で付けず、出ていなければ省略する）。token・requestId・claimId が現在のclaimと一致し、期限・claim期限内の場合だけ受け付け、音声を保存して voice_state=ready にする。同じ依頼・同じclaimへの再送は冪等で二重保存しない。トークン不一致・claim不一致・期限切れは ok=false で拒否する。返答文とトークンはログ・チャット・画面に出さないこと。",
+    request: z.object({
+      token: z.string().max(512).optional().default(""),
+      requestId: z.number().int().positive(),
+      claimId: z.string().min(1).max(100),
+      contentType: z.enum([
+        "audio/wav",
+        "audio/x-wav",
+        "audio/mpeg",
+        "audio/ogg",
+        "audio/mp4",
+      ]),
+      audioBase64: z.string().min(1).max(17_000_000),
+      // the wrapper's reported cache outcome, verbatim;
+      // omitted = unmeasured (never guessed server-side)
+      cacheStatus: z
+        .enum([
+          "pinned-hit",
+          "pinned-miss",
+          "transient-hit",
+          "transient-miss",
+          "bypass",
+        ])
+        .optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      accepted: z.boolean(),
+      duplicate: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const refuse = { ok: false, accepted: false, duplicate: false };
+      if (!(await isVoiceWorkerTokenValid(args.token))) return refuse;
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(eq(schema.talkRequests.id, args.requestId));
+      const row = rows[0];
+      if (!row || !row.voiceRequestedAt) return refuse;
+      // Idempotent re-send of an already-written-back request:
+      // the same claim is acknowledged without storing again;
+      // any other claim is a mismatch and refused.
+      if (row.voiceState === "ready") {
+        if (row.voiceClaimId !== args.claimId) return refuse;
+        // a re-send may carry the cache outcome the first
+        // write-back omitted; record it without touching the
+        // stored audio (still idempotent)
+        if (args.cacheStatus && !row.voiceCacheStatus) {
+          await db
+            .update(schema.talkRequests)
+            .set({ voiceCacheStatus: args.cacheStatus })
+            .where(eq(schema.talkRequests.id, row.id));
+          invalidateTalkReply(ctx, row.id);
+        }
+        return { ok: true, accepted: true, duplicate: true };
+      }
+      if (row.voiceState !== "pending") return refuse;
+      const now = new Date();
+      if (
+        row.voiceClaimId !== args.claimId ||
+        !row.voiceDeadlineAt ||
+        now.getTime() > row.voiceDeadlineAt.getTime() ||
+        !row.voiceClaimExpiresAt ||
+        now.getTime() > row.voiceClaimExpiresAt.getTime()
+      ) {
+        // claim mismatch or expired: refuse, and let the expiry
+        // sweep fail the request if its wait is over
+        await expireVoiceRequestIfNeeded(ctx, row);
+        return refuse;
+      }
+      const bytes = decodeBase64(args.audioBase64);
+      if (
+        !bytes ||
+        bytes.length < 100 ||
+        bytes.length > VOICE_MAX_AUDIO_BYTES ||
+        !looksLikeAudio(bytes, args.contentType)
+      ) {
+        return refuse;
+      }
+      if (row.replyMessageId === null) return refuse;
+      const messages = await db
+        .select()
+        .from(schema.chatMessages)
+        .where(eq(schema.chatMessages.id, row.replyMessageId));
+      const replyText = messages[0]?.text;
+      if (!replyText) return refuse;
+      const existing = await db
+        .select()
+        .from(schema.talkVoiceChunks)
+        .where(eq(schema.talkVoiceChunks.requestId, row.id));
+      const duplicate = existing.some((c) => c.seq === 0);
+      if (!duplicate) {
+        const ext = VOICE_CONTENT_TYPES[args.contentType];
+        const blobKey = `talk-voice/${row.id}/0.${ext}`;
+        await ctx.blobs.put(blobKey, bytes, {
+          contentType: args.contentType,
+        });
+        await db.insert(schema.talkVoiceChunks).values({
+          requestId: row.id,
+          seq: 0,
+          text: replyText,
+          blobKey,
+          contentType: args.contentType,
+        });
+      }
+      // Conditional flip: only the still-current claim can mark
+      // the request ready (a re-claim in between wins instead).
+      const updated = await db
+        .update(schema.talkRequests)
+        .set({
+          voiceState: "ready",
+          voiceTotal: 1,
+          voiceFailReason: null,
+          // reported cache outcome only; an omitted report
+          // leaves whatever was recorded (normally null)
+          voiceCacheStatus: args.cacheStatus ?? row.voiceCacheStatus,
+          voiceCompletedAt: now,
+          voiceUpdatedAt: now,
+        })
+        .where(
+          and(
+            eq(schema.talkRequests.id, row.id),
+            eq(schema.talkRequests.voiceState, "pending"),
+            eq(schema.talkRequests.voiceClaimId, args.claimId),
+          ),
+        )
+        .returning();
+      if (!updated[0]) {
+        // lost the race: if the winner already made it ready
+        // under this same claim it is a duplicate, else refused
+        const after = await db
+          .select()
+          .from(schema.talkRequests)
+          .where(eq(schema.talkRequests.id, row.id));
+        return after[0]?.voiceState === "ready" &&
+          after[0]?.voiceClaimId === args.claimId
+          ? { ok: true, accepted: true, duplicate: true }
+          : refuse;
+      }
+      // Event: the waiting page refetches this request at once
+      // and starts playback. No history invalidation: the
+      // reply stays masked until playback starts (partial
+      // updates only).
+      invalidateTalkReply(ctx, row.id);
+      return { ok: true, accepted: true, duplicate };
+    },
+  }),
+
+  failVoiceRequest: defineAction({
+    description:
+      "認証付き保険音声ワーカー用：claimした音声生成依頼の生成に失敗したことを知らせる。token・requestId・claimId が現在のclaimと一致する場合だけ受け付け、voice_state=failed にして画面が端末音声へフォールバックできるようにする。reason は短い失敗コード（例 worker-failed、worker-tts-error。英小文字・数字・ハイフンのみ、41文字以内）で、返答文・パス・コマンド出力は入れないこと。生成時に汎用ラッパーが標準出力へ home-voice-cache: pinned-hit|pinned-miss|transient-hit|transient-miss|bypass を出していた場合は、その値を cacheStatus としてそのまま渡すこと（失敗でもキャッシュ結果を計測に残すため。推測で付けず、出ていなければ省略する）。既に failed の依頼への再送は冪等。トークン不一致・claim不一致は ok=false で拒否する。",
+    request: z.object({
+      token: z.string().max(512).optional().default(""),
+      requestId: z.number().int().positive(),
+      claimId: z.string().min(1).max(100),
+      reason: z
+        .string()
+        .regex(/^[a-z0-9][a-z0-9-]{0,40}$/)
+        .optional(),
+      // the wrapper's home-voice-cache: value, when it printed
+      // one before failing — recorded like complete's, so a
+      // failed generation still says what the cache did
+      cacheStatus: z
+        .enum([
+          "pinned-hit",
+          "pinned-miss",
+          "transient-hit",
+          "transient-miss",
+          "bypass",
+        ])
+        .optional(),
+    }),
+    response: z.object({ ok: z.boolean(), accepted: z.boolean() }),
+    async handler(ctx, args) {
+      const refuse = { ok: false, accepted: false };
+      if (!(await isVoiceWorkerTokenValid(args.token))) return refuse;
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(eq(schema.talkRequests.id, args.requestId));
+      const row = rows[0];
+      if (!row || !row.voiceRequestedAt) return refuse;
+      if (row.voiceClaimId !== args.claimId) return refuse;
+      if (row.voiceState === "failed") {
+        return { ok: true, accepted: true };
+      }
+      if (row.voiceState !== "pending") return refuse;
+      const now = new Date();
+      const updated = await db
+        .update(schema.talkRequests)
+        .set({
+          voiceState: "failed",
+          // keep the daemon leg's codes in front of the
+          // insurance leg's, so both failures stay visible
+          voiceFailReason: joinVoiceFailReason(
+            row.voiceFailReason,
+            args.reason ?? "worker-failed",
+          ),
+          // keep an already-recorded outcome; only fill in
+          // when the daemon leg reported none
+          voiceCacheStatus: row.voiceCacheStatus ?? args.cacheStatus ?? null,
+          voiceUpdatedAt: now,
+        })
+        .where(
+          and(
+            eq(schema.talkRequests.id, row.id),
+            eq(schema.talkRequests.voiceState, "pending"),
+            eq(schema.talkRequests.voiceClaimId, args.claimId),
+          ),
+        )
+        .returning();
+      if (!updated[0]) return refuse;
+      // The device-voice fallback is about to start: the
+      // waiting page refetches at once, and the history may
+      // refresh (still masked until that playback starts).
+      invalidateTalkReplyAndHistory(ctx, row.id);
+      return { ok: true, accepted: true };
+    },
+  }),
+
+  markTalkVoiceStarted: defineAction({
+    description:
+      "画面が、返答の音声（生成音声、または端末音声フォールバック）が実際に再生開始したことを知らせる。それまでは吹き出しもチャット履歴も「…」のみで返答文は出さないため、再生開始の記録で履歴のマスクが外れる。往復計測の内訳（timings、保存→再生開始・合計を含む）を返す。所有者専用。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      timings: talkTimingsOut.nullable(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) return { ok: false, timings: null };
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.talkRequests)
+        .where(eq(schema.talkRequests.id, args.requestId));
+      const row = rows[0];
+      if (!row) return { ok: false, timings: null };
+      const startedAt = row.voiceStartedAt ?? new Date();
+      if (!row.voiceStartedAt) {
+        await db
+          .update(schema.talkRequests)
+          .set({ voiceStartedAt: startedAt })
+          .where(eq(schema.talkRequests.id, row.id));
+      }
+      invalidateTalkReplyAndHistory(ctx, row.id);
+      return {
+        ok: true,
+        timings: talkTimings({ ...row, voiceStartedAt: startedAt }),
+      };
     },
   }),
 
   getChatHistory: defineAction({
     description:
-      `${CHARACTER_NAME}とのチャット履歴（入力と返答、直近200件を古い順）を返す。所有者専用で、所有者以外には available=false を返す。`,
+      `${CHARACTER_NAME}とのチャット履歴（入力と返答、直近200件を古い順）を返す。音声オンで送った直近の返答は、音声が実際に再生開始するまで「…」にマスクされる（音声が流れる前に発言内容が見えないようにするため）。所有者専用で、所有者以外には available=false を返す。`,
     request: z.object({}),
     response: z.object({
       available: z.boolean(),
@@ -248,15 +3871,838 @@ export const Actions = {
         .from(schema.chatMessages)
         .orderBy(desc(schema.chatMessages.id))
         .limit(200);
+      // Mask the latest reply while its voice has not started
+      // playing yet: with the voice on, the words must not be
+      // readable in the history before they are heard. The mask
+      // lifts when the client reports playback start
+      // (markTalkVoiceStarted), when a newer talk supersedes
+      // this one, or once the reply is no longer fresh.
+      const latestTalk = await db
+        .select()
+        .from(schema.talkRequests)
+        .orderBy(desc(schema.talkRequests.id))
+        .limit(1);
+      const talk = latestTalk[0];
+      const talkFreshAt = Math.max(
+        talk?.updatedAt?.getTime() ?? 0,
+        talk?.voiceUpdatedAt?.getTime() ?? 0,
+        talk?.createdAt.getTime() ?? 0,
+      );
+      const maskedId =
+        talk &&
+        talk.state === "done" &&
+        talk.voiceRequested &&
+        talk.replyMessageId !== null &&
+        !talk.voiceStartedAt &&
+        Date.now() - talkFreshAt <= VOICE_MASK_MS
+          ? talk.replyMessageId
+          : null;
       return {
         available: true,
         messages: recent.reverse().map((m) => ({
           id: m.id,
           role: normaliseRole(m.role),
-          text: m.text,
+          text: m.id === maskedId ? "…" : m.text,
           createdAt: m.createdAt.toISOString(),
         })),
       };
+    },
+  }),
+
+  getLightConfig: defineAction({
+    description:
+      "電気の設定（リアル連動トグル、同期間隔と最終同期時刻、各回路に紐づけたHomeKit照明、取得済みHomeKit照明一覧）だけを返す。画面は設定・紐付け・一覧が変わった時だけこれを読み直す。所有者専用で、所有者以外には available=false を返す。",
+    request: z.object({}),
+    response: lightConfigOut,
+    async handler(ctx): Promise<z.infer<typeof lightConfigOut>> {
+      return loadLightConfig(ctx);
+    },
+  }),
+
+  getLightRoom: defineAction({
+    description:
+      "部屋の電気4系統（ベッドライト／ソファーライト／フロアランプ／照明）のオンオフだけを返す。所有者専用で、所有者以外には available=false を返す。",
+    request: z.object({}),
+    response: lightRoomOut,
+    async handler(ctx): Promise<z.infer<typeof lightRoomOut>> {
+      return loadLightRoom(ctx);
+    },
+  }),
+
+  getLightJob: defineAction({
+    description:
+      "実行中の電気ジョブ（取得／操作／同期）と、その許可待ち報告（awaitingApproval／awaitingApprovalAt、サーバー時刻 serverNow 付き）、ジョブ往復計測（開始→許可報告→操作完了→結果保存の実測区間、未計測はnull）、直近の結果だけを返す小さい読み取り。画面はジョブ実行中これだけをポーリングし、電気ウィンドウ全体は読み直さない。所有者専用で、所有者以外には available=false を返す。",
+    request: z.object({}),
+    response: lightJobOut,
+    async handler(ctx): Promise<z.infer<typeof lightJobOut>> {
+      return loadLightJob(ctx);
+    },
+  }),
+
+  getLights: defineAction({
+    description:
+      "電気ウィンドウの状態をまとめて返す互換用読み取り（オンオフ、リアル連動、同期間隔、各回路の紐付け、取得済み一覧、実行中ジョブ、直近の結果）。画面は通常 getLightConfig／getLightRoom／getLightJob の分割読み取りを使う。所有者専用で、所有者以外には available=false を返す。",
+    request: z.object({}),
+    response: z.object({
+      available: z.boolean(),
+      serverNow: z.string(),
+      realLink: z.boolean(),
+      syncIntervalMin: z.number(),
+      lastSyncAt: z.string().nullable(),
+      circuits: z.array(
+        z.object({
+          circuit: circuitSchema,
+          on: z.boolean(),
+          links: z.array(
+            z.object({
+              id: z.number(),
+              name: z.string(),
+              room: z.string().nullable(),
+            }),
+          ),
+        }),
+      ),
+      accessories: lightConfigOut.shape.accessories,
+      accessoriesUpdatedAt: z.string().nullable(),
+      pending: lightJobOut.shape.pending,
+      lastResult: lightJobOut.shape.lastResult,
+    }),
+    async handler(ctx) {
+      const [config, room, job] = await Promise.all([
+        loadLightConfig(ctx),
+        loadLightRoom(ctx),
+        loadLightJob(ctx),
+      ]);
+      return {
+        available: config.available,
+        serverNow: job.serverNow,
+        realLink: config.realLink,
+        syncIntervalMin: config.syncIntervalMin,
+        lastSyncAt: config.lastSyncAt,
+        circuits: config.circuits.map((c) => ({
+          circuit: c.circuit,
+          on: room[c.circuit],
+          links: c.links,
+        })),
+        accessories: config.accessories,
+        accessoriesUpdatedAt: config.accessoriesUpdatedAt,
+        pending: job.pending,
+        lastResult: job.lastResult,
+      };
+    },
+  }),
+
+  setRoomLight: defineAction({
+    description:
+      "部屋の電気（ベッドライト／ソファーライト／フロアランプ／照明のいずれか）をオン／オフして保存する。リアル連動がオンでHomeKit照明が紐づいている場合は、背景エージェントを起動して紐づけた照明すべて（1回路に複数可）を同時に切り替えさせる。所有者専用。",
+    request: z.object({
+      circuit: circuitSchema,
+      on: z.boolean(),
+    }),
+    response: z.object({
+      // off: real link off / no-links: on but nothing linked /
+      // pending: agent operating the real lights / busy: another
+      // light job is running / failed: agent could not start /
+      // unavailable: not the owner
+      realStatus: z.enum([
+        "off",
+        "no-links",
+        "pending",
+        "busy",
+        "failed",
+        "unavailable",
+      ]),
+      requestId: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) {
+        return { realStatus: "unavailable" as const, requestId: null };
+      }
+      const db = ctx.db<typeof schema>();
+      const settings = await loadLightSettings(ctx);
+      await db
+        .update(schema.lightSettings)
+        .set({ ...circuitUpdate(args.circuit, args.on), updatedAt: new Date() })
+        .where(eq(schema.lightSettings.id, 1));
+      // no invalidation: the client already flipped the room
+      // and seeds its room/job queries from this result. The
+      // real-side job is the shared spawnRealLightJob (saved
+      // accessory ids, one steps call), the same one the chat
+      // fast route starts.
+      return spawnRealLightJob(ctx, {
+        settings,
+        target: args.circuit,
+        on: args.on,
+      });
+    },
+  }),
+
+  setAllRoomLights: defineAction({
+    description:
+      "部屋の電気（ベッドライト／ソファーライト／フロアランプ／照明）を全部まとめてオン／オフして保存する。リアル連動がオンでHomeKit照明が紐づいている場合は、背景エージェントを起動して紐づけた照明すべてを同時に切り替えさせる。所有者専用。",
+    request: z.object({ on: z.boolean() }),
+    response: z.object({
+      // same real-link status shape as setRoomLight
+      realStatus: z.enum([
+        "off",
+        "no-links",
+        "pending",
+        "busy",
+        "failed",
+        "unavailable",
+      ]),
+      requestId: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) {
+        return { realStatus: "unavailable" as const, requestId: null };
+      }
+      const db = ctx.db<typeof schema>();
+      const settings = await loadLightSettings(ctx);
+      await db
+        .update(schema.lightSettings)
+        .set({
+          bedOn: args.on,
+          sofaOn: args.on,
+          floorOn: args.on,
+          mainOn: args.on,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.lightSettings.id, 1));
+      // no invalidation: see setRoomLight; shared real-side
+      // job (de-duplicated targets, one steps call)
+      return spawnRealLightJob(ctx, {
+        settings,
+        target: "all",
+        on: args.on,
+      });
+    },
+  }),
+
+  setRealLink: defineAction({
+    description:
+      "リアル連動トグルを保存する。オンの間、部屋の電気のオン／オフに合わせて紐づけたHomeKit照明も切り替わり、設定間隔の双方向同期でリアルの状態が部屋にも反映される。所有者専用。",
+    request: z.object({ enabled: z.boolean() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) return { ok: false };
+      const db = ctx.db<typeof schema>();
+      await loadLightSettings(ctx);
+      await db
+        .update(schema.lightSettings)
+        .set({ realLink: args.enabled, updatedAt: new Date() })
+        .where(eq(schema.lightSettings.id, 1));
+      // no invalidation: the client updates its config query
+      // from the toggle it just made
+      return { ok: true };
+    },
+  }),
+
+  setSyncInterval: defineAction({
+    description:
+      "双方向同期の間隔（分、0で自動同期オフ）を保存する。ホームを開いている間、リアル連動がオンならこの間隔でHomeKit照明の状態を確認し、部屋の電気をリアルの状態に合わせる。所有者専用。",
+    request: z.object({
+      minutes: z.number().int().min(0).max(120),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) return { ok: false };
+      const db = ctx.db<typeof schema>();
+      await loadLightSettings(ctx);
+      await db
+        .update(schema.lightSettings)
+        .set({ syncIntervalMin: args.minutes, updatedAt: new Date() })
+        .where(eq(schema.lightSettings.id, 1));
+      // no invalidation: see setRealLink
+      return { ok: true };
+    },
+  }),
+
+  addLightLink: defineAction({
+    description:
+      "部屋の電気（ベッドライト／ソファーライト／フロアランプ／照明）にHomeKit照明を1つ紐づける。1つの回路には複数の照明を紐づけられるが、同じHomeKit照明は最大1つの回路にだけ所属できる。別の回路に既に紐づいている照明の追加はサーバー側でも拒否し、理由（accessory-linked）を返す（画面側でも該当候補は理由付きでdisable表示される）。紐づけを外せば他の回路でも再び選べる。取得済み一覧にある照明だけを紐づけられる。所有者専用。",
+    request: z.object({
+      circuit: circuitSchema,
+      accessoryName: z.string().trim().min(1).max(120),
+      roomName: z.string().trim().max(120).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      // why a link was refused; null on success
+      reason: z
+        .enum([
+          "accessory-linked",
+          "unknown-accessory",
+          "unavailable",
+        ])
+        .nullable(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx))
+        return { ok: false, reason: "unavailable" as const };
+      const db = ctx.db<typeof schema>();
+      const known = await db
+        .select()
+        .from(schema.homekitAccessories)
+        .where(eq(schema.homekitAccessories.name, args.accessoryName));
+      const match =
+        known.find((a) => (a.roomName ?? null) === args.roomName) ?? known[0];
+      if (!match) return { ok: false, reason: "unknown-accessory" as const };
+      // One circuit per accessory (several accessories per
+      // circuit stay allowed), enforced here as well as in the
+      // UI (the UI disables candidates linked elsewhere, but a
+      // stale window or a direct action call must not be able
+      // to break it; the unique indexes from migration 0014
+      // are the last line).
+      // An accessory is the same one when the stored id matches
+      // or name + room matches (ids may be missing on old rows).
+      const allLinks = await db.select().from(schema.lightLinks);
+      const sameAccessory = (l: (typeof allLinks)[number]) =>
+        (match.accessoryId !== null &&
+          l.accessoryId !== null &&
+          l.accessoryId === match.accessoryId) ||
+        (l.accessoryName === match.name &&
+          (l.roomName ?? "") === (match.roomName ?? ""));
+      const already = allLinks.find(
+        (l) => l.circuit === args.circuit && sameAccessory(l),
+      );
+      if (already) {
+        // idempotent re-link of the same pair; backfill/refresh
+        // the stored id from the discovered row, unless another
+        // link already carries that id (unique index)
+        if (
+          match.accessoryId &&
+          already.accessoryId !== match.accessoryId &&
+          !allLinks.some(
+            (l) => l.id !== already.id && l.accessoryId === match.accessoryId,
+          )
+        ) {
+          await db
+            .update(schema.lightLinks)
+            .set({ accessoryId: match.accessoryId })
+            .where(eq(schema.lightLinks.id, already.id));
+        }
+        return { ok: true, reason: null };
+      }
+      if (allLinks.some(sameAccessory)) {
+        return { ok: false, reason: "accessory-linked" as const };
+      }
+      await db.insert(schema.lightLinks).values({
+        circuit: args.circuit,
+        accessoryName: match.name,
+        roomName: match.roomName,
+        accessoryId: match.accessoryId,
+      });
+      // no invalidation: the client refreshes only its
+      // config query for the new link
+      return { ok: true, reason: null };
+    },
+  }),
+
+  removeLightLink: defineAction({
+    description:
+      "部屋の電気へのHomeKit照明の紐づけを1つ外す。所有者専用。",
+    request: z.object({ linkId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) return { ok: false };
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.lightLinks)
+        .where(eq(schema.lightLinks.id, args.linkId));
+      // no invalidation: see addLightLink
+      return { ok: true };
+    },
+  }),
+
+  discoverAccessories: defineAction({
+    description:
+      "背景エージェントを起動してHomeKitの照明一覧を取得させ、設定で紐づけを選べるよう保存させる（結果は saveDiscoveredAccessories で書き戻される）。最短1分間隔。所有者専用。",
+    request: z.object({}),
+    response: z.object({
+      status: z.enum(["pending", "busy", "unavailable", "failed"]),
+      requestId: z.number().nullable(),
+    }),
+    async handler(ctx) {
+      if (!isOwnerViewer(ctx)) {
+        return { status: "unavailable" as const, requestId: null };
+      }
+      if (await loadPendingLight(ctx)) {
+        return { status: "busy" as const, requestId: null };
+      }
+      const db = ctx.db<typeof schema>();
+      const recent = await db
+        .select()
+        .from(schema.lightRequests)
+        .where(eq(schema.lightRequests.kind, "discover"))
+        .orderBy(desc(schema.lightRequests.id))
+        .limit(1);
+      if (
+        recent[0] &&
+        Date.now() - recent[0].createdAt.getTime() <
+          LIGHT_DISCOVER_MIN_INTERVAL_MS
+      ) {
+        return { status: "busy" as const, requestId: null };
+      }
+      const { requestId, started } = await spawnLightJob(ctx, {
+        kind: "discover",
+        circuit: null,
+        targetOn: null,
+        expectsAction: "saveDiscoveredAccessories",
+        prompt: (nonce, id) =>
+          lightDiscoverPrompt({ slug: SPACE_SLUG, nonce, requestId: id }),
+      });
+      return {
+        status: started ? ("pending" as const) : ("failed" as const),
+        requestId,
+      };
+    },
+  }),
+
+  requestLightSync: defineAction({
+    description:
+      "双方向同期を1回実行する：背景エージェントが紐づけたHomeKit照明の現在のオン／オフを確認し、部屋の電気をリアルの状態に合わせる（結果は saveLightSync で書き戻される）。リアル連動がオフ、または紐づけがない場合は何もしない。最短1分間隔。所有者専用。",
+    request: z.object({
+      // automatic (interval / on-open) vs the settings button;
+      // automatic checks also respect the configured interval
+      auto: z.boolean().default(false),
+    }),
+    response: z.object({
+      status: z.enum([
+        "pending",
+        "busy",
+        "skipped",
+        "unavailable",
+        "failed",
+      ]),
+      requestId: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) {
+        return { status: "unavailable" as const, requestId: null };
+      }
+      const db = ctx.db<typeof schema>();
+      const settings = await loadLightSettings(ctx);
+      if (!settings.realLink) {
+        return { status: "skipped" as const, requestId: null };
+      }
+      if (args.auto) {
+        if (settings.syncIntervalMin <= 0) {
+          return { status: "skipped" as const, requestId: null };
+        }
+        const last = settings.lastSyncAt?.getTime() ?? 0;
+        if (Date.now() - last < settings.syncIntervalMin * 60 * 1000) {
+          return { status: "skipped" as const, requestId: null };
+        }
+      }
+      const links = await db.select().from(schema.lightLinks);
+      if (links.length === 0) {
+        return { status: "skipped" as const, requestId: null };
+      }
+      if (await loadPendingLight(ctx)) {
+        return { status: "busy" as const, requestId: null };
+      }
+      const recent = await db
+        .select()
+        .from(schema.lightRequests)
+        .where(eq(schema.lightRequests.kind, "sync"))
+        .orderBy(desc(schema.lightRequests.id))
+        .limit(1);
+      if (
+        recent[0] &&
+        Date.now() - recent[0].createdAt.getTime() <
+          LIGHT_SYNC_MIN_INTERVAL_MS
+      ) {
+        return { status: "busy" as const, requestId: null };
+      }
+      const circuits = CIRCUITS.map((circuit) => ({
+        circuit,
+        targets: links
+          .filter((l) => l.circuit === circuit)
+          .map((l) => ({
+            name: l.accessoryName,
+            room: l.roomName,
+            accessoryId: l.accessoryId,
+          })),
+      })).filter((c) => c.targets.length > 0);
+      const { requestId, started } = await spawnLightJob(ctx, {
+        kind: "sync",
+        circuit: null,
+        targetOn: null,
+        auto: args.auto,
+        expectsAction: "saveLightSync",
+        prompt: (nonce, id) =>
+          lightSyncPrompt({
+            slug: SPACE_SLUG,
+            nonce,
+            requestId: id,
+            circuits,
+          }),
+      });
+      return {
+        status: started ? ("pending" as const) : ("failed" as const),
+        requestId,
+      };
+    },
+  }),
+
+  reportLightAwaitingApproval: defineAction({
+    description:
+      "背景エージェントがHomeKitコマンドの直前に呼ぶコールバック。許可カード待ちの間エージェントはコマンドの中で止まっていて報告できないため、事前報告が唯一の経路。コマンドが戻ったら（許可・拒否・失敗いずれでも）速やかに clear=true で報告を取り下げ、許可済みの状態で案内ウィンドウが出続けないようにすること。連続するコマンドは1回の報告でまとめてよいが、結果保存以外の作業に移る前には必ず clear し、後でまたコマンドを実行する時は改めて報告する。画面側は手動ジョブでは報告がサーバー時刻で15秒を超えて続いた場合にだけメインチャット確認の案内ウィンドウを出すので、許可不要・許可済みで猶予内に終わったジョブでは出ない（5秒基準ではない。画面が自動で始める双方向同期では、起動直後に案内が出ないよう表示自体をしない）。最終結果が保存されると自動で閉じる。requestId と nonce が一致する呼び出しだけを受け付ける。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      nonce: z.string().min(1).max(100),
+      clear: z.boolean().optional(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const row = await loadLightCallback(ctx, args.requestId, args.nonce);
+      if (!row) return { ok: false };
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      // Finished job: sweep any flag left standing (see
+      // reportTalkAwaitingApproval for the full rationale).
+      // No invalidation either way: the client's small job
+      // poll picks the flag up, instead of every report
+      // refetching the whole light window.
+      if (row.state !== "pending") {
+        if (row.awaitingApproval) {
+          await db
+            .update(schema.lightRequests)
+            .set({ awaitingApproval: false, updatedAt: now })
+            .where(eq(schema.lightRequests.id, row.id));
+        }
+        return { ok: true };
+      }
+      if (args.clear) {
+        if (row.awaitingApproval) {
+          await db
+            .update(schema.lightRequests)
+            .set({
+              awaitingApproval: false,
+              // the HomeKit command returned: report → clear
+              // is the command's own measured span
+              approvalClearedAt: now,
+              updatedAt: now,
+            })
+            .where(eq(schema.lightRequests.id, row.id));
+        }
+        return { ok: true };
+      }
+      if (row.awaitingApproval) return { ok: true };
+      await db
+        .update(schema.lightRequests)
+        .set({
+          awaitingApproval: true,
+          awaitingApprovalAt: now,
+          approvalClearedAt: null,
+          updatedAt: now,
+        })
+        .where(eq(schema.lightRequests.id, row.id));
+      return { ok: true };
+    },
+  }),
+
+  saveDiscoveredAccessories: defineAction({
+    description:
+      "背景エージェントが取得したHomeKit照明一覧（名前・部屋・種類・オンオフ・到達可否・アクセサリID）を保存するコールバック。discoverAccessories が発行した requestId と nonce が一致する呼び出しだけを受け付け、一覧を丸ごと置き換える。アクセサリIDは所有者DBにだけ保存し、クライアント応答・画面・gitには出さない（次回以降の操作で名前解決の往復を省略するため）。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      nonce: z.string().min(1).max(100),
+      accessories: z
+        .array(
+          z.object({
+            name: z.string().trim().min(1).max(120),
+            room: z.string().trim().max(120).nullable().optional(),
+            kind: z.string().trim().max(60).nullable().optional(),
+            isOn: z.boolean().nullable().optional(),
+            reachable: z.boolean().nullable().optional(),
+            accessoryId: z.string().trim().min(1).max(200).nullable().optional(),
+          }),
+        )
+        .max(80),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const row = await loadLightCallback(ctx, args.requestId, args.nonce);
+      if (!row) return { ok: false };
+      if (row.state === "done") return { ok: true };
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      // de-duplicate by name+room, keeping the first report
+      const seen = new Set<string>();
+      const unique = args.accessories.filter((a) => {
+        const key = `${a.name}\n${a.room ?? ""}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      await db.delete(schema.homekitAccessories);
+      for (const a of unique) {
+        await db.insert(schema.homekitAccessories).values({
+          name: a.name,
+          roomName: a.room ?? null,
+          accessoryId: a.accessoryId ?? null,
+          kind: a.kind ?? null,
+          isOn: a.isOn ?? null,
+          reachable: a.reachable ?? null,
+          updatedAt: now,
+        });
+      }
+      // Backfill existing links with the freshly discovered ids
+      // (matched by name + room), so links saved before ids were
+      // stored also skip name resolution from the next job on.
+      // Never write an id another link already
+      // carries (unique index) — that would mean the discovered
+      // list renamed/reassigned an accessory, and guessing
+      // which link owns it could switch the wrong light.
+      const links = await db.select().from(schema.lightLinks);
+      for (const link of links) {
+        const match = unique.find(
+          (a) =>
+            a.name === link.accessoryName &&
+            (a.room ?? null) === (link.roomName ?? null),
+        );
+        if (
+          match?.accessoryId &&
+          link.accessoryId !== match.accessoryId &&
+          !links.some(
+            (l) => l.id !== link.id && l.accessoryId === match.accessoryId,
+          )
+        ) {
+          await db
+            .update(schema.lightLinks)
+            .set({ accessoryId: match.accessoryId })
+            .where(eq(schema.lightLinks.id, link.id));
+          link.accessoryId = match.accessoryId;
+        }
+      }
+      await db
+        .update(schema.lightRequests)
+        .set({
+          state: "done",
+          ok: true,
+          note: null,
+          awaitingApproval: false,
+          finishedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(schema.lightRequests.id, row.id));
+      await stampTalkLightJobDone(ctx, row.id, true, now);
+      // final result: only the parts that changed
+      invalidateKeys(ctx, [
+        ["lights", "config"],
+        ["lights", "job"],
+      ]);
+      return { ok: true };
+    },
+  }),
+
+  saveLightResult: defineAction({
+    description:
+      "背景エージェントが電気操作（紐づけたHomeKit照明のオン／オフ）の結果、または取得・同期の失敗を保存するコールバック。requestId と nonce が一致する呼び出しだけを受け付ける。確認できた照明の状態も一覧へ反映する。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      nonce: z.string().min(1).max(100),
+      ok: z.boolean(),
+      note: z.string().trim().max(200).nullable().optional(),
+      states: z
+        .array(
+          z.object({
+            name: z.string().trim().min(1).max(120),
+            isOn: z.boolean(),
+            accessoryId: z
+              .string()
+              .trim()
+              .min(1)
+              .max(200)
+              .nullable()
+              .optional(),
+          }),
+        )
+        .max(80)
+        .optional(),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const row = await loadLightCallback(ctx, args.requestId, args.nonce);
+      if (!row) return { ok: false };
+      if (row.state === "done") return { ok: true };
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const allLinks = await db.select().from(schema.lightLinks);
+      for (const s of args.states ?? []) {
+        await db
+          .update(schema.homekitAccessories)
+          .set({
+            isOn: s.isOn,
+            ...(s.accessoryId ? { accessoryId: s.accessoryId } : {}),
+            updatedAt: now,
+          })
+          .where(eq(schema.homekitAccessories.name, s.name));
+        if (s.accessoryId) {
+          // Backfill the link's id only when the target link is
+          // unambiguous (this job's circuit, or a single name
+          // match for the "all" job) and no other link already
+          // carries the id — unique index, and a
+          // guessed owner could switch the wrong light.
+          const candidates = allLinks.filter(
+            (l) =>
+              l.accessoryName === s.name &&
+              (row.circuit === null || l.circuit === row.circuit),
+          );
+          const target = candidates.length === 1 ? candidates[0] : undefined;
+          if (
+            target &&
+            target.accessoryId !== s.accessoryId &&
+            !allLinks.some(
+              (l) => l.id !== target.id && l.accessoryId === s.accessoryId,
+            )
+          ) {
+            await db
+              .update(schema.lightLinks)
+              .set({ accessoryId: s.accessoryId })
+              .where(eq(schema.lightLinks.id, target.id));
+            target.accessoryId = s.accessoryId;
+          }
+        }
+      }
+      await db
+        .update(schema.lightRequests)
+        .set({
+          state: "done",
+          ok: args.ok,
+          note: args.note ?? null,
+          awaitingApproval: false,
+          finishedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(schema.lightRequests.id, row.id));
+      await stampTalkLightJobDone(ctx, row.id, args.ok, now);
+      // Final result: invalidate only the small job query the
+      // watcher polls. Invalidating config here refetched the
+      // whole settings/accessory list and re-rendered the
+      // near-fullscreen frosted light window (backdrop
+      // recomposite over the animated room) at the exact
+      // moment the operation finished — the whole-screen
+      // flash that read as a reload after every HomeKit
+      // operation. Confirmed accessory states ride along on
+      // the next discovery/sync/open refresh instead; the
+      // operating label and failure note come from the job
+      // result, which is all the completion needs to show.
+      ctx.invalidateQueries({ queryKey: ["lights", "job"] });
+      return { ok: true };
+    },
+  }),
+
+  saveLightSync: defineAction({
+    description:
+      "背景エージェントが確認した紐づけ照明の現在状態を保存し、部屋の電気をリアルの状態に合わせるコールバック（双方向同期）。回路ごとに、紐づけた照明のどれか1つでもオンなら部屋もオン、すべてオフなら部屋もオフ。requestId と nonce が一致する呼び出しだけを受け付ける。",
+    request: z.object({
+      requestId: z.number().int().positive(),
+      nonce: z.string().min(1).max(100),
+      circuits: z
+        .array(
+          z.object({
+            circuit: circuitSchema,
+            states: z
+              .array(
+                z.object({
+                  name: z.string().trim().min(1).max(120),
+                  isOn: z.boolean(),
+                  accessoryId: z
+                    .string()
+                    .trim()
+                    .min(1)
+                    .max(200)
+                    .nullable()
+                    .optional(),
+                }),
+              )
+              .max(80),
+          }),
+        )
+        .max(4),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      const row = await loadLightCallback(ctx, args.requestId, args.nonce);
+      if (!row) return { ok: false };
+      if (row.state === "done") return { ok: true };
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const settings = await loadLightSettings(ctx);
+      // Only follow the real state while real link is on, and not
+      // over a room toggle the user made after this sync started
+      // (their newer intent wins; the next sync reconciles).
+      const applyToRoom =
+        settings.realLink &&
+        (!settings.updatedAt ||
+          settings.updatedAt.getTime() <= row.createdAt.getTime());
+      const roomUpdate: Partial<LightSettingsRow> = {};
+      const allLinks = await db.select().from(schema.lightLinks);
+      for (const c of args.circuits) {
+        for (const s of c.states) {
+          await db
+            .update(schema.homekitAccessories)
+            .set({
+              isOn: s.isOn,
+              ...(s.accessoryId ? { accessoryId: s.accessoryId } : {}),
+              updatedAt: now,
+            })
+            .where(eq(schema.homekitAccessories.name, s.name));
+          if (s.accessoryId) {
+            // same collision-safe backfill as saveLightResult,
+            // scoped to this circuit's link of that name
+            const target = allLinks.find(
+              (l) => l.circuit === c.circuit && l.accessoryName === s.name,
+            );
+            if (
+              target &&
+              target.accessoryId !== s.accessoryId &&
+              !allLinks.some(
+                (l) => l.id !== target.id && l.accessoryId === s.accessoryId,
+              )
+            ) {
+              await db
+                .update(schema.lightLinks)
+                .set({ accessoryId: s.accessoryId })
+                .where(eq(schema.lightLinks.id, target.id));
+              target.accessoryId = s.accessoryId;
+            }
+          }
+        }
+        if (applyToRoom && c.states.length > 0) {
+          const on = c.states.some((s) => s.isOn);
+          Object.assign(roomUpdate, circuitUpdate(c.circuit, on));
+        }
+      }
+      await db
+        .update(schema.lightSettings)
+        .set({ ...roomUpdate, lastSyncAt: now })
+        .where(eq(schema.lightSettings.id, 1));
+      await db
+        .update(schema.lightRequests)
+        .set({
+          state: "done",
+          ok: true,
+          note: null,
+          awaitingApproval: false,
+          finishedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(schema.lightRequests.id, row.id));
+      await stampTalkLightJobDone(ctx, row.id, true, now);
+      // Final result: room circuits + job only (see
+      // saveLightResult for why config is not invalidated at
+      // completion — it re-rendered the whole frosted window
+      // and flashed the screen like a reload). Sync time /
+      // accessory states refresh on the next open/discovery.
+      invalidateKeys(ctx, [
+        ["lights", "room"],
+        ["lights", "job"],
+      ]);
+      return { ok: true };
     },
   }),
 
@@ -358,7 +4804,7 @@ export const Actions = {
         taskStatusCheckPrompt(SPACE_SLUG, nonce, args.lang),
         { expectsAction: "saveTaskStatus", dedupeKey: `${SPACE_SLUG}-task-${nonce}` },
       );
-      ctx.invalidateQueries();
+      ctx.invalidateQueries({ queryKey: ["taskStatus"] });
       if (!spawned.ok) {
         await db
           .update(schema.taskStatus)
@@ -404,8 +4850,9 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.taskStatus.id, 1));
-      ctx.invalidateQueries();
+      ctx.invalidateQueries({ queryKey: ["taskStatus"] });
       return { ok: true };
     },
   }),
+
 } satisfies ActionsModule;

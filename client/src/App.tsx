@@ -1,14 +1,28 @@
 import {
+  memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useReducer,
   useRef,
   useState,
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { History, MessageCircle, RefreshCw, Send, Waves, X } from "lucide-react";
+import {
+  AudioLines,
+  ChevronDown,
+  History,
+  Lightbulb,
+  MessageCircle,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Waves,
+  X,
+} from "lucide-react";
 import {
   Hero,
   type HeroHandle,
@@ -16,9 +30,27 @@ import {
   type WeatherState,
 } from "./Hero";
 import { PHASE_LABEL, dominantPhase, pickLine } from "./scene";
-import { TALK_FAILURE_LINE } from "./lines";
+import {
+  INTERACTION_LINES,
+  TALK_FAILURE_LINE,
+  VOICE_ON_LINE,
+} from "./lines";
+import {
+  beginVoiceSession,
+  isCurrentVoiceSession,
+  playAudioChunk,
+  preloadAudioChunk,
+  primeDeviceVoice,
+  primeVoiceAudio,
+  readVoicePreference,
+  saveVoicePreference,
+  speakAloud,
+  stopSpeaking,
+  stopVoicePlayback,
+} from "./voice";
 import { LANG, UI, formatMonthDay, formatNowLabel, formatTime } from "./i18n";
 import { api } from "./api";
+import type { RoomLightCircuit, RoomLights } from "./room3d";
 import { CHARACTER_NAME, USER_NAME } from "./config";
 import {
   computeKeyboardGeometry,
@@ -44,6 +76,247 @@ import type { Actions } from "../../server/src/actions";
 import wavesUrl from "./assets/waves.mp3";
 
 const FIELDS = actionFields<typeof Actions>();
+
+// Round-trip timings for the latest talk reply, as returned by
+// getTalkReply / getPendingTalk / markTalkVoiceStarted, split
+// per route so a slow reply can be attributed to the part
+// that was actually slow on that route: inference direct
+// (inference → TTS → save → playback), chat light fast
+// (job start → reply save, HomeKit job completing after the
+// reply), chat light choice (choice shown → pick wait →
+// pick → save, the wait never read as processing), and
+// background agent (spawn → agent → TTS → save → playback).
+// Voice spans (privileged TTS daemon route, worker wait 0;
+// insurance queue claim/write-back; device-voice fallback
+// failure code) ride on every route alike. Unmeasured spans
+// are null and shown as "—", never estimated; a still-running
+// real-light job shows as running, never as finished.
+interface TalkTimings {
+  route: "inference" | "chat-light-fast" | "chat-light-choice" | "agent" | null;
+  voiceRequested: boolean;
+  sentAt: string;
+  spawnedAt: string | null;
+  inferenceStartedAt: string | null;
+  inferenceDoneAt: string | null;
+  inferenceMs: number | null;
+  ttsStartedAt: string | null;
+  ttsDoneAt: string | null;
+  voiceRequestedAt: string | null;
+  voiceClaimedAt: string | null;
+  voiceCompletedAt: string | null;
+  workerWaitMs: number | null;
+  workerGenerateMs: number | null;
+  replySavedAt: string | null;
+  voiceStartedAt: string | null;
+  agentMs: number | null;
+  ttsMs: number | null;
+  sendToSpawnMs: number | null;
+  sendToSaveMs: number | null;
+  saveToPlaybackMs: number | null;
+  voiceReadyToPlaybackMs: number | null;
+  sendToPlaybackMs: number | null;
+  totalMs: number | null;
+  sendToChoiceMs: number | null;
+  choiceWaitMs: number | null;
+  choiceToSaveMs: number | null;
+  sendToLightJobMs: number | null;
+  lightJobMs: number | null;
+  lightJobPending: boolean;
+  lightJobOk: boolean | null;
+  voiceFailReason: string | null;
+  // two-class voice cache (pinned = fixed phrase, unlimited;
+  // transient = ordinary reply, bounded) and its reported
+  // outcome; status null = unmeasured, never inferred
+  voiceCacheClass: "pinned" | "transient" | null;
+  voiceCacheStatus:
+    | "pinned-hit"
+    | "pinned-miss"
+    | "transient-hit"
+    | "transient-miss"
+    | "bypass"
+    | null;
+}
+
+function formatTalkTimings(
+  timings: TalkTimings | null,
+  clientTotalMs: number | null,
+): string {
+  const sec = (ms: number | null) =>
+    ms === null ? "—" : `${(ms / 1000).toFixed(1)}s`;
+  if (!timings && clientTotalMs === null)
+    return `${UI.talkTimingTitle}: ${UI.talkTimingNone}`;
+  if (!timings)
+    return `${UI.talkTimingTitle}: ${UI.talkTimingClientTotal} ${sec(clientTotalMs)}`;
+  const routeLabel =
+    timings.route === "inference"
+      ? UI.talkTimingRouteInference
+      : timings.route === "chat-light-fast"
+        ? UI.talkTimingRouteFast
+        : timings.route === "chat-light-choice"
+          ? UI.talkTimingRouteChoice
+          : timings.route === "agent"
+            ? UI.talkTimingRouteAgent
+            : UI.talkTimingRouteUnknown;
+  const parts: string[] = [];
+  // Route-specific head spans: only the spans this route
+  // actually has, so a fast-route reply is not a row of "—"
+  // for inference/agent it never ran (and vice versa).
+  if (timings.route === "chat-light-choice") {
+    parts.push(
+      `${UI.talkTimingChoiceShown} ${sec(timings.sendToChoiceMs)}`,
+      `${UI.talkTimingChoiceWait} ${sec(timings.choiceWaitMs)}`,
+      `${UI.talkTimingChoiceToSave} ${sec(timings.choiceToSaveMs)}`,
+    );
+  }
+  if (
+    timings.route === "chat-light-fast" ||
+    timings.route === "chat-light-choice"
+  ) {
+    // real-light job: start span, then its own span once it
+    // lands — "running" (span still null) until then, and a
+    // failed job says so instead of looking merely slow
+    if (timings.sendToLightJobMs !== null || timings.lightJobPending) {
+      parts.push(
+        `${UI.talkTimingLightJobStart} ${sec(timings.sendToLightJobMs)}`,
+        timings.lightJobPending
+          ? `${UI.talkTimingLightJob} ${UI.talkTimingLightJobPending}`
+          : `${UI.talkTimingLightJob} ${sec(timings.lightJobMs)}${timings.lightJobOk === false ? ` (${UI.talkTimingLightJobFailed})` : ""}`,
+      );
+    }
+  }
+  if (timings.route === "inference" || timings.route === null) {
+    parts.push(`${UI.talkTimingInference} ${sec(timings.inferenceMs)}`);
+  }
+  if (timings.route === "agent" || timings.route === null) {
+    // an agent reply may still carry the routing inference
+    // stamps; show them when measured
+    if (timings.inferenceMs !== null)
+      parts.push(`${UI.talkTimingInference} ${sec(timings.inferenceMs)}`);
+    parts.push(
+      `${UI.talkTimingSpawn} ${sec(timings.sendToSpawnMs)}`,
+      `${UI.talkTimingAgent} ${sec(timings.agentMs)}`,
+    );
+  }
+  // Voice + save + total, common to every route. With voice
+  // off the TTS/worker/playback spans stay "—" (nothing was
+  // generated or played) while send→save and the total
+  // (send→save then) still measure the round trip.
+  // Cache class/outcome right after the TTS span it explains:
+  // 定型hit / 通常miss / bypass / 定型・未計測. Shown only
+  // when voice was requested; a missing status is unmeasured,
+  // not a hit guessed from a short span.
+  const cacheLabel = !timings.voiceRequested
+    ? null
+    : timings.voiceCacheStatus === "bypass"
+      ? UI.talkTimingCacheBypass
+      : timings.voiceCacheStatus
+        ? `${timings.voiceCacheStatus.startsWith("pinned") ? UI.talkTimingCachePinned : UI.talkTimingCacheTransient}${timings.voiceCacheStatus.endsWith("hit") ? UI.talkTimingCacheHit : UI.talkTimingCacheMiss}`
+        : timings.voiceCacheClass
+          ? `${timings.voiceCacheClass === "pinned" ? UI.talkTimingCachePinned : UI.talkTimingCacheTransient}・${UI.talkTimingCacheUnmeasured}`
+          : UI.talkTimingCacheUnmeasured;
+  parts.push(
+    `${UI.talkTimingTts} ${sec(timings.ttsMs)}`,
+    ...(cacheLabel
+      ? [`${UI.talkTimingVoiceCache} ${cacheLabel}`]
+      : []),
+    `${UI.talkTimingWorkerWait} ${sec(timings.workerWaitMs)}`,
+    `${UI.talkTimingWorkerGenerate} ${sec(timings.workerGenerateMs)}`,
+    `${UI.talkTimingSave} ${sec(timings.sendToSaveMs)}`,
+    `${UI.talkTimingPlayback} ${sec(timings.saveToPlaybackMs)}`,
+    `${UI.talkTimingVoiceReady} ${sec(timings.voiceReadyToPlaybackMs)}`,
+    `${UI.talkTimingTotal} ${sec(timings.totalMs)}`,
+  );
+  if (clientTotalMs !== null)
+    parts.push(`${UI.talkTimingClientTotal} ${sec(clientTotalMs)}`);
+  if (timings.voiceFailReason)
+    parts.push(`${UI.talkTimingVoiceFail} ${timings.voiceFailReason}`);
+  return `${UI.talkTimingTitle}（${routeLabel}）: ${parts.join(" / ")}`;
+}
+
+// Light-button (and discovery / sync) job round trip, shown
+// on its own line apart from the talk timings: it is not a
+// conversation, but it pays the same HomeKit write, so
+// start → approval report → command return → result save
+// splits agent round trip from the write itself. Spans are
+// server-measured; unmeasured ends stay "—".
+interface LightJobTimings {
+  kind: "discover" | "set" | "sync";
+  auto: boolean;
+  running: boolean;
+  ok: boolean | null;
+  startToApprovalMs: number | null;
+  approvalToClearMs: number | null;
+  startToFinishMs: number | null;
+}
+
+function formatLightJobTimings(timings: LightJobTimings | null): string {
+  const sec = (ms: number | null) =>
+    ms === null ? "—" : `${(ms / 1000).toFixed(1)}s`;
+  if (!timings)
+    return `${UI.lightJobTimingTitle}: ${UI.talkTimingNone}`;
+  const kindLabel =
+    timings.kind === "set"
+      ? UI.lightJobTimingSet
+      : timings.kind === "discover"
+        ? UI.lightJobTimingDiscover
+        : timings.auto
+          ? UI.lightJobTimingAutoSync
+          : UI.lightJobTimingSync;
+  const parts = [
+    `${UI.lightJobTimingApproval} ${sec(timings.startToApprovalMs)}`,
+    `${UI.lightJobTimingCommand} ${sec(timings.approvalToClearMs)}`,
+    timings.running
+      ? `${UI.lightJobTimingFinish} ${UI.lightJobTimingRunning}`
+      : `${UI.lightJobTimingFinish} ${sec(timings.startToFinishMs)}${timings.ok === false ? ` (${UI.talkTimingLightJobFailed})` : ""}`,
+  ];
+  return `${UI.lightJobTimingTitle}（${kindLabel}）: ${parts.join(" / ")}`;
+}
+
+// Talk-reply state is event-driven, not high-frequency polled.
+// The page keeps an active React Query observer on exactly
+// ["talkReply", requestId] (TalkReplyWatcher below); the
+// server invalidates only that key when the state changes
+// (reply saved, voice ready/failed, approval report
+// started/cleared), so the refetch — and with it playback —
+// starts at once instead of up to a 300/700ms poll interval
+// later, and no-change reads disappear. A 5-second insurance
+// refetch on the same query (plus the waiting loops' own
+// bounded wake-up fetch) covers a missed event, so "…" can
+// never wait forever on an event that never arrives; the
+// existing deadlines and device-voice fallback still bound
+// the total wait. Nothing invalidates the whole query
+// client, so partial updates stay partial. Generation itself
+// is server-side (daemon at reply save, insurance queue via
+// the VM supervisor/agent), so closing the page neither
+// pauses nor restarts it: reopening reads the latest state
+// fresh (getPendingTalk, then this query's first fetch) and
+// resumes behind "…" until playback actually starts.
+type TalkReplyData = Awaited<ReturnType<typeof api.getTalkReply>>;
+const TALK_REPLY_INSURANCE_MS = 5000;
+// The waiting loops wake on an event snapshot, or after this
+// long without one they fetch once themselves (insurance).
+// Slightly longer than the watcher's refetch interval so the
+// watcher normally delivers the insurance snapshot first and
+// the loop does not fetch a duplicate.
+const TALK_REPLY_WAKE_MS = TALK_REPLY_INSURANCE_MS + 500;
+// A reply voice parked behind "…" (autoplay blocked after a
+// reload) reveals its text after this long without a tap, so
+// the dots never stop the conversation permanently; the voice
+// itself stays parked for a later tap.
+const PARKED_REVEAL_MS = 30000;
+// The client-side "heard" record (which stops a reload from
+// replaying a reply) is written only once playback has
+// actually continued this long, or finished — not at the
+// first audible instant. A reload landing right at playback
+// start therefore still resumes the reply as unheard.
+const HEARD_AFTER_MS = 3000;
+function talkReplyWaiting(data: TalkReplyData | undefined): boolean {
+  return (
+    data !== undefined &&
+    (data.state === "pending" ||
+      (data.state === "done" && data.voice.state === "pending"))
+  );
+}
 
 // ---------- weather (client-only; coordinates never leave the device) ----------
 function kindFromCode(code: number): HeroWeather["kind"] {
@@ -72,8 +345,9 @@ function readCache(): HeroWeather | null {
 
 /**
  * One Open-Meteo request for the given coordinates. Coordinates are
- * rounded to 3 decimals (~100 m — plenty for weather, and less
- * precise than the device reported) and sent as latitude/longitude
+ * rounded to 1 decimal (~11 km grid — plenty for weather, and far
+ * coarser than the device reported, so no precise location leaves
+ * the browser) and sent as latitude/longitude
  * in that order, signs untouched. timezone=auto makes the daily
  * max/min follow the local date at the location instead of UTC.
  * Throws on HTTP errors, a missing/invalid current reading, or the
@@ -81,8 +355,8 @@ function readCache(): HeroWeather | null {
  */
 async function fetchWeather(latitude: number, longitude: number): Promise<HeroWeather> {
   const params = new URLSearchParams({
-    latitude: latitude.toFixed(3),
-    longitude: longitude.toFixed(3),
+    latitude: latitude.toFixed(1),
+    longitude: longitude.toFixed(1),
     current: "temperature_2m,weather_code",
     daily: "temperature_2m_max,temperature_2m_min",
     forecast_days: "1",
@@ -125,7 +399,7 @@ function useWeather() {
   // a load already in flight (position wait or fetch) is never doubled
   const loadingRef = useRef(false);
 
-  const load = () => {
+  const load = useCallback(() => {
     if (loadingRef.current) return;
     if (!("geolocation" in navigator)) {
       setState("unavailable");
@@ -154,7 +428,17 @@ function useWeather() {
             await new Promise((resolve) => setTimeout(resolve, 800));
             w = await fetchWeather(latitude, longitude);
           }
-          setWeather(w);
+          // unchanged readings keep the same object, so a refresh
+          // never re-renders the room for nothing
+          setWeather((prev) =>
+            prev &&
+            prev.kind === w.kind &&
+            prev.temp === w.temp &&
+            prev.max === w.max &&
+            prev.min === w.min
+              ? prev
+              : w,
+          );
           setState("idle");
           try {
             // temp/kind/time only — the coordinates are never stored
@@ -190,7 +474,7 @@ function useWeather() {
         maximumAge: 30 * 60 * 1000,
       },
     );
-  };
+  }, []);
 
   useEffect(() => {
     if (!weather) load();
@@ -481,7 +765,14 @@ function useKeyboardInset(
           if (Math.abs(layoutW - widthRef.current) > 2) {
             widthRef.current = layoutW;
             fullRef.current = candidate;
-          } else if (candidate > fullRef.current) {
+          } else if (candidate > fullRef.current + 16) {
+            // only a large growth (>16px: a real chrome change,
+            // not host-bar animation steps) re-derives the
+            // height: pushing each small step into React state
+            // resized the root and the room canvas again and
+            // again, and every canvas resize clears and redraws
+            // the whole room — repeated flicker that reads as
+            // the page switching/reloading
             fullRef.current = candidate;
           }
         }
@@ -709,8 +1000,6 @@ function useWideLayout(): boolean {
   return wide;
 }
 
-type TalkTurn = { role: "user" | "character"; text: string };
-
 // ---------- wave BGM: real recording (assets/waves.mp3) ----------
 // "Gentle ocean waves fizzing bubbles 2.WAV" by jackmichaelking,
 // CC0 — https://freesound.org/people/jackmichaelking/sounds/610325/
@@ -759,6 +1048,1597 @@ function createWavePlayer(onError: () => void): WaveBgm | null {
 
 const BGM_VOLUME = 0.4; // modest; the recording stays gentle
 
+// The agent reports *before* an operation that may raise a
+// permission card, because while the card is waiting the agent
+// is blocked inside that operation and cannot report anything,
+// and clears the report (clear=true) as soon as the operation
+// returns — approved, denied, or failed — before moving on to
+// work that needs no approval (for a light job: as soon as
+// the HomeKit write itself returns, before saving the
+// result, so the grace is judged against the write, not
+// against the result save that follows it). The guidance
+// window therefore opens only once the report is older than
+// the grace period *by the server clock*
+// (serverNow − awaitingApprovalAt, the stored report time):
+// counting from the server stamp means reopening the page or
+// a slow first poll shows an already-old report at once
+// instead of restarting the grace, and a report cleared
+// within the grace (no approval needed, or approved and ran)
+// never shows the window.
+//
+// Two graces. A talk operation in general keeps 5 seconds:
+// long enough to cover the agent turn between the report and
+// the operation plus a no-approval operation returning and
+// clearing, short enough that a real card is pointed out
+// promptly; talk operations are varied, and the false
+// windows actually observed were light switches. A manual
+// light job (light button, chat fast route, choice-window
+// pick, manual sync, accessory discovery for linking — all
+// source="light" jobs) and a HomeKit light operation the
+// background agent runs inside a talk (reported with
+// lightOperation=true, awaitingApprovalLight) get 15
+// seconds instead. Measured 2026-12-31 on the real setup: a
+// single HomeKit write averaged ~2.40s (max ~3.32s), two
+// lights in one steps call averaged ~2.00s (max ~2.21s), one
+// accessory list fetch averaged ~2.85s (max ~3.75s), and a
+// permission card, when one is needed, appears ~1s after the
+// write starts. The old shared 5 seconds was sized as "the
+// write's own max ~3.32s plus ~1.7s of slack", but it left
+// out the agent turns on both sides of the write — report →
+// actually issuing the HomeKit call, and the write returning
+// → issuing the clear — and on 2026-12-31 the window duly
+// appeared on the real device during an already-approved,
+// merely slow light switch. 15 seconds is over 4x the
+// write's measured max, absorbing that agent round-trip
+// variance. The cost is symmetric: when a card really is
+// waiting, the guidance can be up to 15 seconds late (the
+// card itself is in the main chat; this window is only a
+// reminder to go look).
+//
+// The one exception is the background automatic sync the
+// page starts by itself (on open / at the configured
+// interval): it never shows the window at all. A check the
+// user did not start popping a modal over the room moments
+// after launch — before they touched anything — read as a
+// bug, and no grace length fixes that (a slow agent round
+// trip outlasts any of them; unifying sync to the manual
+// grace is what brought the launch-time window back). An
+// automatic job stuck behind a card clears at its plain
+// deadline server-side instead of blocking manual jobs.
+// There is no hook or API that tells the space the card was
+// approved (see README), so report-before + clear-after +
+// this grace is the closest approximation. The final result
+// also closes the window, stale flags on finished jobs are
+// swept server-side, and a manual close is remembered per
+// request so polling never reopens it.
+const APPROVAL_GRACE_MS = 5000;
+const LIGHT_APPROVAL_GRACE_MS = 15000;
+
+/**
+ * Right-side round buttons (wave BGM / voice / history / lights).
+ * The off state is a dark glass disc, not a pale translucent one:
+ * the room's lamps wash the wall behind these buttons almost
+ * white, and a white-on-white button disappeared into the light.
+ * Dark glass with a bright rim and shadow stays readable whatever
+ * the room lighting does — the buttons ignore the light. The on
+ * state flips to a bright disc with a dark icon.
+ */
+function sideButtonClass(on: boolean): string {
+  return `pointer-events-auto flex h-10 w-10 shrink-0 items-center justify-center rounded-full border transition-colors ${
+    on
+      ? "border-white bg-white/90 text-[#36536e] shadow-[0_6px_20px_rgba(40,70,100,0.4)]"
+      : "border-white/55 bg-[#2c4f73]/70 text-white shadow-[0_6px_20px_rgba(40,70,100,0.4)]"
+  }`;
+}
+
+/** Glass toggle switch used by the light window. */
+function LightSwitch({
+  checked,
+  mixed,
+  label,
+  disabled,
+  onToggle,
+}: {
+  checked: boolean;
+  // some but not all circuits on (the master "all" switch only):
+  // the knob rests in the middle
+  mixed?: boolean;
+  label: string;
+  disabled?: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={mixed ? "mixed" : checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onToggle}
+      className={`relative h-7 w-12 shrink-0 rounded-full border transition-colors disabled:opacity-40 ${
+        checked
+          ? "border-amber-300/90 bg-amber-300/75"
+          : mixed
+            ? "border-amber-300/70 bg-amber-200/55"
+            : "border-white/40 bg-white/15"
+      }`}
+    >
+      <span
+        aria-hidden
+        className={`absolute top-1/2 h-5 w-5 -translate-y-1/2 rounded-full shadow transition-all ${
+          checked
+            ? "left-[1.55rem] bg-white"
+            : mixed
+              ? "left-[0.8rem] bg-white"
+              : "left-1 bg-white"
+        }`}
+      />
+    </button>
+  );
+}
+
+
+// ---------- partial-update leaf components ----------
+// The page is React throughout; the point of splitting these out
+// is that a status change re-renders only the leaf that shows it.
+// Each leaf owns its own query subscription (task card, history
+// window, light window, light-job watcher) or receives only
+// primitive/stable props (side buttons, approval window), and
+// all are memoised, so e.g. a light-job poll, a task-status
+// check, or a voice chunk arriving never re-renders the room,
+// the buttons, or the other windows. The windows are
+// frosted glass (dark blue-grey gradient, thin white rim,
+// white text — the look from before the white-based detour),
+// a step more transparent than the right-side buttons so a
+// window and the buttons beside it do not merge into one dark
+// mass, with the room blurred behind them (.frosted-window in
+// theme.css). The blur lives only on the window element and
+// its amount is never animated, and state updates never
+// remount a window, so the backdrop filter does not turn
+// partial updates into full-screen recompositing flicker.
+// The 3D room (Hero) is memoised the same way, and its clock /
+// speech bubble / hint are separate memoised leaves inside it.
+
+// Split light queries: config (settings / links / accessories),
+// room (circuit on/off), job (running job + approval report +
+// last result). Only the small job query polls while an agent
+// job runs, and only in the LightJobWatcher leaf below, so a
+// toggle or an approval report never refetches — or
+// re-renders — the whole light window, let alone the page.
+const LIGHT_CONFIG_KEY = ["lights", "config"] as const;
+const LIGHT_ROOM_KEY = ["lights", "room"] as const;
+const LIGHT_JOB_KEY = ["lights", "job"] as const;
+
+type LightConfigData = Awaited<ReturnType<typeof api.getLightConfig>>;
+type LightRoomData = Awaited<ReturnType<typeof api.getLightRoom>>;
+type LightJobData = Awaited<ReturnType<typeof api.getLightJob>>;
+type LightJobPending = NonNullable<LightJobData["pending"]>;
+type LightJobResult = NonNullable<LightJobData["lastResult"]>;
+
+/**
+ * What App itself needs from the config query: whether the
+ * owner features are available, the real-link/sync settings
+ * (for the sync timer), and the linked-light count. The
+ * select caches its last result and returns the same object
+ * while those fields are unchanged, so an accessory/link
+ * change re-renders the light window alone, not App.
+ */
+let lastConfigForApp: {
+  available: boolean;
+  realLink: boolean;
+  syncIntervalMin: number;
+  linksCount: number;
+} | null = null;
+function selectLightConfigForApp(data: LightConfigData) {
+  let linksCount = 0;
+  for (const c of data.circuits) linksCount += c.links.length;
+  const next = {
+    available: data.available,
+    realLink: data.realLink,
+    syncIntervalMin: data.syncIntervalMin,
+    linksCount,
+  };
+  if (
+    lastConfigForApp &&
+    lastConfigForApp.available === next.available &&
+    lastConfigForApp.realLink === next.realLink &&
+    lastConfigForApp.syncIntervalMin === next.syncIntervalMin &&
+    lastConfigForApp.linksCount === next.linksCount
+  ) {
+    return lastConfigForApp;
+  }
+  lastConfigForApp = next;
+  return next;
+}
+
+/** Room circuits for App, with the same reference stability. */
+let lastRoomForApp: { available: boolean; circuitsOn: RoomLights } | null =
+  null;
+function selectLightRoomForApp(data: LightRoomData) {
+  const circuitsOn: RoomLights = {
+    bed: data.bed,
+    sofa: data.sofa,
+    floor: data.floor,
+    main: data.main,
+  };
+  if (
+    lastRoomForApp &&
+    lastRoomForApp.available === data.available &&
+    lastRoomForApp.circuitsOn.bed === circuitsOn.bed &&
+    lastRoomForApp.circuitsOn.sofa === circuitsOn.sofa &&
+    lastRoomForApp.circuitsOn.floor === circuitsOn.floor &&
+    lastRoomForApp.circuitsOn.main === circuitsOn.main
+  ) {
+    return lastRoomForApp;
+  }
+  lastRoomForApp = { available: data.available, circuitsOn };
+  return lastRoomForApp;
+}
+
+/**
+ * Job view for the watcher / light window. serverNow changes
+ * on every poll, so the select returns the previous object
+ * while the pending job and last result are unchanged —
+ * keeping the serverNow from the first sighting of that state,
+ * which is exactly what the approval grace calculation needs.
+ * Polls therefore re-render nothing until something changes.
+ */
+let lastJobView: LightJobData | null = null;
+function selectLightJobView(data: LightJobData): LightJobData {
+  const prev = lastJobView;
+  const samePending =
+    (prev?.pending ?? null) === null && data.pending === null
+      ? true
+      : prev?.pending != null &&
+        data.pending != null &&
+        prev.pending.requestId === data.pending.requestId &&
+        prev.pending.kind === data.pending.kind &&
+        prev.pending.circuit === data.pending.circuit &&
+        prev.pending.auto === data.pending.auto &&
+        prev.pending.awaitingApproval === data.pending.awaitingApproval &&
+        prev.pending.awaitingApprovalAt === data.pending.awaitingApprovalAt &&
+        prev.pending.approvalClearedAt === data.pending.approvalClearedAt;
+  const sameResult =
+    (prev?.lastResult ?? null) === null && data.lastResult === null
+      ? true
+      : prev?.lastResult != null &&
+        data.lastResult != null &&
+        prev.lastResult.requestId === data.lastResult.requestId &&
+        prev.lastResult.ok === data.lastResult.ok &&
+        prev.lastResult.note === data.lastResult.note &&
+        prev.lastResult.at === data.lastResult.at &&
+        prev.lastResult.finishedAt === data.lastResult.finishedAt;
+  if (prev && prev.available === data.available && samePending && sameResult) {
+    return prev;
+  }
+  lastJobView = data;
+  return data;
+}
+
+/**
+ * Reference-stable select for a leaf's own query (light
+ * config, chat history, task status): a refetch that returns
+ * the same content keeps the previous object, so the leaf
+ * does not re-render — and its frosted backdrop does not
+ * recomposite over the animated room — for a no-change wave.
+ * Without this, every invalidation of e.g. the config (a
+ * discovery completing, a link change) re-rendered the whole
+ * near-fullscreen light window even when nothing it shows
+ * had changed, one of the stacked waves that read as the
+ * screen reloading after a light operation. Content is
+ * small (settings/links/accessories, ≤200 short messages),
+ * so a JSON comparison per refetch is cheap; it runs only
+ * when new data arrives, never per render.
+ */
+function makeStableSelect<T>(): (data: T) => T {
+  let last: T | null = null;
+  let lastJson = "";
+  return (data: T) => {
+    const json = JSON.stringify(data);
+    if (last !== null && json === lastJson) return last;
+    last = data;
+    lastJson = json;
+    return data;
+  };
+}
+const selectLightConfigStable = makeStableSelect<LightConfigData>();
+const selectChatHistoryStable =
+  makeStableSelect<Awaited<ReturnType<typeof api.getChatHistory>>>();
+const selectTaskStatusStable =
+  makeStableSelect<Awaited<ReturnType<typeof api.getTaskStatus>>>();
+
+/** Seed the job query from a mutation result (no refetch). */
+function seedLightJobPending(
+  queryClient: ReturnType<typeof useQueryClient>,
+  pending: LightJobPending,
+) {
+  queryClient.setQueryData<LightJobData>(LIGHT_JOB_KEY, (old) =>
+    old
+      ? { ...old, pending }
+      : {
+          available: true,
+          serverNow: new Date().toISOString(),
+          pending,
+          lastResult: null,
+        },
+  );
+}
+
+/** Seed the room query from a toggle the client just made. */
+function seedLightRoom(
+  queryClient: ReturnType<typeof useQueryClient>,
+  circuitsOn: RoomLights,
+) {
+  queryClient.setQueryData<LightRoomData>(LIGHT_ROOM_KEY, (old) =>
+    old ? { ...old, ...circuitsOn } : { available: true, ...circuitsOn },
+  );
+}
+
+/**
+ * Watches the running light job (the only lights polling on
+ * the page) and reports transitions through stable callbacks:
+ * an approval report standing, the job finishing, and whether
+ * a job is running at all (for the WebGL quality hold). It
+ * renders nothing, and App does not subscribe to the job
+ * query, so job polls re-render neither App nor the room.
+ */
+const LightJobWatcher = memo(function LightJobWatcher({
+  onApproval,
+  onApprovalDone,
+  onFinished,
+  onPendingChange,
+  onTimings,
+}: {
+  onApproval: (pending: LightJobPending, serverNow: string) => void;
+  onApprovalDone: (requestId: number) => void;
+  onFinished: (result: LightJobResult) => void;
+  onPendingChange: (pending: boolean) => void;
+  // latest job round-trip spans for the diagnostic readout
+  // (running job, else the last finished one)
+  onTimings: (timings: LightJobTimings | null) => void;
+}) {
+  const job = useQuery({
+    queryKey: LIGHT_JOB_KEY,
+    queryFn: () => api.getLightJob({}),
+    select: selectLightJobView,
+    refetchInterval: (query) => (query.state.data?.pending ? 1000 : false),
+    notifyOnChangeProps: ["data"],
+  });
+  const prevPendingRef = useRef<number | null>(null);
+  const data = job.data;
+  useEffect(() => {
+    if (!data) return;
+    onTimings(
+      data.pending
+        ? {
+            kind: data.pending.kind,
+            auto: data.pending.auto,
+            running: true,
+            ok: null,
+            startToApprovalMs: data.pending.startToApprovalMs,
+            approvalToClearMs: data.pending.approvalToClearMs,
+            startToFinishMs: null,
+          }
+        : data.lastResult
+          ? {
+              kind: data.lastResult.kind,
+              auto: data.lastResult.auto,
+              running: false,
+              ok: data.lastResult.ok,
+              startToApprovalMs: data.lastResult.startToApprovalMs,
+              approvalToClearMs: data.lastResult.approvalToClearMs,
+              startToFinishMs: data.lastResult.startToFinishMs,
+            }
+          : null,
+    );
+    onPendingChange(data.pending !== null);
+    if (data.pending) {
+      prevPendingRef.current = data.pending.requestId;
+      if (data.pending.awaitingApproval) {
+        onApproval(data.pending, data.serverNow);
+      } else {
+        // no report standing (not reported yet, or the agent
+        // cleared it when the operation returned): any
+        // candidate / open window for this job closes now, so
+        // the guidance never lingers in the approved state
+        onApprovalDone(data.pending.requestId);
+      }
+      return;
+    }
+    const finishedId = prevPendingRef.current;
+    if (finishedId === null) return;
+    prevPendingRef.current = null;
+    onApprovalDone(finishedId);
+    if (data.lastResult && data.lastResult.requestId === finishedId) {
+      onFinished(data.lastResult);
+    }
+  }, [data, onApproval, onApprovalDone, onFinished, onPendingChange, onTimings]);
+  return null;
+});
+
+/**
+ * Active observer for the one talk reply the page is waiting
+ * on (see the event-driven note at TalkReplyData). It renders
+ * nothing and App does not subscribe to the query, so talk
+ * updates re-render neither App nor the room; each fresh
+ * snapshot is handed to the waiting loops through onData.
+ * staleTime Infinity means only a server invalidation of
+ * ["talkReply", requestId] or the 5-second insurance interval
+ * (while still waiting) refetches — never a mount/focus
+ * refetch storm. The loops also fetch once themselves when
+ * they start waiting, so reopening the page always reads the
+ * latest state even if an invalidation was missed while it
+ * was closed.
+ */
+const TalkReplyWatcher = memo(function TalkReplyWatcher({
+  requestId,
+  onData,
+}: {
+  requestId: number | null;
+  onData: (requestId: number, data: TalkReplyData) => void;
+}) {
+  const query = useQuery({
+    queryKey: ["talkReply", requestId ?? 0],
+    queryFn: () => api.getTalkReply({ requestId: requestId as number }),
+    enabled: requestId !== null,
+    staleTime: Number.POSITIVE_INFINITY,
+    refetchInterval: (q) =>
+      talkReplyWaiting(q.state.data) ? TALK_REPLY_INSURANCE_MS : false,
+    notifyOnChangeProps: ["data"],
+  });
+  const data = query.data;
+  useEffect(() => {
+    if (requestId !== null && data) onData(requestId, data);
+  }, [requestId, data, onData]);
+  return null;
+});
+
+/**
+ * Work running in the main chat / sub chats, right-aligned in
+ * the card at the top of the right column. There is no API for
+ * it, so the user's agent checks and saves a snapshot (see
+ * actions.ts). Token use is bounded: an automatic check only
+ * when the snapshot is over 10 minutes old (the server enforces
+ * a 5-minute minimum interval between checks), tapping the card
+ * checks manually, and while a check runs the client only
+ * re-reads the saved snapshot. Hidden for non-owners, whose
+ * getTaskStatus returns available=false.
+ */
+const TaskStatusCard = memo(function TaskStatusCard() {
+  const queryClient = useQueryClient();
+  const taskStatus = useQuery({
+    queryKey: ["taskStatus"],
+    queryFn: () => api.getTaskStatus({ lang: LANG }),
+    select: selectTaskStatusStable,
+    refetchInterval: (query) =>
+      query.state.data?.state === "checking" ? 4000 : false,
+    notifyOnChangeProps: ["data", "isPending", "isError"],
+  });
+  const requestTaskCheck = useMutation({
+    // partial updates only, like every other mutation here:
+    // without this the SDK mutation cache marks *every* query
+    // stale on success, so the next window to mount refetched
+    // unrelated domains (config/history/room) — a refetch wave
+    // with nothing to do with the task card, landing e.g.
+    // right after the automatic check on open, beside the
+    // automatic light sync
+    meta: { skipAutoInvalidate: true },
+    mutationFn: () => api.requestTaskStatus({ lang: LANG }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
+    },
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
+    },
+  });
+  const autoCheckedRef = useRef(false);
+  useEffect(() => {
+    const data = taskStatus.data;
+    if (!data?.available || autoCheckedRef.current) return;
+    if (data.state === "checking") return;
+    const staleMs = data.updatedAt
+      ? Date.now() - new Date(data.updatedAt).getTime()
+      : Number.POSITIVE_INFINITY;
+    if (staleMs > 10 * 60 * 1000) {
+      autoCheckedRef.current = true;
+      requestTaskCheck.mutate();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [taskStatus.data]);
+  if (!taskStatus.data?.available) return null;
+  return (
+        <button
+          type="button"
+          onClick={() => requestTaskCheck.mutate()}
+          disabled={
+            taskStatus.data.state === "checking" || requestTaskCheck.isPending
+          }
+          aria-label={UI.taskCheckAria}
+          className="pointer-events-auto w-[min(41vw,15rem,calc(100vw-13.5rem))] shrink-0 rounded-2xl border border-white/40 bg-[#2c4f73]/50 px-3.5 py-2.5 text-right text-white shadow-[0_8px_28px_rgba(40,70,100,0.25)] [text-shadow:0_1px_8px_rgba(40,70,100,0.6)] disabled:opacity-90"
+        >
+          <span className="flex items-center justify-end gap-1.5 text-[10px] font-light tracking-[0.14em] text-white/85">
+            {UI.taskTitle}
+            <RefreshCw
+              size={11}
+              strokeWidth={1.5}
+              aria-hidden
+              className={
+                taskStatus.data.state === "checking" ? "animate-spin" : ""
+              }
+            />
+          </span>
+          {taskStatus.data.lines.length > 0 ? (
+            taskStatus.data.lines.map((line, i) => (
+              <span
+                key={i}
+                className="mt-1 block break-words text-[11.5px] font-light leading-snug tracking-[0.03em]"
+              >
+                {line}
+              </span>
+            ))
+          ) : (
+            <span className="mt-1 block text-[11.5px] font-light leading-snug tracking-[0.03em]">
+              {taskStatus.data.state === "checking"
+                ? UI.taskChecking
+                : UI.taskNotChecked}
+            </span>
+          )}
+          <span className="mt-1.5 block text-[10px] font-light tracking-[0.06em] text-white/75">
+            {taskStatus.data.state === "checking"
+              ? UI.taskChecking
+              : taskStatus.data.note
+                ? taskStatus.data.note
+                : taskStatus.data.updatedAt
+                  ? UI.taskAsOf(
+                      formatTime(new Date(taskStatus.data.updatedAt)),
+                    )
+                  : UI.taskTapToCheck}
+          </span>
+        </button>
+  );
+});
+
+/** The four round buttons under the task card (wave BGM / voice /
+ * history / lights). Primitive props + stable callbacks only, so
+ * status updates elsewhere never re-render them. */
+const SideButtons = memo(function SideButtons({
+  bgmOn,
+  voiceOn,
+  historyOpen,
+  lightOpen,
+  onToggleBgm,
+  onToggleVoice,
+  onToggleHistory,
+  onToggleLightWindow,
+}: {
+  bgmOn: boolean;
+  voiceOn: boolean;
+  historyOpen: boolean;
+  lightOpen: boolean;
+  onToggleBgm: () => void;
+  onToggleVoice: () => void;
+  onToggleHistory: () => void;
+  onToggleLightWindow: () => void;
+}) {
+  return (
+    <>
+      {/* wave BGM toggle: small glass button under the task card,
+          right-aligned with it; tap to fade the waves in or out */}
+      <button
+        type="button"
+        onClick={onToggleBgm}
+        aria-pressed={bgmOn}
+        aria-label={bgmOn ? UI.bgmStopAria : UI.bgmPlayAria}
+        className={sideButtonClass(bgmOn)}
+      >
+        <Waves size={17} strokeWidth={1.5} aria-hidden />
+      </button>
+
+      {/* voice toggle: under the wave BGM button; while on, the
+          character's speech-bubble lines are read aloud */}
+      <button
+        type="button"
+        data-voice-toggle
+        onClick={onToggleVoice}
+        aria-pressed={voiceOn}
+        aria-label={
+          voiceOn
+            ? UI.voiceOffAria(CHARACTER_NAME)
+            : UI.voiceOnAria(CHARACTER_NAME)
+        }
+        className={sideButtonClass(voiceOn)}
+      >
+        <AudioLines size={17} strokeWidth={1.5} aria-hidden />
+      </button>
+
+      {/* chat history toggle: under the voice button. All four
+          buttons stay contiguous at the top of the column and
+          both windows open below them, so opening the chat
+          history window never pushes the light button down. */}
+      <button
+        type="button"
+        onClick={onToggleHistory}
+        aria-pressed={historyOpen}
+        aria-expanded={historyOpen}
+        aria-label={historyOpen ? UI.historyCloseAria : UI.historyOpenAria}
+        className={sideButtonClass(historyOpen)}
+      >
+        <History size={17} strokeWidth={1.5} aria-hidden />
+      </button>
+
+      {/* light toggle: under the chat-history button, above both
+          windows, so it never moves when a window opens */}
+      <button
+        type="button"
+        onClick={onToggleLightWindow}
+        aria-pressed={lightOpen}
+        aria-expanded={lightOpen}
+        aria-label={lightOpen ? UI.lightCloseAria : UI.lightOpenAria}
+        className={sideButtonClass(lightOpen)}
+      >
+        <Lightbulb size={17} strokeWidth={1.5} aria-hidden />
+      </button>
+    </>
+  );
+});
+
+/**
+ * Chat history window (frosted glass, like the other windows):
+ * saved input/reply pairs (owner only on the server), fetched
+ * when the window is first opened and
+ * refreshed after each new exchange (the talk path invalidates
+ * the chatHistory query). Mounted only while open.
+ */
+const ChatHistoryWindow = memo(function ChatHistoryWindow({
+  talkPending,
+  onClose,
+}: {
+  talkPending: boolean;
+  onClose: () => void;
+}) {
+  const chatHistory = useQuery({
+    queryKey: ["chatHistory"],
+    queryFn: () => api.getChatHistory({}),
+    select: selectChatHistoryStable,
+    notifyOnChangeProps: ["data", "isPending", "isError"],
+  });
+  const historyScrollRef = useRef<HTMLDivElement>(null);
+  const historyCount = chatHistory.data?.messages.length ?? 0;
+  useEffect(() => {
+    const el = historyScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [historyCount]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+        <section
+          role="dialog"
+          aria-label={UI.historyTitle}
+          className="chat-history-window frosted-window pointer-events-auto flex min-h-0 w-[min(88vw,22rem)] flex-1 flex-col overflow-hidden rounded-3xl border border-white/35 bg-[linear-gradient(160deg,rgba(58,92,128,0.46),rgba(36,64,96,0.40))] text-white shadow-[0_8px_28px_rgba(40,70,100,0.25)]"
+        >
+          <div className="flex shrink-0 items-center justify-between py-2 pl-4 pr-2">
+            <h2 className="text-[11px] font-light tracking-[0.14em] text-white/80">
+              {UI.historyTitle}
+            </h2>
+            <button
+              type="button"
+              onClick={() => onClose()}
+              aria-label={UI.historyWindowCloseAria}
+              className="flex h-8 w-8 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/20"
+            >
+              <X size={16} strokeWidth={1.5} aria-hidden />
+            </button>
+          </div>
+          <div
+            ref={historyScrollRef}
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pb-3.5"
+          >
+            {chatHistory.isPending ? (
+              <p className="pt-6 text-center text-[12px] font-light tracking-[0.06em] text-white/80">
+                {UI.historyLoading}
+              </p>
+            ) : chatHistory.isError ? (
+              <div className="pt-6 text-center">
+                <p className="text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/80">
+                  {UI.historyLoadFailed}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void chatHistory.refetch()}
+                  className="mt-3 rounded-full border border-white/40 bg-white/15 px-4 py-1.5 text-[12px] font-light tracking-[0.06em] text-white"
+                >
+                  {UI.historyRetry}
+                </button>
+              </div>
+            ) : !chatHistory.data?.available ? (
+              <p className="pt-6 text-center text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/80">
+                {UI.historyOwnerOnly}
+              </p>
+            ) : chatHistory.data.messages.length === 0 && !talkPending ? (
+              <p className="pt-6 text-center text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/80">
+                {UI.historyEmpty}
+                <br />
+                {UI.historyEmptyHint}
+              </p>
+            ) : (
+              <div className="flex flex-col gap-2.5">
+                {chatHistory.data.messages.map((m) => {
+                  const at = new Date(m.createdAt);
+                  const sameDay =
+                    at.toDateString() === new Date().toDateString();
+                  const timeLabel = sameDay
+                    ? formatTime(at)
+                    : `${formatMonthDay(at)} ${formatTime(at)}`;
+                  const mine = m.role === "user";
+                  return (
+                    <div
+                      key={m.id}
+                      className={`max-w-[85%] ${mine ? "self-end" : "self-start"}`}
+                    >
+                      <p
+                        className={`mb-0.5 text-[10px] font-light tracking-[0.06em] text-white/70 ${mine ? "text-right" : ""}`}
+                      >
+                        {mine ? USER_NAME : CHARACTER_NAME}{UI.nameTimeSeparator}{timeLabel}
+                      </p>
+                      <p
+                        className={`whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-[13px] font-light leading-relaxed tracking-[0.03em] ${
+                          mine
+                            ? "rounded-br-md bg-white/92 text-[#36536e]"
+                            : "rounded-bl-md border border-white/20 bg-[rgba(36,64,96,0.45)] text-white"
+                        }`}
+                      >
+                        {m.text}
+                      </p>
+                    </div>
+                  );
+                })}
+                {talkPending && (
+                  <p className="self-start rounded-2xl rounded-bl-md border border-white/20 bg-[rgba(36,64,96,0.45)] px-3 py-2 text-[13px] font-light tracking-[0.2em] text-white/80">
+                    …
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+  );
+});
+
+/**
+ * Light window: near-fullscreen overlay (a small margin and the
+ * safe areas remain), outside the right-hand button column so
+ * opening it never moves the buttons. The room's four circuits
+ * (plus the master "all" switch), each lamp row expanding to
+ * its HomeKit link toggles, then the real-link toggle with
+ * the bidirectional sync area under it (interval, last-sync
+ * time, and the manual sync button together). Accessory
+ * discovery (pulling the HomeKit light list in) is the
+ * header button instead.
+ * Content scrolls inside the window; the header with the close
+ * button stays put. Frosted glass like the other
+ * windows. It
+ * subscribes to the config query itself, plus the job view for
+ * the "operating" labels (polling is driven by the
+ * LightJobWatcher leaf; this observer receives the same
+ * updates), so accessory/link/job changes re-render this
+ * window alone. No open animation: an update must never look
+ * like the window — or the page — reloading.
+ */
+const LightWindow = memo(function LightWindow({
+  roomLights,
+  allLightsOn,
+  anyLightOn,
+  lightNote,
+  onLightNote,
+  onToggleLight,
+  onToggleAll,
+  onClose,
+}: {
+  roomLights: RoomLights;
+  allLightsOn: boolean;
+  anyLightOn: boolean;
+  lightNote: string;
+  onLightNote: (note: string) => void;
+  onToggleLight: (circuit: RoomLightCircuit) => void;
+  onToggleAll: () => void;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  // Only the config part is ever refreshed from here (a link
+  // added/removed); toggles and job starts seed their queries
+  // from the mutation result instead of refetching anything.
+  const invalidateConfig = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: LIGHT_CONFIG_KEY });
+  }, [queryClient]);
+  const configQuery = useQuery({
+    queryKey: LIGHT_CONFIG_KEY,
+    queryFn: () => api.getLightConfig({}),
+    select: selectLightConfigStable,
+    notifyOnChangeProps: ["data", "isPending", "isError"],
+  });
+  const configData = configQuery.data;
+  const jobQuery = useQuery({
+    queryKey: LIGHT_JOB_KEY,
+    queryFn: () => api.getLightJob({}),
+    select: selectLightJobView,
+    notifyOnChangeProps: ["data"],
+  });
+  const jobPending = jobQuery.data?.pending ?? null;
+  // which lamp row's link dropdown is open (one at a time)
+  const [expandedCircuit, setExpandedCircuit] =
+    useState<RoomLightCircuit | null>(null);
+  const lightJobNote = (status: string) => {
+    if (status === "busy") onLightNote(UI.lightBusy);
+    else if (status === "failed") onLightNote(UI.lightStartFailed);
+    else onLightNote("");
+  };
+  const realLinkMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: (enabled: boolean) => api.setRealLink({ enabled }),
+    onSuccess: (_result, enabled) => {
+      queryClient.setQueryData<LightConfigData>(LIGHT_CONFIG_KEY, (old) =>
+        old ? { ...old, realLink: enabled } : old,
+      );
+    },
+    onError: () => onLightNote(UI.lightStartFailed),
+  });
+  const syncIntervalMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: (minutes: number) => api.setSyncInterval({ minutes }),
+    onSuccess: (_result, minutes) => {
+      queryClient.setQueryData<LightConfigData>(LIGHT_CONFIG_KEY, (old) =>
+        old ? { ...old, syncIntervalMin: minutes } : old,
+      );
+    },
+    onError: () => onLightNote(UI.lightStartFailed),
+  });
+  const addLinkMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: (v: {
+      circuit: RoomLightCircuit;
+      accessoryName: string;
+      roomName: string | null;
+    }) => api.addLightLink(v),
+    onSuccess: (result) => {
+      // already-linked-elsewhere refusal from the server (a stale window can
+      // still offer a candidate the UI would now disable):
+      // say so instead of silently refreshing
+      if (!result.ok) onLightNote(UI.lightLinkConflict);
+      invalidateConfig();
+    },
+    onError: () => onLightNote(UI.lightStartFailed),
+  });
+  const removeLinkMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: (linkId: number) => api.removeLightLink({ linkId }),
+    onSuccess: invalidateConfig,
+    onError: () => onLightNote(UI.lightStartFailed),
+  });
+  const discoverMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: () => api.discoverAccessories({}),
+    onSuccess: (result) => {
+      if (result.status === "pending" && result.requestId !== null) {
+        seedLightJobPending(queryClient, {
+          requestId: result.requestId,
+          kind: "discover",
+          circuit: null,
+          auto: false,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          startedAt: new Date().toISOString(),
+          approvalClearedAt: null,
+          startToApprovalMs: null,
+          approvalToClearMs: null,
+        });
+      } else if (result.status === "busy") {
+        // another job is running; read just the job state
+        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+      }
+      lightJobNote(result.status);
+    },
+    onError: () => onLightNote(UI.lightStartFailed),
+  });
+  const syncNowMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: () => api.requestLightSync({ auto: false }),
+    onSuccess: (result) => {
+      if (result.status === "pending" && result.requestId !== null) {
+        seedLightJobPending(queryClient, {
+          requestId: result.requestId,
+          kind: "sync",
+          circuit: null,
+          auto: false,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          startedAt: new Date().toISOString(),
+          approvalClearedAt: null,
+          startToApprovalMs: null,
+          approvalToClearMs: null,
+        });
+      } else if (result.status === "busy") {
+        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+      }
+      lightJobNote(result.status);
+    },
+    onError: () => onLightNote(UI.lightStartFailed),
+  });
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  // circuit labels by key, for the linked-elsewhere disabled reason
+  // ("already linked to the bed light") in each lamp's list
+  const circuitLabels: Record<RoomLightCircuit, string> = {
+    bed: UI.lightBed,
+    sofa: UI.lightSofa,
+    floor: UI.lightFloor,
+    main: UI.lightMain,
+  };
+  return (
+        <section
+          role="dialog"
+          aria-label={UI.lightTitle}
+          className="frosted-window pointer-events-auto absolute z-30 flex min-h-0 flex-col overflow-hidden rounded-3xl border border-white/35 bg-[linear-gradient(160deg,rgba(58,92,128,0.46),rgba(36,64,96,0.40))] text-white shadow-[0_8px_28px_rgba(40,70,100,0.25)]"
+          style={{
+            left: "0.75rem",
+            right: "0.75rem",
+            top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 0.75rem)",
+            bottom:
+              "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 0.75rem)",
+          }}
+        >
+          {/* Header: title left; the "HomeKitを反映" button sits
+              immediately left of the close button, which stays
+              at the top-right corner. This button is the
+              discovery action — it pulls the light list in
+              from HomeKit (fetch / refresh the accessories
+              that linking picks from). It is NOT the manual
+              bidirectional sync: syncing re-reads the linked
+              lights' real state into the room, and its
+              "今すぐ同期" button lives in the sync area
+              under the real-link toggle, beside the interval
+              setting. The two were briefly swapped (sync in
+              the header, discovery below); keep them this
+              way round. In the header the discovery button
+              is always visible without scrolling, and because
+              the header is outside the scroll area it never
+              moves when content expands. Disabled while a
+              job runs or for non-owners (discovery is
+              owner-only). */}
+          <div className="flex shrink-0 items-center justify-between gap-2 py-2 pl-4 pr-2">
+            {/* Window title as a real header: slightly larger
+                and heavier than the "全部" row below it
+                (14px normal), so the hierarchy reads
+                title > all > lamps instead of the title
+                shrinking to a caption. It truncates
+                (min-w-0) while the buttons keep their size
+                (shrink-0), so on a phone the title never
+                overlaps "HomeKitを反映" or the close button. */}
+            <h2 className="min-w-0 truncate text-[15px] font-medium tracking-[0.08em] text-white">
+              {UI.lightTitle}
+            </h2>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => discoverMut.mutate()}
+                disabled={
+                  discoverMut.isPending ||
+                  jobPending !== null ||
+                  !configData?.available
+                }
+                className="flex items-center gap-1.5 rounded-full border border-white/40 bg-white/15 px-3 py-1.5 text-[12px] font-light tracking-[0.05em] text-white transition-colors hover:bg-white/25 disabled:opacity-50"
+              >
+                <RefreshCw
+                  size={12}
+                  strokeWidth={1.5}
+                  aria-hidden
+                  className={
+                    jobPending?.kind === "discover" ? "animate-spin" : ""
+                  }
+                />
+                {UI.lightReflectHomeKit}
+              </button>
+              <button
+                type="button"
+                onClick={() => onClose()}
+                aria-label={UI.lightWindowCloseAria}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/20"
+              >
+                <X size={16} strokeWidth={1.5} aria-hidden />
+              </button>
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-5 sm:px-6 [&>*]:mx-auto [&>*]:w-full [&>*]:max-w-3xl">
+            {configQuery.isPending ? (
+              <p className="pt-4 text-center text-[12px] font-light tracking-[0.06em] text-white/80">
+                {UI.historyLoading}
+              </p>
+            ) : configQuery.isError ? (
+              <div className="pt-4 text-center">
+                <p className="text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/80">
+                  {UI.lightLoadFailed}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void configQuery.refetch()}
+                  className="mt-3 rounded-full border border-white/40 bg-white/15 px-4 py-1.5 text-[12px] font-light tracking-[0.06em] text-white"
+                >
+                  {UI.lightRetry}
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* lamp switches: the master "all" switch is the
+                    parent of the four room circuits, nested in one
+                    framed group so it does not read as a fifth lamp.
+                    "All" has no HomeKit links of its own — it uses
+                    each lamp's links — so it carries no link text,
+                    only the operating note while a job runs. */}
+                {/* No section headings/dividers: one undivided
+                    window (the nested all → lamps group below
+                    already reads as the lamp list, and the
+                    real-link/sync controls follow it directly),
+                    so the window is a single calm surface
+                    instead of stacked labelled sections. */}
+                <div
+                  role="group"
+                  aria-label={UI.lightAll}
+                  className="mt-1 overflow-hidden rounded-2xl border border-white/20 bg-white/10"
+                >
+                  <div className="flex items-center justify-between gap-3 border-b border-white/20 bg-white/16 px-3.5 py-3">
+                    <div className="min-w-0">
+                      <p className="text-[14px] font-normal tracking-[0.05em]">
+                        {UI.lightAll}
+                      </p>
+                      {jobPending?.kind === "set" &&
+                        jobPending.circuit === null && (
+                          <p className="mt-0.5 text-[11px] font-light tracking-[0.04em] text-white/65">
+                            {UI.lightOperating}
+                          </p>
+                        )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="w-12 whitespace-nowrap text-right text-[11px] font-light tracking-[0.06em] text-white/75">
+                        {allLightsOn
+                          ? UI.lightOn
+                          : anyLightOn
+                            ? UI.lightSomeOn
+                            : UI.lightOff}
+                      </span>
+                      <LightSwitch
+                        checked={allLightsOn}
+                        mixed={!allLightsOn && anyLightOn}
+                        label={UI.lightToggleAria(UI.lightAll)}
+                        onToggle={onToggleAll}
+                      />
+                    </div>
+                  </div>
+                  {/* the four lamps, indented under "all" along a
+                      guide line so the parent/child relation reads
+                      at a glance. Each row expands (chevron) to the
+                      HomeKit lights that can link to it, each with
+                      its own link toggle; a lamp with nothing
+                      linked reads "対象なし" (no target). */}
+                  <div className="ml-[1.15rem] border-l border-white/20">
+                  {(
+                    [
+                      ["bed", UI.lightBed],
+                      ["sofa", UI.lightSofa],
+                      ["floor", UI.lightFloor],
+                      ["main", UI.lightMain],
+                    ] as const
+                  ).map(([circuit, label]) => {
+                    const links =
+                      configData?.circuits.find((c) => c.circuit === circuit)
+                        ?.links ?? [];
+                    const accessories = configData?.accessories ?? [];
+                    const expanded = expandedCircuit === circuit;
+                    const operating =
+                      jobPending?.kind === "set" &&
+                      (jobPending.circuit === circuit ||
+                        jobPending.circuit === null);
+                    return (
+                      <div
+                        key={circuit}
+                        className="relative border-b border-white/10 last:border-b-0"
+                      >
+                        <span
+                          aria-hidden
+                          className="absolute left-0 top-[1.65rem] h-px w-2.5 bg-white/30"
+                        />
+                        <div className="flex items-center justify-between gap-3 py-2.5 pl-3.5 pr-3.5">
+                          <button
+                            type="button"
+                            aria-expanded={expanded}
+                            aria-label={UI.lightLinkListAria(label)}
+                            onClick={() =>
+                              setExpandedCircuit(expanded ? null : circuit)
+                            }
+                            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                          >
+                            <span className="min-w-0">
+                              <span className="block text-[13.5px] font-light tracking-[0.05em]">
+                                {label}
+                              </span>
+                              <span className="mt-0.5 block text-[11px] font-light tracking-[0.04em] text-white/65">
+                                {operating
+                                  ? UI.lightOperating
+                                  : links.length > 0
+                                    ? UI.lightLinkedCount(links.length)
+                                    : UI.lightNoLink}
+                              </span>
+                            </span>
+                            <ChevronDown
+                              size={15}
+                              strokeWidth={1.6}
+                              aria-hidden
+                              className={`shrink-0 text-white/70 transition-transform ${expanded ? "rotate-180" : ""}`}
+                            />
+                          </button>
+                          <div className="flex items-center gap-2">
+                            <span className="w-7 text-right text-[11px] font-light tracking-[0.06em] text-white/75">
+                              {roomLights[circuit] ? UI.lightOn : UI.lightOff}
+                            </span>
+                            <LightSwitch
+                              checked={roomLights[circuit]}
+                              label={UI.lightToggleAria(label)}
+                              onToggle={() => onToggleLight(circuit)}
+                            />
+                          </div>
+                        </div>
+                        {expanded && (
+                          <div className="pb-3 pl-3.5 pr-3.5">
+                            {!configData?.available ? (
+                              <p className="text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
+                                {UI.lightNoLink}
+                                <span className="mt-0.5 block text-white/60">
+                                  {UI.lightOwnerOnly}
+                                </span>
+                              </p>
+                            ) : accessories.length === 0 ? (
+                              <p className="text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
+                                {UI.lightNoLink}
+                                <span className="mt-0.5 block text-white/60">
+                                  {UI.lightNoAccessories}
+                                </span>
+                              </p>
+                            ) : (
+                              <ul className="overflow-hidden rounded-2xl border border-white/12 bg-white/[0.08]">
+                                {accessories.map((a) => {
+                                  const link = links.find(
+                                    (l) =>
+                                      l.name === a.name && l.room === a.room,
+                                  );
+                                  // A circuit may link several
+                                  // lights, but one light belongs
+                                  // to one circuit only: a
+                                  // candidate already linked to
+                                  // another circuit is disabled
+                                  // with the reason shown (the
+                                  // server refuses it too). Rows
+                                  // linked to this circuit stay
+                                  // enabled so they can be
+                                  // unlinked, which makes the
+                                  // light selectable elsewhere.
+                                  const linkedElsewhere = link
+                                    ? undefined
+                                    : configData?.circuits.find(
+                                        (c) =>
+                                          c.circuit !== circuit &&
+                                          c.links.some(
+                                            (l) =>
+                                              l.name === a.name &&
+                                              l.room === a.room,
+                                          ),
+                                      );
+                                  const disabledReason =
+                                    !link && linkedElsewhere
+                                      ? UI.lightLinkedTo(
+                                          circuitLabels[
+                                            linkedElsewhere.circuit
+                                          ],
+                                        )
+                                      : null;
+                                  const accessoryState =
+                                    a.reachable === false
+                                      ? UI.lightAccessoryUnreachable
+                                      : a.isOn === true
+                                        ? UI.lightAccessoryOn
+                                        : a.isOn === false
+                                          ? UI.lightAccessoryOff
+                                          : "";
+                                  return (
+                                    <li
+                                      key={a.id}
+                                      className={`flex items-center justify-between gap-3 border-b border-white/10 px-3 py-2 last:border-b-0 ${
+                                        disabledReason ? "opacity-55" : ""
+                                      }`}
+                                    >
+                                      <span className="min-w-0">
+                                        <span className="block truncate text-[12.5px] font-light tracking-[0.04em]">
+                                          {a.room
+                                            ? `${a.name}（${a.room}）`
+                                            : a.name}
+                                        </span>
+                                        <span className="mt-0.5 block text-[11px] font-light tracking-[0.04em] text-white/60">
+                                          {[
+                                            disabledReason,
+                                            accessoryState,
+                                          ]
+                                            .filter(Boolean)
+                                            .join("・")}
+                                        </span>
+                                      </span>
+                                      <LightSwitch
+                                        checked={link !== undefined}
+                                        disabled={
+                                          disabledReason !== null ||
+                                          addLinkMut.isPending ||
+                                          removeLinkMut.isPending
+                                        }
+                                        label={
+                                          disabledReason
+                                            ? `${UI.lightLinkToggleAria(a.name, label)}（${disabledReason}）`
+                                            : UI.lightLinkToggleAria(
+                                                a.name,
+                                                label,
+                                              )
+                                        }
+                                        onToggle={() => {
+                                          if (link) {
+                                            removeLinkMut.mutate(link.id);
+                                          } else {
+                                            addLinkMut.mutate({
+                                              circuit,
+                                              accessoryName: a.name,
+                                              roomName: a.room,
+                                            });
+                                          }
+                                        }}
+                                      />
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  </div>
+                </div>
+
+                {/* Real-link toggle, with the bidirectional
+                    sync setting directly under it (below): the
+                    interval only means anything while real link
+                    is on, so the two belong together instead of
+                    the interval sitting at the bottom under the
+                    discovery settings. */}
+                <div className="flex items-start justify-between gap-3 pb-1 pt-4">
+                  <div className="min-w-0">
+                    <p className="text-[14px] font-light tracking-[0.05em]">
+                      {UI.lightRealLink}
+                    </p>
+                    <p className="mt-0.5 text-[11px] font-light leading-relaxed tracking-[0.04em] text-white/65">
+                      {UI.lightRealLinkHint}
+                    </p>
+                  </div>
+                  <LightSwitch
+                    checked={configData?.realLink ?? false}
+                    label={UI.lightToggleAria(UI.lightRealLink)}
+                    disabled={!configData?.available || realLinkMut.isPending}
+                    onToggle={() =>
+                      realLinkMut.mutate(!(configData?.realLink ?? false))
+                    }
+                  />
+                </div>
+
+                {configData?.available && (
+                <>
+                {/* bidirectional sync area, directly under the
+                    real-link toggle: on/off + interval, the
+                    last-sync time, and the manual "今すぐ同期"
+                    button together here — not in the header,
+                    whose button fetches the HomeKit light
+                    list instead (see the header comment) */}
+                <div className="pb-1 pt-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-[12px] font-light tracking-[0.06em] text-white/85">
+                      {UI.lightSyncInterval}
+                    </p>
+                    <select
+                      aria-label={UI.lightSyncInterval}
+                      value={configData.syncIntervalMin}
+                      disabled={syncIntervalMut.isPending}
+                      onChange={(e) =>
+                        syncIntervalMut.mutate(Number(e.target.value))
+                      }
+                      className="rounded-full border border-white/30 bg-white/85 px-3 py-1.5 text-[12px] font-light tracking-[0.03em] text-[#2c4f73] outline-none disabled:opacity-50"
+                    >
+                      {[0, 1, 3, 5, 10, 30].map((n) => (
+                        <option key={n} value={n}>
+                          {n === 0
+                            ? UI.lightSyncOff
+                            : UI.lightSyncMinutes(n)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="mt-1 text-[11px] font-light leading-relaxed tracking-[0.04em] text-white/65">
+                    {UI.lightSyncIntervalHint}
+                  </p>
+                  <div className="mt-2 flex items-center justify-between gap-3">
+                    <p className="min-w-0 text-[11px] font-light tracking-[0.04em] text-white/60">
+                      {configData.lastSyncAt
+                        ? UI.lightLastSync(
+                            formatTime(new Date(configData.lastSyncAt)),
+                          )
+                        : UI.lightNotSynced}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => syncNowMut.mutate()}
+                      disabled={
+                        syncNowMut.isPending ||
+                        jobPending !== null ||
+                        !configData.realLink
+                      }
+                      className="shrink-0 rounded-full border border-white/40 bg-white/15 px-3.5 py-1.5 text-[12px] font-light tracking-[0.05em] text-white transition-colors hover:bg-white/25 disabled:opacity-50"
+                    >
+                      {UI.lightSyncNow}
+                    </button>
+                  </div>
+                </div>
+                </>
+                )}
+
+                {(lightNote ||
+                  jobPending?.kind === "discover" ||
+                  jobPending?.kind === "sync") && (
+                  <p
+                    role="status"
+                    className="mb-1 rounded-2xl border border-white/20 bg-[rgba(36,64,96,0.45)] px-3 py-2 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/85"
+                  >
+                    {jobPending?.kind === "discover"
+                      ? UI.lightDiscovering
+                      : jobPending?.kind === "sync"
+                        ? UI.lightSyncing
+                        : lightNote}
+                  </p>
+                )}
+
+                {!configData?.available ? (
+                  <p className="pt-2 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/75">
+                    {UI.lightOwnerOnly}
+                  </p>
+                ) : (
+                  <>
+                    {/* bottom of the window: only, while
+                        nothing has been fetched yet, the note
+                        pointing at the header's
+                        "HomeKitを反映" button. There is no
+                        "list as of …" label: the list has no
+                        area of its own any more (candidates
+                        live inside each lamp row), so an as-of
+                        line at the bottom named nothing. The
+                        last-sync time is a different thing and
+                        stays in the sync area above. No
+                        explanatory paragraph about linking
+                        here, and no sync button — that lives
+                        in the sync area under the real-link
+                        toggle. */}
+                    {configData.accessories.length === 0 && (
+                      <p className="mt-2.5 text-[12px] font-light leading-relaxed tracking-[0.04em] text-white/70">
+                        {UI.lightNoAccessories}
+                      </p>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+  );
+});
+
+/**
+ * Approval guidance window (frosted glass, no open
+ * animation —
+ * it appears over the room without a flicker): the agent's
+ * pre-operation approval report outlasted the grace period,
+ * so a permission card is very likely waiting in the main
+ * chat (the card itself cannot be shown or answered here) —
+ * ask the user to check the main chat. It closes by itself
+ * when the operation returns (the agent clears the report)
+ * or the job's final result lands; the button / Escape /
+ * backdrop tap
+ * dismiss it manually without cancelling the request.
+ */
+const ApprovalWindow = memo(function ApprovalWindow({
+  onDismiss,
+}: {
+  onDismiss: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onDismiss();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onDismiss]);
+  return (
+        <div className="absolute inset-0 z-30 flex items-center justify-center px-5">
+          <div
+            aria-hidden
+            onClick={onDismiss}
+            className="absolute inset-0 bg-[#1d3d5c]/35"
+          />
+          <section
+            role="dialog"
+            aria-labelledby="approval-window-title"
+            aria-describedby="approval-window-body"
+            className="frosted-window relative w-full max-w-sm rounded-3xl border border-white/35 bg-[linear-gradient(160deg,rgba(58,92,128,0.52),rgba(36,64,96,0.46))] px-5 py-5 text-white shadow-[0_16px_44px_rgba(30,60,90,0.4)]"
+          >
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label={UI.approvalCloseAria}
+              className="absolute right-2.5 top-2.5 flex h-8 w-8 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/20"
+            >
+              <X size={16} strokeWidth={1.5} aria-hidden />
+            </button>
+            <div className="flex items-center gap-2.5 pr-8">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/30 bg-white/15">
+                <ShieldCheck size={19} strokeWidth={1.6} aria-hidden />
+              </span>
+              <h2
+                id="approval-window-title"
+                className="text-[15px] font-light tracking-[0.06em]"
+              >
+                {UI.approvalTitle}
+              </h2>
+            </div>
+            <p
+              id="approval-window-body"
+              className="mt-3.5 text-[13px] font-light leading-relaxed tracking-[0.03em] text-white/90"
+            >
+              {UI.approvalBody}
+            </p>
+            <p className="mt-2 text-[12px] font-light leading-relaxed tracking-[0.03em] text-white/70">
+              {UI.approvalAutoClose}
+            </p>
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="mt-4 w-full rounded-full border border-white/60 bg-white/90 px-4 py-2.5 text-[13px] font-light tracking-[0.08em] text-[#2c4f73] shadow-[0_6px_18px_rgba(30,60,90,0.35)] transition-colors hover:bg-white"
+            >
+              {UI.approvalClose}
+            </button>
+          </section>
+        </div>
+  );
+});
+
+/**
+ * Light choice window (same frosted glass as the approval /
+ * history / light windows): the chat asked for a light on/off
+ * without naming a circuit, so instead of guessing which
+ * real light to switch, the user picks here — all / bed /
+ * sofa / floor / main / cancel. It is an absolute overlay, so
+ * opening or closing it never moves the right-side buttons,
+ * the diagnostic chip, or the chat bar, and no query refetch
+ * rides along: the pick seeds the room/job queries from the
+ * chooseTalkLight result alone (partial update). The wait
+ * itself lives in the DB, so reopening the page resumes this
+ * window from getPendingTalk / getTalkReply.
+ */
+type LightChoicePick = "all" | RoomLightCircuit | "cancel";
+const LightChoiceWindow = memo(function LightChoiceWindow({
+  targetOn,
+  choosing,
+  error,
+  onChoose,
+}: {
+  targetOn: boolean;
+  choosing: boolean;
+  error: string;
+  onChoose: (choice: LightChoicePick) => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onChoose("cancel");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onChoose]);
+  const options: { choice: LightChoicePick; label: string }[] = [
+    { choice: "all", label: UI.lightAll },
+    { choice: "bed", label: UI.lightBed },
+    { choice: "sofa", label: UI.lightSofa },
+    { choice: "floor", label: UI.lightFloor },
+    { choice: "main", label: UI.lightMain },
+  ];
+  return (
+    <div className="absolute inset-0 z-30 flex items-center justify-center px-5">
+      <div aria-hidden className="absolute inset-0 bg-[#1d3d5c]/35" />
+      <section
+        role="dialog"
+        aria-labelledby="light-choice-window-title"
+        className="frosted-window relative w-full max-w-sm rounded-3xl border border-white/35 bg-[linear-gradient(160deg,rgba(58,92,128,0.52),rgba(36,64,96,0.46))] px-5 py-5 text-white shadow-[0_16px_44px_rgba(30,60,90,0.4)]"
+      >
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-white/30 bg-white/15">
+            <Lightbulb size={19} strokeWidth={1.6} aria-hidden />
+          </span>
+          <h2
+            id="light-choice-window-title"
+            className="text-[15px] font-light tracking-[0.06em]"
+          >
+            {targetOn ? UI.lightChoiceTitleOn : UI.lightChoiceTitleOff}
+          </h2>
+        </div>
+        <div className="mt-4 flex flex-col gap-2">
+          {options.map((option) => (
+            <button
+              key={option.choice}
+              type="button"
+              disabled={choosing}
+              onClick={() => onChoose(option.choice)}
+              className="w-full rounded-full border border-white/35 bg-white/10 px-4 py-2.5 text-[13px] font-light tracking-[0.08em] text-white transition-colors hover:bg-white/20 disabled:opacity-50"
+            >
+              {option.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            disabled={choosing}
+            onClick={() => onChoose("cancel")}
+            className="w-full rounded-full border border-white/60 bg-white/90 px-4 py-2.5 text-[13px] font-light tracking-[0.08em] text-[#2c4f73] shadow-[0_6px_18px_rgba(30,60,90,0.35)] transition-colors hover:bg-white disabled:opacity-50"
+          >
+            {UI.lightChoiceCancel}
+          </button>
+        </div>
+        {error && (
+          <p
+            role="alert"
+            className="mt-3 text-center text-[12px] font-light tracking-[0.03em] text-white/85"
+          >
+            {error}
+          </p>
+        )}
+      </section>
+    </div>
+  );
+});
+
 export function App() {
   const heroRef = useRef<HeroHandle>(null);
   const [now, setNow] = useState(() => new Date());
@@ -767,8 +2647,150 @@ export function App() {
   const [talkError, setTalkError] = useState("");
   const [talkPending, setTalkPending] = useState(false);
   const talkPendingRef = useRef(false);
-  // suppresses the click that follows a pointerdown-handled tap
-  const pointerHandledAtRef = useRef(0);
+  // The talk request whose ["talkReply", requestId] query the
+  // TalkReplyWatcher leaf observes (event-driven updates; see
+  // TalkReplyData). Kept on the latest request after it
+  // settles: its insurance interval is off then, and a late
+  // invalidation costs one small refetch, not a missed state.
+  const [talkReplyWatchId, setTalkReplyWatchId] = useState<number | null>(
+    null,
+  );
+  // Approval guidance window: the background agent reports via
+  // reportTalkAwaitingApproval / reportLightAwaitingApproval
+  // immediately *before* an operation that may raise a
+  // permission card in the main chat (while the card waits, the
+  // agent is blocked inside the operation and cannot report),
+  // and clears the report as soon as that operation returns.
+  // The window opens only once the report is older than its
+  // grace (APPROVAL_GRACE_MS, or LIGHT_APPROVAL_GRACE_MS for
+  // a manual light job / a light operation inside a talk)
+  // *by the server clock*
+  // (serverNow − awaitingApprovalAt), so an operation that
+  // needed no approval and finished quickly never shows it, a
+  // slow first poll or a page reopen shows it at once instead
+  // of restarting the grace period, and it closes by itself
+  // when the final result returns, or manually — a manual
+  // close is remembered per request so updates do not
+  // reopen it.
+  // source: which job the guidance is for (a talk reply, or a
+  // light operation / discovery / sync); id: its request id
+  const [approvalWindow, setApprovalWindow] = useState<{
+    source: "talk" | "light";
+    id: number;
+  } | null>(null);
+  // Light choice window: a chat light request whose target
+  // circuit was ambiguous waits in the DB (see actions.ts);
+  // this mirrors that stored wait for display. Set from the
+  // talkToCharacter response, getTalkReply snapshots, and
+  // getPendingTalk on reopen; cleared when the pick/cancel
+  // lands, the request finishes, or it expires/is superseded.
+  const [lightChoice, setLightChoice] = useState<{
+    requestId: number;
+    targetOn: boolean;
+  } | null>(null);
+  const [lightChoosing, setLightChoosing] = useState(false);
+  const [lightChoiceError, setLightChoiceError] = useState("");
+  const lightChoiceRef = useRef(lightChoice);
+  lightChoiceRef.current = lightChoice;
+  const lightChoosingRef = useRef(false);
+  const approvalDismissedRef = useRef<string | null>(null);
+  const approvalTimerRef = useRef<number | null>(null);
+  const approvalCandidateRef = useRef<string | null>(null);
+  // grace the standing candidate timer was set with, so a
+  // report upgraded to a light operation mid-wait (talk
+  // 5s → light 15s) reschedules instead of firing at 5s
+  const approvalCandidateGraceRef = useRef<number | null>(null);
+  const approvalWindowRef = useRef(approvalWindow);
+  approvalWindowRef.current = approvalWindow;
+  const cancelApprovalCandidate = (
+    source?: "talk" | "light",
+    id?: number,
+  ) => {
+    if (
+      source !== undefined &&
+      approvalCandidateRef.current !== `${source}:${id}`
+    ) {
+      return;
+    }
+    if (approvalTimerRef.current !== null) {
+      window.clearTimeout(approvalTimerRef.current);
+      approvalTimerRef.current = null;
+    }
+    approvalCandidateRef.current = null;
+    approvalCandidateGraceRef.current = null;
+  };
+  const scheduleApprovalWindow = (
+    source: "talk" | "light",
+    id: number,
+    reportedAt?: string | null,
+    serverNow?: string | null,
+    graceMs: number = APPROVAL_GRACE_MS,
+  ) => {
+    const key = `${source}:${id}`;
+    if (approvalDismissedRef.current === key) return;
+    // same candidate with the same grace: already counting.
+    // A different grace (a talk report upgraded to a light
+    // operation) falls through and reschedules from the
+    // server report time with the new grace.
+    if (
+      approvalCandidateRef.current === key &&
+      approvalCandidateGraceRef.current === graceMs
+    )
+      return;
+    const open = approvalWindowRef.current;
+    if (open?.source === source && open.id === id) return;
+    // Remaining grace from the server timestamps; without them
+    // (should not happen) fall back to the full grace period.
+    let remainingMs = graceMs;
+    if (reportedAt && serverNow) {
+      const elapsedMs =
+        new Date(serverNow).getTime() - new Date(reportedAt).getTime();
+      if (Number.isFinite(elapsedMs)) {
+        remainingMs = Math.max(0, graceMs - elapsedMs);
+      }
+    }
+    cancelApprovalCandidate();
+    if (remainingMs <= 0) {
+      // the report is already older than the grace period (slow
+      // first poll / page reopened): show it now, do not make
+      // the user wait through a second grace period
+      setApprovalWindow({ source, id });
+      return;
+    }
+    approvalCandidateRef.current = key;
+    approvalCandidateGraceRef.current = graceMs;
+    approvalTimerRef.current = window.setTimeout(() => {
+      approvalTimerRef.current = null;
+      approvalCandidateRef.current = null;
+      approvalCandidateGraceRef.current = null;
+      if (approvalDismissedRef.current !== key) {
+        setApprovalWindow({ source, id });
+      }
+    }, remainingMs);
+  };
+  const clearApprovalWindow = (source: "talk" | "light", id: number) => {
+    cancelApprovalCandidate(source, id);
+    if (approvalDismissedRef.current === `${source}:${id}`) {
+      approvalDismissedRef.current = null;
+    }
+    setApprovalWindow((current) =>
+      current?.source === source && current.id === id ? null : current,
+    );
+  };
+  // Latest schedule/clear for the memoised LightJobWatcher
+  // callbacks, so the watcher never re-subscribes on App renders
+  const scheduleApprovalRef = useRef(scheduleApprovalWindow);
+  scheduleApprovalRef.current = scheduleApprovalWindow;
+  const clearApprovalRef = useRef(clearApprovalWindow);
+  clearApprovalRef.current = clearApprovalWindow;
+  // The last pointerdown-handled tap (send / close). Sending hides
+  // the pill in the pointerdown itself, so the click that trails
+  // the tap can land on whatever the pill was covering — the light
+  // button sits at the same right edge and opened its window that
+  // way. The root's click capture below swallows a trailing click
+  // at (nearly) the same spot; a genuine later tap elsewhere, or
+  // after the window, is untouched.
+  const pointerHandledRef = useRef({ at: 0, x: 0, y: 0 });
   // chat open/close: the chatPhase reducer is the single source of
   // truth (see its comment). Normally only the round chat button
   // shows at the bottom right, with the always-mounted talk input
@@ -824,6 +2846,16 @@ export function App() {
   diagOnRef.current = diagOn;
   const diagPreRef = useRef<HTMLPreElement>(null);
   const diagTapAtRef = useRef(0);
+  // latest talk round-trip timings for the diagnostic readout
+  // (refs, so updating them never re-renders the room; the diag
+  // timer below reads them into the readout text)
+  const talkTimingsRef = useRef<TalkTimings | null>(null);
+  const lightJobTimingsRef = useRef<LightJobTimings | null>(null);
+  const onLightJobTimings = useCallback((timings: LightJobTimings | null) => {
+    lightJobTimingsRef.current = timings;
+  }, []);
+  const talkClientTotalMsRef = useRef<number | null>(null);
+  const talkSentAtMsRef = useRef<number | null>(null);
   // commit-open / closed counts for the diagnostic peak line
   const opensRef = useRef(0);
   const closesRef = useRef(0);
@@ -871,69 +2903,434 @@ export function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isWide]);
-  // Work running in the main chat / sub chats, shown right-aligned
-  // at the right edge beside the clock. There is no API for it, so
-  // the user's agent checks and saves a snapshot (see actions.ts).
-  // Token use is bounded: an automatic check only when the snapshot
-  // is over 10 minutes old (server enforces a 5-minute minimum
-  // interval between checks), tapping the area checks manually, and
-  // while a check runs the client only re-reads the saved snapshot.
   const queryClient = useQueryClient();
-  const taskStatus = useQuery({
-    queryKey: ["taskStatus"],
-    queryFn: () => api.getTaskStatus({ lang: LANG }),
-    refetchInterval: (query) =>
-      query.state.data?.state === "checking" ? 4000 : false,
-  });
-  const requestTaskCheck = useMutation({
-    mutationFn: () => api.requestTaskStatus({ lang: LANG }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
+  // Waiting-loop plumbing for the event-driven talkReply
+  // query: the watcher (and each loop's own fetch) publish
+  // snapshots here, and a loop waiting for the next state
+  // change is woken with the fresh snapshot instead of
+  // polling. A waiter only resolves for a snapshot newer
+  // than the one it already evaluated (identity check), or
+  // with null after its insurance timeout, in which case the
+  // loop fetches once itself — so a missed invalidation
+  // delays detection by at most the insurance interval and
+  // never wedges the "…" bubble.
+  const talkReplyWaitersRef = useRef(
+    new Map<number, Set<(data: TalkReplyData | null) => void>>(),
+  );
+  const notifyTalkReply = useCallback(
+    (requestId: number, data: TalkReplyData) => {
+      if (data.timings) talkTimingsRef.current = data.timings;
+      const waiters = talkReplyWaitersRef.current.get(requestId);
+      if (!waiters) return;
+      for (const wake of [...waiters]) wake(data);
     },
-    onError: () => {
-      void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
+    [],
+  );
+  const fetchTalkReply = useCallback(
+    async (requestId: number): Promise<TalkReplyData> => {
+      const data = await queryClient.fetchQuery({
+        queryKey: ["talkReply", requestId],
+        queryFn: () => api.getTalkReply({ requestId }),
+        // always read the server's latest state (the watcher's
+        // staleTime Infinity must not serve a cached snapshot
+        // here); an in-flight watcher refetch is deduped by
+        // the query cache, so this never double-fetches
+        staleTime: 0,
+      });
+      notifyTalkReply(requestId, data);
+      return data;
     },
-  });
-  const autoCheckedRef = useRef(false);
-  useEffect(() => {
-    const data = taskStatus.data;
-    if (!data?.available || autoCheckedRef.current) return;
-    if (data.state === "checking") return;
-    const staleMs = data.updatedAt
-      ? Date.now() - new Date(data.updatedAt).getTime()
-      : Number.POSITIVE_INFINITY;
-    if (staleMs > 10 * 60 * 1000) {
-      autoCheckedRef.current = true;
-      requestTaskCheck.mutate();
+    [queryClient, notifyTalkReply],
+  );
+  const waitTalkReplyChange = useCallback(
+    (
+      requestId: number,
+      after: TalkReplyData | null,
+      timeoutMs: number,
+    ): Promise<TalkReplyData | null> =>
+      new Promise((resolve) => {
+        let waiters = talkReplyWaitersRef.current.get(requestId);
+        if (!waiters) {
+          waiters = new Set();
+          talkReplyWaitersRef.current.set(requestId, waiters);
+        }
+        const timer = window.setTimeout(() => {
+          waiters.delete(wake);
+          resolve(null);
+        }, Math.max(0, timeoutMs));
+        const wake = (data: TalkReplyData | null) => {
+          // the snapshot already evaluated (e.g. the watcher
+          // echoing this loop's own fetch) is not a change
+          if (data !== null && data === after) return;
+          window.clearTimeout(timer);
+          waiters.delete(wake);
+          resolve(data);
+        };
+        waiters.add(wake);
+      }),
+    [],
+  );
+  // Window open state survives a host-side webview reload
+  // (e.g. returning from approving a HomeKit permission card
+  // in the main chat): sessionStorage restores the window the
+  // user left open, so the screen comes back as it was
+  // instead of looking like a full reload to the bare room.
+  // Only a recent state is restored; a fresh visit starts
+  // with both windows closed.
+  const restoredWindow = (key: string): boolean => {
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return false;
+      const at = Number(raw);
+      return Number.isFinite(at) && Date.now() - at < 30 * 60 * 1000;
+    } catch {
+      return false;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [taskStatus.data]);
-  // chat history window: saved input/reply pairs (owner only on the
-  // server), fetched when the window is first opened and refreshed
-  // after each new exchange
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const chatHistory = useQuery({
-    queryKey: ["chatHistory"],
-    queryFn: () => api.getChatHistory({}),
-    enabled: historyOpen,
+  };
+  // chat history window open/closed; the window itself (a leaf
+  // component above) owns the history query
+  const [historyOpen, setHistoryOpen] = useState(() =>
+    restoredWindow("home-history-open"),
+  );
+  // ---- lights: four room circuits + HomeKit real link ----
+  // The room state lives here and flows into the 3D scene; the
+  // server copy (owner only) is the durable one and also carries
+  // the real-link toggle, the HomeKit links, and bidirectional
+  // sync results, which flow back into the room. Non-owners only
+  // switch the room locally.
+  const [lightOpen, setLightOpen] = useState(() =>
+    restoredWindow("home-light-open"),
+  );
+  useEffect(() => {
+    try {
+      if (lightOpen)
+        sessionStorage.setItem("home-light-open", String(Date.now()));
+      else sessionStorage.removeItem("home-light-open");
+      if (historyOpen)
+        sessionStorage.setItem("home-history-open", String(Date.now()));
+      else sessionStorage.removeItem("home-history-open");
+    } catch {
+      // storage is optional
+    }
+  }, [lightOpen, historyOpen]);
+  const [roomLights, setRoomLights] = useState<RoomLights>({
+    bed: true,
+    sofa: true,
+    floor: true,
+    main: true,
   });
-  const historyScrollRef = useRef<HTMLDivElement>(null);
-  const historyCount = chatHistory.data?.messages.length ?? 0;
+  const roomLightsRef = useRef(roomLights);
+  roomLightsRef.current = roomLights;
+  // a just-toggled circuit must not be reverted by a server read
+  // that started before the toggle was saved
+  const lastLocalLightAtRef = useRef(0);
+  const [lightNote, setLightNote] = useState("");
+  // App subscribes to the split config/room queries through
+  // reference-stable selects (only the fields the sync timer
+  // and the room need); the light window owns the full config
+  // subscription and the LightJobWatcher leaf owns job
+  // polling, so accessory/link/job changes re-render those
+  // leaves alone instead of the whole page.
+  const lightConfigQuery = useQuery({
+    queryKey: LIGHT_CONFIG_KEY,
+    queryFn: () => api.getLightConfig({}),
+    select: selectLightConfigForApp,
+    notifyOnChangeProps: ["data"],
+  });
+  const lightConfig = lightConfigQuery.data;
+  const lightRoomQuery = useQuery({
+    queryKey: LIGHT_ROOM_KEY,
+    queryFn: () => api.getLightRoom({}),
+    select: selectLightRoomForApp,
+    notifyOnChangeProps: ["data"],
+  });
+  const lightRoom = lightRoomQuery.data;
+  const lightsAvailable = lightConfig?.available ?? false;
   useEffect(() => {
-    if (!historyOpen) return;
-    const el = historyScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [historyOpen, historyCount]);
+    if (!lightRoom?.available) return;
+    if (Date.now() - lastLocalLightAtRef.current < 4000) return;
+    const next = lightRoom.circuitsOn;
+    setRoomLights((prev) =>
+      prev.bed === next.bed &&
+      prev.sofa === next.sofa &&
+      prev.floor === next.floor &&
+      prev.main === next.main
+        ? prev
+        : { ...next },
+    );
+  }, [lightRoom]);
+  // WebGL quality hold: while a window is open or a light job
+  // runs, the room must not step its quality tier (that
+  // reallocates the drawing buffer — a whole-room flicker that
+  // reads as a reload). Held through refs + the Hero handle,
+  // so job transitions never re-render App.
+  const qualityHoldRef = useRef({ window: false, job: false });
+  const applyQualityHold = useCallback(() => {
+    heroRef.current?.setQualityHold(
+      qualityHoldRef.current.window || qualityHoldRef.current.job,
+    );
+  }, []);
   useEffect(() => {
-    if (!historyOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setHistoryOpen(false);
+    qualityHoldRef.current.window =
+      lightOpen ||
+      historyOpen ||
+      approvalWindow !== null ||
+      lightChoice !== null;
+    applyQualityHold();
+  }, [lightOpen, historyOpen, approvalWindow, lightChoice, applyQualityHold]);
+  const onLightJobPendingChange = useCallback(
+    (pending: boolean) => {
+      if (qualityHoldRef.current.job !== pending) {
+        qualityHoldRef.current.job = pending;
+        applyQualityHold();
+      }
+    },
+    [applyQualityHold],
+  );
+  const setRoomLightMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: (v: { circuit: RoomLightCircuit; on: boolean }) =>
+      api.setRoomLight(v),
+    onSuccess: (result, variables) => {
+      // partial update from the mutation result alone: the room
+      // was already flipped optimistically, and a started job
+      // seeds the small job query the watcher polls
+      seedLightRoom(queryClient, roomLightsRef.current);
+      if (result.realStatus === "pending" && result.requestId !== null) {
+        seedLightJobPending(queryClient, {
+          requestId: result.requestId,
+          kind: "set",
+          circuit: variables.circuit,
+          auto: false,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          startedAt: new Date().toISOString(),
+          approvalClearedAt: null,
+          startToApprovalMs: null,
+          approvalToClearMs: null,
+        });
+      } else if (result.realStatus === "busy") {
+        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        setLightNote(UI.lightBusy);
+      } else if (result.realStatus === "failed")
+        setLightNote(UI.lightStartFailed);
+      else if (result.realStatus === "no-links")
+        setLightNote(UI.lightNoLinksHint);
+    },
+    onError: () => setLightNote(UI.lightStartFailed),
+  });
+  const toggleLightImpl = (circuit: RoomLightCircuit) => {
+    const on = !roomLightsRef.current[circuit];
+    lastLocalLightAtRef.current = Date.now();
+    setRoomLights((prev) => ({ ...prev, [circuit]: on }));
+    setLightNote("");
+    if (lightsAvailable) {
+      setRoomLightMut.mutate({ circuit, on });
+    }
+  };
+  const toggleLightRef = useRef(toggleLightImpl);
+  toggleLightRef.current = toggleLightImpl;
+  const toggleLight = useCallback(
+    (circuit: RoomLightCircuit) => toggleLightRef.current(circuit),
+    [],
+  );
+  // Master switch: every circuit at once. All on → all off;
+  // anything else (all off, or mixed) → all on. With real link
+  // on, the server sets every linked HomeKit light in one job.
+  const setAllRoomLightsMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: (on: boolean) => api.setAllRoomLights({ on }),
+    onSuccess: (result) => {
+      seedLightRoom(queryClient, roomLightsRef.current);
+      if (result.realStatus === "pending" && result.requestId !== null) {
+        seedLightJobPending(queryClient, {
+          requestId: result.requestId,
+          kind: "set",
+          circuit: null,
+          auto: false,
+          awaitingApproval: false,
+          awaitingApprovalAt: null,
+          startedAt: new Date().toISOString(),
+          approvalClearedAt: null,
+          startToApprovalMs: null,
+          approvalToClearMs: null,
+        });
+      } else if (result.realStatus === "busy") {
+        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        setLightNote(UI.lightBusy);
+      } else if (result.realStatus === "failed")
+        setLightNote(UI.lightStartFailed);
+      else if (result.realStatus === "no-links")
+        setLightNote(UI.lightNoLinksHint);
+    },
+    onError: () => setLightNote(UI.lightStartFailed),
+  });
+  const allLightsOn =
+    roomLights.bed && roomLights.sofa && roomLights.floor && roomLights.main;
+  const anyLightOn =
+    roomLights.bed || roomLights.sofa || roomLights.floor || roomLights.main;
+  const toggleAllLightsImpl = () => {
+    const on = !allLightsOn;
+    lastLocalLightAtRef.current = Date.now();
+    setRoomLights({ bed: on, sofa: on, floor: on, main: on });
+    setLightNote("");
+    if (lightsAvailable) {
+      setAllRoomLightsMut.mutate(on);
+    }
+  };
+  const toggleAllLightsRef = useRef(toggleAllLightsImpl);
+  toggleAllLightsRef.current = toggleAllLightsImpl;
+  const toggleAllLights = useCallback(
+    () => toggleAllLightsRef.current(),
+    [],
+  );
+  // Chat light routes (fast route + choice pick): seed the
+  // room/job queries from the action result alone — the same
+  // partial update the light button makes, so a chat switch
+  // never refetches config/history/task status or reloads.
+  // A started real-light job seeds the small job query the
+  // watcher polls (approval guidance and the failure note
+  // then work exactly as for a button toggle); busy/failed/
+  // no-links surface in the light window note, and the saved
+  // reply already worded them honestly.
+  const applyChatLightOutcome = (outcome: {
+    room: RoomLights | null;
+    realStatus: string | null;
+    lightJobRequestId: number | null;
+    lightJobCircuit: RoomLightCircuit | null;
+  }) => {
+    if (outcome.room) {
+      lastLocalLightAtRef.current = Date.now();
+      setRoomLights(outcome.room);
+      seedLightRoom(queryClient, outcome.room);
+    }
+    if (
+      outcome.realStatus === "pending" &&
+      outcome.lightJobRequestId !== null
+    ) {
+      seedLightJobPending(queryClient, {
+        requestId: outcome.lightJobRequestId,
+        kind: "set",
+        circuit: outcome.lightJobCircuit,
+        auto: false,
+        awaitingApproval: false,
+        awaitingApprovalAt: null,
+        startedAt: new Date().toISOString(),
+        approvalClearedAt: null,
+        startToApprovalMs: null,
+        approvalToClearMs: null,
+      });
+    } else if (outcome.realStatus === "busy") {
+      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+      setLightNote(UI.lightBusy);
+    } else if (outcome.realStatus === "failed")
+      setLightNote(UI.lightStartFailed);
+    else if (outcome.realStatus === "no-links")
+      setLightNote(UI.lightNoLinksHint);
+  };
+  const applyChatLightOutcomeRef = useRef(applyChatLightOutcome);
+  applyChatLightOutcomeRef.current = applyChatLightOutcome;
+  // Pick (or cancel) in the light choice window. The reply
+  // itself arrives through the waiting talkReply loop as
+  // usual; this only runs the operation, seeds room/job, and
+  // closes the window. An expired/superseded pick operates
+  // nothing server-side and just closes; a transport failure
+  // keeps the window open with a retry note.
+  const chooseLightChoice = useCallback(
+    async (choice: LightChoicePick) => {
+      const current = lightChoiceRef.current;
+      if (!current || lightChoosingRef.current) return;
+      lightChoosingRef.current = true;
+      setLightChoosing(true);
+      setLightChoiceError("");
+      try {
+        const result = await api.chooseTalkLight({
+          requestId: current.requestId,
+          choice,
+        });
+        if (result.status === "ok" || result.status === "cancelled") {
+          applyChatLightOutcomeRef.current(result);
+          setLightChoice((prev) =>
+            prev?.requestId === current.requestId ? null : prev,
+          );
+        } else if (
+          result.status === "expired" ||
+          result.status === "superseded"
+        ) {
+          setLightChoice((prev) =>
+            prev?.requestId === current.requestId ? null : prev,
+          );
+        } else {
+          setLightChoiceError(UI.lightChoiceFailed);
+        }
+      } catch {
+        setLightChoiceError(UI.lightChoiceFailed);
+      } finally {
+        lightChoosingRef.current = false;
+        setLightChoosing(false);
+      }
+    },
+    [],
+  );
+  // stable open/close callbacks for the memoised leaves
+  const toggleHistoryWindow = useCallback(() => {
+    setHistoryOpen((open) => !open);
+    setLightOpen(false);
+  }, []);
+  const toggleLightWindow = useCallback(() => {
+    setLightOpen((open) => !open);
+    setHistoryOpen(false);
+  }, []);
+  const closeHistoryWindow = useCallback(() => setHistoryOpen(false), []);
+  const closeLightWindow = useCallback(() => setLightOpen(false), []);
+  // Bidirectional sync while the page is open: at the configured
+  // interval (and once on open / when real link turns on, if the
+  // last sync is older than the interval — the server decides),
+  // ask the agent to re-read the linked HomeKit lights so the
+  // room follows the real state. Skipped while hidden.
+  const lightLinksCount = lightConfig?.linksCount ?? 0;
+  const syncAvailable = lightConfig?.available ?? false;
+  const syncRealLink = lightConfig?.realLink ?? false;
+  const syncIntervalMin = lightConfig?.syncIntervalMin ?? 0;
+  useEffect(() => {
+    if (!syncAvailable || !syncRealLink || syncIntervalMin <= 0) return;
+    if (lightLinksCount === 0) return;
+    const tick = () => {
+      if (document.visibilityState !== "visible") return;
+      void api
+        .requestLightSync({ auto: true })
+        .then((result) => {
+          if (result.status === "pending" && result.requestId !== null) {
+            seedLightJobPending(queryClient, {
+              requestId: result.requestId,
+              kind: "sync",
+              circuit: null,
+              auto: true,
+              awaitingApproval: false,
+              awaitingApprovalAt: null,
+              startedAt: new Date().toISOString(),
+              approvalClearedAt: null,
+              startToApprovalMs: null,
+              approvalToClearMs: null,
+            });
+          }
+        })
+        .catch(() => undefined);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [historyOpen]);
+    tick();
+    const id = setInterval(tick, syncIntervalMin * 60 * 1000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncAvailable, syncRealLink, syncIntervalMin, lightLinksCount]);
   const [speech, setSpeech] = useState<{ text: string; key: number } | null>(null);
   const { weather, state: weatherState, reload: reloadWeather } = useWeather();
+  const hideHint = useCallback(() => setHintVisible(false), []);
   const { fullHeight } = useKeyboardInset(chatPhase === "closed", rootRef);
   // keep the host's reveal pan at zero in every phase, so repeated
   // open/close cannot accumulate a whole-page shift
@@ -1086,6 +3483,7 @@ export function App() {
       dispatch({ type: "pointer-open" });
       setHintVisible(false);
       setHistoryOpen(false);
+      setLightOpen(false);
       setTalkError("");
     }
   };
@@ -1111,6 +3509,7 @@ export function App() {
       dispatch({ type: "pointer-open" });
       setHintVisible(false);
       setHistoryOpen(false);
+      setLightOpen(false);
       setTalkError("");
     } else if (phaseRef.current === "closing") {
       // focus arriving while closing without a pointerdown on the
@@ -1189,7 +3588,15 @@ export function App() {
       if (pillVisible && barRect) {
         diagObserve({ pillTop: barRect.top, pillBottom: barRect.bottom });
       }
-      const text = formatKeyboardDiag();
+      const text =
+        formatKeyboardDiag() +
+        "\n" +
+        formatTalkTimings(
+          talkTimingsRef.current,
+          talkClientTotalMsRef.current,
+        ) +
+        "\n" +
+        formatLightJobTimings(lightJobTimingsRef.current);
       const el = diagPreRef.current;
       if (el && text !== lastText) {
         lastText = text;
@@ -1213,8 +3620,127 @@ export function App() {
     });
   };
   const speechTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // recent conversation for the AI reply; page-local, never stored
-  const historyRef = useRef<TalkTurn[]>([]);
+  // character voice: speech-bubble lines read aloud (voice.ts).
+  // The toggle choice is remembered on this device; the ref lets
+  // speak() below check it without stale closures.
+  const [voiceOn, setVoiceOn] = useState<boolean>(() =>
+    readVoicePreference(),
+  );
+  const voiceOnRef = useRef(voiceOn);
+  // While generated reply audio is on its way there is no extra
+  // window or chip: the speech bubble stays on "…" until the
+  // audio can play (or the device-voice fallback starts).
+  // A reply voice that could not start because the browser had
+  // no user gesture yet (the page was reloaded before the voice
+  // could be heard): parked here and played on the next tap
+  // anywhere on the screen, instead of being lost. The request
+  // id of the last reply voice actually heard is remembered on
+  // this device so a reload does not replay a heard reply, while
+  // an unheard one is offered again by getPendingTalk's resume.
+  type ParkedVoice = {
+    requestId: number;
+    reply: string;
+    voice: {
+      state: "none" | "pending" | "ready" | "failed";
+      total: number | null;
+      chunks: { seq: number; text: string; url: string }[];
+    };
+    timings?: TalkTimings | null;
+  };
+  const parkedVoiceRef = useRef<ParkedVoice | null>(null);
+  // While a voice is parked the bubble stays on "…", so a small
+  // "tap to play" hint shows instead of silent dots. If no tap
+  // comes within PARKED_REVEAL_MS the reply text is revealed and
+  // the history mask lifted anyway (the voice stays parked, so a
+  // later tap can still play it) — "…" is never permanent just
+  // because the page reloaded before playback could start.
+  const [parkedVoiceHint, setParkedVoiceHint] = useState(false);
+  const parkedRevealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  // Which request the reveal timer / an already-fired reveal
+  // belongs to, so a blocked retry (pageshow/focus without a
+  // gesture) re-parking the same reply neither restarts the
+  // 30-second deadline nor re-reveals the text a second time.
+  const parkedTimerForRef = useRef<number | null>(null);
+  const parkedRevealedForRef = useRef<number | null>(null);
+  const clearParkedVoice = useCallback(() => {
+    parkedVoiceRef.current = null;
+    setParkedVoiceHint(false);
+    if (parkedRevealTimerRef.current) {
+      clearTimeout(parkedRevealTimerRef.current);
+      parkedRevealTimerRef.current = null;
+    }
+    parkedTimerForRef.current = null;
+    parkedRevealedForRef.current = null;
+  }, []);
+  // Late-bound helpers (defined below, once speak / the talk
+  // loops exist) that earlier callbacks need: re-fetching an
+  // unheard resume when the voice is toggled on, and retrying a
+  // parked voice when the page becomes visible/focused again.
+  const resumeTalkRef = useRef<(() => Promise<void>) | null>(null);
+  const tryPlayParkedVoiceRef = useRef<(() => void) | null>(null);
+  // A reply whose voice has not started yet: its text stays
+  // hidden ("…" in the bubble, masked in the history) until
+  // playback actually begins. Turning the voice off reveals it
+  // as plain text instead of leaving "…" up.
+  const pendingRevealRef = useRef<{
+    requestId: number;
+    reply: string;
+    ms: number;
+  } | null>(null);
+  const markVoiceHeard = (requestId: number) => {
+    try {
+      localStorage.setItem("home-voice-heard-request", String(requestId));
+    } catch {
+      // storage is optional; worst case a heard reply replays once
+    }
+  };
+  const voiceHeard = (requestId: number): boolean => {
+    try {
+      return (
+        localStorage.getItem("home-voice-heard-request") ===
+        String(requestId)
+      );
+    } catch {
+      return false;
+    }
+  };
+  // Deliberately separate from the server's markTalkVoiceStarted
+  // (which lifts the history mask the moment playback starts, so
+  // the words are readable while they are heard): this device
+  // record decides whether a reload may replay the reply, so it
+  // is written only after playback has continued for
+  // HEARD_AFTER_MS or finished outright. A reload interrupting
+  // the first instants of playback leaves the reply unheard and
+  // getPendingTalk's resume offers it again.
+  const heardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelHeardTimer = useCallback(() => {
+    if (heardTimerRef.current) {
+      clearTimeout(heardTimerRef.current);
+      heardTimerRef.current = null;
+    }
+  }, []);
+  const scheduleMarkVoiceHeard = useCallback(
+    (requestId: number | null) => {
+      if (requestId === null) return;
+      cancelHeardTimer();
+      heardTimerRef.current = setTimeout(() => {
+        heardTimerRef.current = null;
+        if (voiceOnRef.current) markVoiceHeard(requestId);
+      }, HEARD_AFTER_MS);
+    },
+    [cancelHeardTimer],
+  );
+  useEffect(
+    () => () => {
+      stopSpeaking();
+      cancelHeardTimer();
+      if (parkedRevealTimerRef.current)
+        clearTimeout(parkedRevealTimerRef.current);
+    },
+    [cancelHeardTimer],
+  );
   // wave BGM (recorded waves.mp3 loop; starts only on tap)
   const [bgmOn, setBgmOn] = useState(false);
   const bgmRef = useRef<WaveBgm | null>(null);
@@ -1228,7 +3754,9 @@ export function App() {
     [],
   );
 
-  const toggleBgm = () => {
+  const bgmOnRef = useRef(false);
+  bgmOnRef.current = bgmOn;
+  const toggleBgm = useCallback(() => {
     if (!bgmRef.current) {
       bgmRef.current = createWavePlayer(() => {
         // load/decode failed: forget it so the next tap retries
@@ -1243,7 +3771,7 @@ export function App() {
     const now = ctx.currentTime;
     master.gain.cancelScheduledValues(now);
     master.gain.setValueAtTime(master.gain.value, now);
-    if (bgmOn) {
+    if (bgmOnRef.current) {
       master.gain.linearRampToValueAtTime(0, now + 0.8);
       bgmSuspendTimer.current = setTimeout(() => {
         void ctx.suspend().catch(() => undefined);
@@ -1254,25 +3782,198 @@ export function App() {
       master.gain.linearRampToValueAtTime(BGM_VOLUME, now + 1.2);
       setBgmOn(true);
     }
-  };
+  }, []);
 
-  const speak = (text: string, ms = 3800) => {
+  // Show a line in the speech bubble. Fixed lines (greetings,
+  // idle/interaction lines, the voice-on line, failure lines)
+  // are bubble-only: they are never read in the device voice, so
+  // without VM-side TTS audio they stay silent instead of the
+  // character switching voices for stock phrases — and they do
+  // not interrupt a talk reply's generated audio that is still
+  // playing. opts.deviceVoice is only for a talk reply whose
+  // generated audio is unavailable (the device-voice fallback):
+  // that replaces whatever is being read. A talk reply with
+  // generated audio on its way is shown with no opts; the chunk
+  // player owns the voice session then. The thinking dots never
+  // reach here — startThinking sets the bubble directly.
+  const speak = useCallback((
+    text: string,
+    ms = 3800,
+    opts?: { deviceVoice?: boolean },
+  ) => {
     setSpeech({ text, key: Date.now() });
     if (speechTimer.current) clearTimeout(speechTimer.current);
     speechTimer.current = setTimeout(() => setSpeech(null), ms);
-  };
+    if (opts?.deviceVoice) {
+      stopVoicePlayback();
+      if (voiceOnRef.current) speakAloud(text);
+    }
+  }, []);
+
+  const toggleVoice = useCallback(() => {
+    const next = !voiceOnRef.current;
+    voiceOnRef.current = next;
+    setVoiceOn(next);
+    saveVoicePreference(next);
+    if (next) {
+      primeVoiceAudio();
+      primeDeviceVoice();
+      // fixed line: bubble only, no device voice (see speak)
+      speak(VOICE_ON_LINE);
+      // A reply that landed while the voice was off (or whose
+      // resume fetch failed at open) is picked up now: re-read
+      // getPendingTalk and play an unheard resume instead of
+      // leaving it lost until the next reload.
+      void resumeTalkRef.current?.();
+    } else {
+      clearParkedVoice();
+      cancelHeardTimer();
+      stopSpeaking();
+      // a reply still hidden behind "…" waiting for its voice:
+      // with the voice off it is just text now, so show it (and
+      // unmask it in the history)
+      const pending = pendingRevealRef.current;
+      if (pending) {
+        pendingRevealRef.current = null;
+        replyLockUntil.current = Date.now() + pending.ms;
+        speak(pending.reply, pending.ms);
+        void api
+          .markTalkVoiceStarted({ requestId: pending.requestId })
+          .then((r) => {
+            if (r.timings) talkTimingsRef.current = r.timings;
+          })
+          .catch(() => undefined);
+        // no local chatHistory invalidation: the server
+        // invalidates it in the same action (batched with
+        // talkReply); a local one here refetched the
+        // history a beat earlier, still masked/stale, and
+        // the server event then refetched it again — two
+        // render waves for one change
+      }
+    }
+  }, [speak, queryClient, clearParkedVoice, cancelHeardTimer]);
 
   // While a talk reply (or the thinking bubble) is showing, idle
   // chatter (sleep talk etc.) must not overwrite it.
   const replyLockUntil = useRef(0);
-  const speakActivity = (text: string) => {
-    if (Date.now() < replyLockUntil.current) return;
-    speak(text);
-  };
+  const speakActivity = useCallback(
+    (text: string) => {
+      if (Date.now() < replyLockUntil.current) return;
+      speak(text);
+    },
+    [speak],
+  );
 
+  // Park a reply voice that could not start for lack of a user
+  // gesture (the page reloaded before it was heard): the bubble
+  // stays on "…" with a small tap-to-play hint, and any tap —
+  // or the page becoming visible/focused again — retries
+  // playback. If nothing retries it within PARKED_REVEAL_MS,
+  // the reply text is revealed and the history mask lifted so
+  // "…" never stops the conversation for good; the voice stays
+  // parked (audio blobs live until the next talk), so a later
+  // tap can still play it, and it is not marked heard until it
+  // actually plays. Re-parking the same reply after a blocked
+  // retry keeps the original deadline instead of restarting it.
+  const parkVoice = useCallback(
+    (parked: ParkedVoice) => {
+      parkedVoiceRef.current = parked;
+      setParkedVoiceHint(true);
+      if (parkedRevealedForRef.current === parked.requestId) return;
+      if (
+        parkedTimerForRef.current === parked.requestId &&
+        parkedRevealTimerRef.current
+      )
+        return;
+      if (parkedRevealTimerRef.current)
+        clearTimeout(parkedRevealTimerRef.current);
+      parkedTimerForRef.current = parked.requestId;
+      parkedRevealTimerRef.current = setTimeout(() => {
+        parkedRevealTimerRef.current = null;
+        parkedTimerForRef.current = null;
+        const current = parkedVoiceRef.current;
+        if (!current || current.requestId !== parked.requestId) return;
+        parkedRevealedForRef.current = current.requestId;
+        if (pendingRevealRef.current?.requestId === current.requestId)
+          pendingRevealRef.current = null;
+        replyLockUntil.current = Date.now() + 16000;
+        speak(current.reply, 16000);
+        void api
+          .markTalkVoiceStarted({ requestId: current.requestId })
+          .then((r) => {
+            if (r.timings) talkTimingsRef.current = r.timings;
+          })
+          .catch(() => undefined);
+        // no local chatHistory invalidation: the server
+        // invalidates it in the same action (batched with
+        // talkReply); a local one here refetched the
+        // history a beat earlier, still masked/stale, and
+        // the server event then refetched it again — two
+        // render waves for one change
+      }, PARKED_REVEAL_MS);
+    },
+    [speak, queryClient],
+  );
+
+  // Light job transitions, reported by the LightJobWatcher
+  // leaf (App itself does not subscribe to the job query, so
+  // job polls never re-render the page): an approval report
+  // schedules the same guidance window as talk (opening only
+  // once the report is older than the grace period by the
+  // server clock); the final result closes it, surfaces
+  // failures in the light window, and lets the character
+  // react to a finished switch.
+  const onLightApproval = useCallback(
+    (pending: LightJobPending, serverNow: string) => {
+      // Background automatic sync (started by the page itself
+      // on open / at the interval) never shows the guidance
+      // window: the user did not start it, and its report
+      // standing past any grace popped the window up moments
+      // after launch. Every manual light job — button, chat
+      // fast route, choice pick, manual sync, discovery —
+      // guides with the 15-second light grace (see
+      // LIGHT_APPROVAL_GRACE_MS).
+      if (pending.kind === "sync" && pending.auto) return;
+      scheduleApprovalRef.current(
+        "light",
+        pending.requestId,
+        pending.awaitingApprovalAt,
+        serverNow,
+        LIGHT_APPROVAL_GRACE_MS,
+      );
+    },
+    [],
+  );
+  const onLightApprovalDone = useCallback((requestId: number) => {
+    clearApprovalRef.current("light", requestId);
+  }, []);
+  const onLightJobFinished = useCallback(
+    (last: LightJobResult) => {
+      if (last.ok === false) {
+        if (last.note) setLightNote(last.note);
+        return;
+      }
+      if (last.kind === "set") {
+        // a single circuit, or every circuit at once (circuit null)
+        const on = last.circuit
+          ? roomLightsRef.current[last.circuit]
+          : Object.values(roomLightsRef.current).some(Boolean);
+        // activity line: never overwrites a talk reply / its voice
+        speakActivity(
+          on ? INTERACTION_LINES.lampOn : INTERACTION_LINES.lampOff,
+        );
+      }
+    },
+    [speakActivity],
+  );
   // greeting shortly after opening
   useEffect(() => {
-    const id = setTimeout(() => speak(pickLine(null)), 800);
+    const id = setTimeout(() => {
+      // speakActivity, not speak: a resumed reply voice after a
+      // reload sets the reply lock, and the greeting must not
+      // overwrite its bubble (or, before, cut its audio)
+      if (!talkPendingRef.current) speakActivity(pickLine(null));
+    }, 800);
     return () => {
       clearTimeout(id);
       if (speechTimer.current) clearTimeout(speechTimer.current);
@@ -1281,14 +3982,789 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const id = setInterval(() => setNow(new Date()), 20000);
+    const id = setInterval(
+      () =>
+        setNow((prev) => {
+          const next = new Date();
+          return prev.getHours() === next.getHours() &&
+            prev.getMinutes() === next.getMinutes()
+            ? prev
+            : next;
+        }),
+      20000,
+    );
     return () => clearInterval(id);
   }, []);
 
-  // talk box: Muse's AI answers as the character (CHARACTER_NAME in
-  // config.ts), spoken in the room's speech
-  // bubble only. A thinking bubble shows while waiting; on failure the
-  // bubble says so instead of going silent.
+  // talk box: the owner's background agent answers as the character
+  // (CHARACTER_NAME in config.ts), spoken in the room's speech
+  // bubble only. The agent can use tools (memory, HomeKit lights,
+  // …), so a reply can take a while: the bubble shows only "…"
+  // while waiting — through the reply being written and, when the
+  // voice is on, through the daemon (or, on its failure, the
+  // insurance queue) generating the whole reply's audio. The
+  // client subscribes to ["talkReply", requestId] and refetches
+  // on the server's targeted invalidation, with a 5-second
+  // insurance refetch, until the reply + audio, or the
+  // device-voice fallback, is ready.
+  // No separate "making my voice" window. On failure or timeout
+  // the bubble says so instead of going silent.
+  const startThinking = () => {
+    setSpeech({ text: "…", key: Date.now() });
+    if (speechTimer.current) clearTimeout(speechTimer.current);
+    // a reply may take minutes (agent + tools); the "…" stays up
+    // for the whole wait, a little past the server's 5-minute cap
+    speechTimer.current = setTimeout(() => setSpeech(null), 330000);
+    replyLockUntil.current = Date.now() + 330000;
+  };
+  const stopThinking = () => {
+    // the "…" is replaced by the reply/failure line itself; there
+    // is no dot timer to stop any more
+  };
+  type TalkVoiceSnapshot = {
+    state: "none" | "pending" | "ready" | "failed";
+    total: number | null;
+    chunks: { seq: number; text: string; url: string }[];
+  };
+  // The part of the reply that generated audio has not played yet,
+  // for the device-voice fallback: strip the chunk texts already
+  // heard from the front (chunks are progressive phrases, not
+  // whole sentences, so sentence splitting would misalign).
+  const remainingReplyText = (reply: string, playedTexts: string[]) => {
+    let rest = reply;
+    for (const text of playedTexts) {
+      const at = rest.indexOf(text);
+      if (at >= 0 && at <= 2) rest = rest.slice(at + text.length);
+    }
+    return rest.trim() ? rest : "";
+  };
+  // Play a reply's generated audio: one file for the whole reply
+  // on the normal path, saved with the reply by the daemon
+  // route (or written back by the insurance worker; several
+  // rows only from the legacy chunk callbacks, played in order
+  // as they arrive). While it is still pending this waits on
+  // the talkReply event subscription for the write-back, with
+  // the bounded insurance fetch. The reply text
+  // stays hidden ("…" only) until onAudible fires at the moment
+  // playback actually starts (or the device-voice fallback
+  // starts); the caller reveals it then.
+  // Falls back to the device voice for the unplayed remainder when
+  // generation fails, a chunk cannot play, or audio takes too long
+  // (a late reply is not spoken). A newer utterance invalidates
+  // the session and this loop quietly stops. Resolves "blocked"
+  // when the browser refused the first chunk for lack of a user
+  // gesture (page reloaded before the voice was heard): the
+  // caller parks the voice for the next tap instead of losing it
+  // or falling back to a device voice that is blocked the same
+  // way. onAudible fires once sound actually starts (first chunk
+  // played, or the device-voice fallback), so the caller can
+  // remember this reply as heard.
+  const playReplyVoice = async (
+    requestId: number,
+    reply: string,
+    initial: TalkVoiceSnapshot,
+    session: number,
+    onAudible: () => void,
+  ): Promise<"done" | "blocked" | "stale" | "fallback"> => {
+    let state = initial.state;
+    let total = initial.total;
+    const chunks = new Map(initial.chunks.map((c) => [c.seq, c]));
+    let nextSeq = 0;
+    let audibleFired = false;
+    const fireAudible = () => {
+      if (audibleFired) return;
+      audibleFired = true;
+      onAudible();
+    };
+    const playedTexts: string[] = [];
+    const displayedAt = Date.now();
+    let lastProgressAt = displayedAt;
+    // event subscription for a still-pending write-back (also
+    // the resume-after-reload path, where no poll loop ran)
+    setTalkReplyWatchId(requestId);
+    let lastSnapshot: TalkReplyData | null = null;
+    let pendingSnapshot: TalkReplyData | null = null;
+    try {
+      for (;;) {
+        if (!isCurrentVoiceSession(session) || !voiceOnRef.current)
+          return "stale";
+        // keep idle chatter from interrupting the reply voice
+        replyLockUntil.current = Math.max(
+          replyLockUntil.current,
+          Date.now() + 4000,
+        );
+        const chunk = chunks.get(nextSeq);
+        if (chunk) {
+          // fetch the following chunk(s) during this one
+          for (const later of chunks.values()) {
+            if (later.seq > nextSeq) preloadAudioChunk(later.url, session);
+          }
+          const result = await playAudioChunk(
+            chunk.url,
+            session,
+            nextSeq === 0 ? fireAudible : undefined,
+          );
+          if (!isCurrentVoiceSession(session) || !voiceOnRef.current)
+            return "stale";
+          if (result === "blocked" && nextSeq === 0) return "blocked";
+          if (result !== "played") break; // cannot play: device fallback
+          // the "playing" event normally revealed the text at
+          // the start; if it never fired, reveal now rather than
+          // leaving "…" up after the voice was heard
+          if (nextSeq === 0) fireAudible();
+          playedTexts.push(chunk.text);
+          nextSeq += 1;
+          lastProgressAt = Date.now();
+          continue;
+        }
+        if (total !== null && nextSeq >= total) return "done";
+        if (state === "ready" && total === null) return "done";
+        if (state === "failed") break;
+        const now = Date.now();
+        // Insurance route: the audio write-back is bounded by
+        // the server's 180s voice deadline, so wait a little
+        // past it (the next snapshot then reports
+        // failed/worker-timeout) before the device voice takes
+        // over — never unbounded. Legacy chunk rows: later
+        // chunks within 25s of the previous progress.
+        const deadline =
+          nextSeq === 0 ? displayedAt + 190000 : lastProgressAt + 25000;
+        if (now > deadline) break;
+        // One fresh read first (the latest state after a
+        // reopen, or the insurance fetch), then wait for the
+        // next event snapshot; a snapshot delivered by the
+        // watcher is evaluated without fetching again.
+        try {
+          const result =
+            pendingSnapshot ?? (await fetchTalkReply(requestId));
+          pendingSnapshot = null;
+          lastSnapshot = result;
+          if (!isCurrentVoiceSession(session)) return "stale";
+          if (result.state === "failed" || result.state === "none") {
+            state = "failed";
+          } else {
+            state = result.voice.state;
+            total = result.voice.total;
+            for (const c of result.voice.chunks) {
+              if (!chunks.has(c.seq)) {
+                chunks.set(c.seq, c);
+                lastProgressAt = Date.now();
+                if (c.seq > nextSeq) preloadAudioChunk(c.url, session);
+              }
+            }
+          }
+        } catch {
+          // transient fetch error: the event/insurance wait
+          // below and the deadline above still bound it
+          pendingSnapshot = null;
+        }
+        if (
+          chunks.has(nextSeq) ||
+          state === "failed" ||
+          (total !== null && nextSeq >= total)
+        ) {
+          continue;
+        }
+        pendingSnapshot = await waitTalkReplyChange(
+          requestId,
+          lastSnapshot,
+          Math.min(TALK_REPLY_WAKE_MS, Math.max(0, deadline - Date.now())),
+        );
+      }
+      // fallback: read whatever was not played with the device
+      // voice; the reply text is revealed when that voice
+      // actually starts (or at once if it cannot speak at all)
+      if (!isCurrentVoiceSession(session) || !voiceOnRef.current)
+        return "stale";
+      const rest = remainingReplyText(reply, playedTexts);
+      if (rest) {
+        if (!speakAloud(rest, fireAudible)) fireAudible();
+        // the device voice is only queued here, not finished:
+        // the caller must not record the reply as heard yet —
+        // the audible-start timer does that once it has
+        // actually been speaking for a while
+        return "fallback";
+      }
+      return "done";
+    } finally {
+      // nothing to clear: the bubble itself is the only indicator
+    }
+  };
+  const speakTalkResult = (
+    requestId: number | null,
+    reply: string | null,
+    voice: TalkVoiceSnapshot | null,
+    session: number,
+    timings?: TalkTimings | null,
+  ) => {
+    if (timings) talkTimingsRef.current = timings;
+    if (!reply) {
+      const ms = 5200;
+      replyLockUntil.current = Date.now() + ms;
+      // fixed failure line: bubble only, no device voice
+      speak(TALK_FAILURE_LINE, ms);
+      return;
+    }
+    const voiceComing =
+      requestId !== null &&
+      voice !== null &&
+      (voice.state === "pending" || voice.state === "ready") &&
+      voiceOnRef.current &&
+      isCurrentVoiceSession(session);
+    const ms = Math.min(
+      22000,
+      Math.max(5200, 2600 + reply.length * 110, voiceComing ? 16000 : 0),
+    );
+    replyLockUntil.current = Date.now() + ms;
+    heroRef.current?.poke();
+    // Reveal the reply text only once its voice actually starts
+    // (first generated chunk, or the device-voice fallback):
+    // until then the bubble stays on "…" and the history masks
+    // the reply, so the words are never read before they are
+    // heard. The start is reported to the server, which lifts
+    // the history mask.
+    let revealed = false;
+    let held = false;
+    const reveal = () => {
+      if (revealed) return;
+      // the voice was turned off while waiting and the text was
+      // already shown as plain text: do not show it again
+      if (held && pendingRevealRef.current?.requestId !== requestId) return;
+      revealed = true;
+      if (pendingRevealRef.current?.requestId === requestId) {
+        pendingRevealRef.current = null;
+      }
+      replyLockUntil.current = Date.now() + ms;
+      speak(reply, ms);
+      if (requestId !== null) {
+        // Not markVoiceHeard: revealing the text (and lifting
+        // the server history mask below) happens at playback
+        // start, but the device "heard" record waits until the
+        // voice has actually continued or finished — a reload
+        // right at the start must still resume as unheard.
+        if (parkedVoiceRef.current?.requestId === requestId)
+          clearParkedVoice();
+        // client-measured total: send tap → playback/reveal start
+        if (talkSentAtMsRef.current !== null) {
+          talkClientTotalMsRef.current =
+            performance.now() - talkSentAtMsRef.current;
+          talkSentAtMsRef.current = null;
+        }
+        void api
+          .markTalkVoiceStarted({ requestId })
+          .then((r) => {
+            if (r.timings) talkTimingsRef.current = r.timings;
+          })
+          .catch(() => undefined);
+      }
+      // no local chatHistory invalidation: the server
+      // invalidates it in the same action (batched with
+      // talkReply); a local one here refetched the
+      // history a beat earlier, still masked/stale, and
+      // the server event then refetched it again — two
+      // render waves for one change
+    };
+    const holdDots = () => {
+      held = true;
+      // "…" only while the voice is on its way / parked
+      setSpeech({ text: "…", key: Date.now() });
+      if (speechTimer.current) clearTimeout(speechTimer.current);
+      speechTimer.current = setTimeout(() => setSpeech(null), 330000);
+      replyLockUntil.current = Date.now() + 330000;
+      if (requestId !== null) {
+        pendingRevealRef.current = { requestId, reply, ms };
+      }
+    };
+    // Playback actually became audible: reveal the text now, and
+    // record the reply as heard on this device only once it has
+    // kept playing for a while (or finishes — see the "done"
+    // outcome below), so a reload at the very start resumes it.
+    const noteAudible = () => {
+      reveal();
+      scheduleMarkVoiceHeard(requestId);
+    };
+    if (voiceComing && requestId !== null && voice !== null) {
+      // The audio is ready or still being generated (insurance
+      // queue); either way the text waits for playback to
+      // actually start, and the device voice is the fallback if
+      // generation fails or times out. If playback is
+      // blocked for lack of a gesture (reload before hearing
+      // it), park the voice behind "…": the next tap plays it,
+      // and only then does the text appear.
+      holdDots();
+      void playReplyVoice(requestId, reply, voice, session, noteAudible).then(
+        (outcome) => {
+          if (outcome === "done") {
+            // playback finished: heard for certain, even if the
+            // start event never fired — and the text must not
+            // stay behind "…" forever
+            cancelHeardTimer();
+            markVoiceHeard(requestId);
+            reveal();
+          }
+          if (outcome === "fallback") {
+            // device voice queued for the unplayed remainder;
+            // heard is recorded by the audible-start timer once
+            // it has actually been speaking
+            reveal();
+          }
+          if (outcome === "blocked" && voiceOnRef.current) {
+            parkVoice({
+              requestId,
+              reply,
+              voice,
+              timings: talkTimingsRef.current,
+            });
+            holdDots();
+          }
+        },
+      );
+    } else if (
+      requestId !== null &&
+      voice !== null &&
+      voice.state === "failed" &&
+      voiceOnRef.current &&
+      isCurrentVoiceSession(session)
+    ) {
+      // daemon/TTS generation already failed: device voice now,
+      // text revealed when that voice starts
+      holdDots();
+      stopVoicePlayback();
+      if (!speakAloud(reply, noteAudible)) reveal();
+      // speakAloud already watchdogs its start event; this is
+      // the belt-and-braces so "…" can never be permanent
+      setTimeout(reveal, 4000);
+    } else {
+      // no voice coming (toggle off, or voice not requested):
+      // plain text, and unmask the history right away
+      reveal();
+    }
+  };
+  const closeApprovalWindow = (requestId: number) => {
+    clearApprovalWindow("talk", requestId);
+  };
+  const dismissApprovalWindow = useCallback(() => {
+    const current = approvalWindowRef.current;
+    if (current !== null) {
+      approvalDismissedRef.current = `${current.source}:${current.id}`;
+    }
+    cancelApprovalCandidate();
+    setApprovalWindow(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // Wait until the agent's saved reply lands, the request
+  // fails, or the wait runs out (just past the server's
+  // 5-minute timeout, so the server's own "failed" is what
+  // normally ends the wait). Event-driven: one fresh fetch up
+  // front (the latest state after a reopen — state changes
+  // while the page was closed are read, not replayed), then
+  // the loop sleeps until the server invalidates
+  // ["talkReply", requestId] (reply saved, voice ready/failed,
+  // approval report started/cleared) and the watcher delivers
+  // the refetched snapshot. The bounded insurance wake-up
+  // (TALK_REPLY_WAKE_MS, with the watcher's 5-second refetch
+  // normally delivering first) covers a missed event, so the
+  // deadlines below are still checked and "…" is never
+  // permanent. While the agent's pre-operation approval
+  // report is standing, the approval guidance window is
+  // scheduled (opening only once the report outlasts the
+  // grace period by the server clock — a card really is
+  // waiting) and the wait stretches (the server extends its
+  // deadline the same way); when the final reply returns, the
+  // window closes by itself.
+  // When the voice was requested, the daemon route normally
+  // saves reply + audio together; only its failure leaves
+  // voice pending in the insurance queue, whose write-back
+  // then arrives as another event. The bubble stays on "…"
+  // (no voice-making window) through both. That wait is
+  // bounded a little past the server's 180s voice deadline —
+  // past it the server reports failed/worker-timeout and the
+  // device voice takes over. The text itself appears only
+  // when playback actually starts (speakTalkResult).
+  // Generation never depends on this loop running: closing
+  // the page leaves the daemon/insurance generation to finish
+  // server-side, and reopening resumes here from
+  // getPendingTalk without re-generating or double-saving.
+  const pollTalkReply = async (
+    requestId: number,
+    voiceRequested: boolean,
+  ): Promise<{
+    reply: string | null;
+    voice: TalkVoiceSnapshot | null;
+    timings: TalkTimings | null;
+  }> => {
+    setTalkReplyWatchId(requestId);
+    let deadline = Date.now() + 315000;
+    let voiceDeadline: number | null = null;
+    let result: TalkReplyData | null = null;
+    // last done-but-voice-pending snapshot, so the voice
+    // deadline can still end the wait (device-voice fallback)
+    // even if later fetches keep failing
+    let lastDone: TalkReplyData | null = null;
+    for (;;) {
+      if (result === null) {
+        try {
+          result = await fetchTalkReply(requestId);
+        } catch {
+          result = null;
+        }
+      }
+      if (result !== null) {
+        // Light choice wait: show the pick window (the stored
+        // wait, resumed after a reopen the same way) and keep
+        // waiting behind "…" until the pick's reply lands.
+        // The wait deadline stretches to the choice expiry;
+        // past it the server fails the request and the failure
+        // line ends the wait. Any other snapshot for this
+        // request (picked, cancelled, expired, superseded)
+        // closes the window.
+        if (result.lightChoice) {
+          const choice = result.lightChoice;
+          if (lightChoiceRef.current?.requestId !== requestId) {
+            setLightChoiceError("");
+            setSpeech({ text: "…", key: Date.now() });
+          }
+          setLightChoice((prev) =>
+            prev?.requestId === requestId &&
+            prev.targetOn === choice.targetOn
+              ? prev
+              : { requestId, targetOn: choice.targetOn },
+          );
+          const expiryMs = new Date(choice.expiresAt).getTime();
+          if (Number.isFinite(expiryMs)) {
+            deadline = Math.max(deadline, expiryMs + 15000);
+            replyLockUntil.current = Math.max(
+              replyLockUntil.current,
+              expiryMs + 15000,
+            );
+          }
+        } else {
+          setLightChoice((prev) =>
+            prev?.requestId === requestId ? null : prev,
+          );
+        }
+        if (result.state === "done") {
+          closeApprovalWindow(requestId);
+          const voice = result.voice;
+          const firstChunkReady = voice.chunks.some((c) => c.seq === 0);
+          if (
+            !voiceRequested ||
+            !voiceOnRef.current ||
+            voice.state !== "pending" ||
+            firstChunkReady
+          ) {
+            return { reply: result.reply, voice, timings: result.timings };
+          }
+          // reply landed, insurance audio still generating: "…"
+          lastDone = result;
+          if (voiceDeadline === null) voiceDeadline = Date.now() + 190000;
+          if (Date.now() >= voiceDeadline) {
+            // too slow (no snapshot ever saw the server's own
+            // expiry): device voice reads the reply instead,
+            // with the same worker-timeout code the server
+            // would have reported
+            const timings = result.timings
+              ? { ...result.timings, voiceFailReason: "worker-timeout" }
+              : result.timings;
+            if (timings) talkTimingsRef.current = timings;
+            return {
+              reply: result.reply,
+              voice: { ...voice, state: "failed" },
+              timings,
+            };
+          }
+        } else if (result.state === "failed" || result.state === "none") {
+          closeApprovalWindow(requestId);
+          return { reply: null, voice: null, timings: talkTimingsRef.current };
+        } else if (result.awaitingApproval) {
+          // a HomeKit light operation inside this talk gets
+          // the 15-second light grace; any other talk
+          // operation keeps 5 seconds
+          scheduleApprovalWindow(
+            "talk",
+            requestId,
+            result.awaitingApprovalAt,
+            result.serverNow,
+            result.awaitingApprovalLight
+              ? LIGHT_APPROVAL_GRACE_MS
+              : APPROVAL_GRACE_MS,
+          );
+          // give the user time to notice the card and approve
+          deadline = Math.max(deadline, Date.now() + 30 * 60 * 1000);
+          replyLockUntil.current = Math.max(
+            replyLockUntil.current,
+            Date.now() + 30 * 60 * 1000,
+          );
+        } else {
+          // still pending and no report standing (not reported
+          // yet, or cleared when the operation returned): no
+          // window, and an open one closes right away
+          clearApprovalWindow("talk", requestId);
+        }
+      }
+      if (voiceDeadline === null && Date.now() >= deadline) {
+        closeApprovalWindow(requestId);
+        return { reply: null, voice: null, timings: talkTimingsRef.current };
+      }
+      if (
+        voiceDeadline !== null &&
+        Date.now() >= voiceDeadline &&
+        lastDone !== null
+      ) {
+        const timings = lastDone.timings
+          ? { ...lastDone.timings, voiceFailReason: "worker-timeout" }
+          : lastDone.timings;
+        if (timings) talkTimingsRef.current = timings;
+        return {
+          reply: lastDone.reply,
+          voice: { ...lastDone.voice, state: "failed" },
+          timings,
+        };
+      }
+      // Sleep until the next event snapshot; null means the
+      // insurance timeout elapsed, so fetch once at the top.
+      result = await waitTalkReplyChange(
+        requestId,
+        result,
+        TALK_REPLY_WAKE_MS,
+      );
+    }
+  };
+  const waitForTalkReply = async (
+    requestId: number,
+    session: number,
+    voiceRequested: boolean,
+  ) => {
+    try {
+      const { reply, voice, timings } = await pollTalkReply(
+        requestId,
+        voiceRequested,
+      );
+      speakTalkResult(requestId, reply, voice, session, timings);
+    } finally {
+      // the result is back (or the wait gave up): guidance window off
+      closeApprovalWindow(requestId);
+      stopThinking();
+      talkPendingRef.current = false;
+      setTalkPending(false);
+      // no local chatHistory invalidation: the server
+      // invalidates it in the same action (batched with
+      // talkReply); a local one here refetched the
+      // history a beat earlier, still masked/stale, and
+      // the server event then refetched it again — two
+      // render waves for one change
+    }
+  };
+  // Reopening the page while the agent is still working (sent from
+  // an earlier visit): resume the thinking bubble and the
+  // talkReply subscription instead of leaving the reply to be
+  // found only in the history. Generation continued server-side
+  // while the page was closed (daemon at save time, insurance
+  // queue via the supervisor/agent); getPendingTalk plus the
+  // subscription's first fetch read the latest state, so a
+  // reply saved, a voice ready/failed, or an approval report
+  // from while the page was closed is picked up at once and
+  // nothing is re-generated or double-saved. A voice already
+  // heard on this device is not replayed (voiceHeard), and a
+  // blocked autoplay parks behind "…" for the next tap.
+  // If the reply already landed but its voice was never heard on
+  // this device (the page was reloaded before the audio played),
+  // resume the reply bubble and its voice instead of losing it;
+  // a voice already heard here is not replayed.
+  // The resume read itself must not be a single point of
+  // failure: a transient getPendingTalk error right after a
+  // reload used to drop the unheard reply for good (the bubble
+  // then stopped on "…" or the voice simply never came). Retry
+  // a few times with backoff, and run the same resume again
+  // when the voice is toggled on later (toggleVoice), so a
+  // reply that landed while the voice was off is still picked
+  // up. One resume at a time; a talk already in flight or a
+  // voice already parked owns the bubble.
+  const resumeInFlightRef = useRef(false);
+  const resumeTalk = async () => {
+    if (
+      resumeInFlightRef.current ||
+      talkPendingRef.current ||
+      parkedVoiceRef.current
+    )
+      return;
+    resumeInFlightRef.current = true;
+    try {
+      let pending: Awaited<ReturnType<typeof api.getPendingTalk>> | null =
+        null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          pending = await api.getPendingTalk({});
+          break;
+        } catch {
+          if (attempt === 4) return;
+          await new Promise((resolve) =>
+            setTimeout(resolve, 800 * 2 ** attempt),
+          );
+          if (talkPendingRef.current || parkedVoiceRef.current) return;
+        }
+      }
+      if (!pending) return;
+      const {
+        requestId,
+        awaitingApproval,
+        awaitingApprovalAt,
+        awaitingApprovalLight,
+        serverNow,
+        timings,
+        lightChoice: pendingLightChoice,
+        resume,
+      } = pending;
+      if (timings) talkTimingsRef.current = timings;
+      if (talkPendingRef.current || parkedVoiceRef.current) return;
+      if (requestId !== null) {
+        talkPendingRef.current = true;
+        setTalkPending(true);
+        // reopened while an approval report is standing: the
+        // grace period is measured from the server report
+        // time, so an old report shows the window at once and
+        // a fresh one still waits out only its remainder
+        // (15 seconds for a light operation, 5 otherwise)
+        if (awaitingApproval)
+          scheduleApprovalWindow(
+            "talk",
+            requestId,
+            awaitingApprovalAt,
+            serverNow,
+            awaitingApprovalLight
+              ? LIGHT_APPROVAL_GRACE_MS
+              : APPROVAL_GRACE_MS,
+          );
+        // reopened during a light-choice wait: resume the
+        // pick window from the stored state (the talkReply
+        // loop below keeps it in sync from there)
+        if (pendingLightChoice) {
+          setLightChoiceError("");
+          setLightChoice({
+            requestId,
+            targetOn: pendingLightChoice.targetOn,
+          });
+        }
+        setHintVisible(false);
+        startThinking();
+        await waitForTalkReply(
+          requestId,
+          beginVoiceSession(),
+          voiceOnRef.current,
+        );
+        return;
+      }
+      if (
+        resume !== null &&
+        voiceOnRef.current &&
+        !voiceHeard(resume.requestId)
+      ) {
+        setHintVisible(false);
+        if (resume.voice.state === "failed") {
+          // device-voice fallback needs a gesture after a
+          // reload too: park it for the next tap behind "…" —
+          // the text appears only when the voice starts (or
+          // after the parked reveal deadline, so it never
+          // stops on the dots)
+          parkVoice(resume);
+          pendingRevealRef.current = {
+            requestId: resume.requestId,
+            reply: resume.reply,
+            ms: 16000,
+          };
+          startThinking();
+        } else if (
+          resume.voice.state === "pending" &&
+          !resume.voice.chunks.some((c) => c.seq === 0)
+        ) {
+          // insurance audio still generating after a reload: "…"
+          // only, until it can play (or the fallback starts)
+          talkPendingRef.current = true;
+          setTalkPending(true);
+          startThinking();
+          await waitForTalkReply(
+            resume.requestId,
+            beginVoiceSession(),
+            true,
+          );
+        } else {
+          speakTalkResult(
+            resume.requestId,
+            resume.reply,
+            resume.voice,
+            beginVoiceSession(),
+            resume.timings,
+          );
+        }
+      }
+    } catch {
+      // no pending talk to resume (or not the owner); stay quiet
+    } finally {
+      resumeInFlightRef.current = false;
+    }
+  };
+  resumeTalkRef.current = resumeTalk;
+  useEffect(() => {
+    void resumeTalkRef.current?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // A parked reply voice (blocked for lack of a gesture after a
+  // reload) retries on the next tap anywhere — buttons included,
+  // in the capture phase without preventing or stopping the
+  // tap's own action, so the control still does its job — and
+  // also when the page is shown/focused again (pageshow,
+  // visibilitychange back to visible, window focus), in case
+  // audio was unlocked in the meantime. The one tap that does
+  // not retry is the voice toggle itself: that tap turns the
+  // voice off, which cancels the parked voice, so starting
+  // playback first would only race the toggle.
+  const tryPlayParkedVoice = () => {
+    const parked = parkedVoiceRef.current;
+    if (!parked || !voiceOnRef.current) return;
+    // Consume the parked slot but leave the reveal timer
+    // running: if this attempt blocks again, re-parking the
+    // same reply keeps the original reveal deadline; if it
+    // plays, reveal/done clears the timer via clearParkedVoice.
+    parkedVoiceRef.current = null;
+    setParkedVoiceHint(false);
+    // begin the session first: it stops chunk audio, so priming
+    // before it (the old order) cancelled the very unlock this
+    // tap was supposed to provide
+    const session = beginVoiceSession();
+    primeVoiceAudio();
+    primeDeviceVoice();
+    speakTalkResult(
+      parked.requestId,
+      parked.reply,
+      parked.voice,
+      session,
+      parked.timings ?? null,
+    );
+  };
+  tryPlayParkedVoiceRef.current = tryPlayParkedVoice;
+  const playParkedVoice = (e: ReactPointerEvent) => {
+    if (
+      e.target instanceof HTMLElement &&
+      e.target.closest("[data-voice-toggle]") !== null
+    ) {
+      return;
+    }
+    tryPlayParkedVoice();
+  };
+  useEffect(() => {
+    const retry = () => {
+      if (document.visibilityState === "visible")
+        tryPlayParkedVoiceRef.current?.();
+    };
+    window.addEventListener("pageshow", retry);
+    window.addEventListener("focus", retry);
+    document.addEventListener("visibilitychange", retry);
+    return () => {
+      window.removeEventListener("pageshow", retry);
+      window.removeEventListener("focus", retry);
+      document.removeEventListener("visibilitychange", retry);
+    };
+  }, []);
   const doSubmitTalk = async () => {
     const text = talkInput.trim();
     if (!text) {
@@ -1297,57 +4773,92 @@ export function App() {
     }
     if (talkPendingRef.current) return;
     talkPendingRef.current = true;
+    approvalDismissedRef.current = null;
+    cancelApprovalCandidate();
+    setApprovalWindow(null);
     setTalkError("");
     setTalkInput("");
     setHintVisible(false);
+    // sending never leaves (or opens) a side window behind the "…"
+    setLightOpen(false);
+    setHistoryOpen(false);
     // sending closes the keyboard and input back to the round chat
     // button (at wide width closeChat is a no-op and the bar stays
-    // open); the thinking dots and reply play in the speech bubble
+    // open); the "…" and reply play in the speech bubble
     closeChat();
     setTalkPending(true);
     heroRef.current?.poke();
-    replyLockUntil.current = Date.now() + 60000;
-    // thinking bubble: dots cycling . → .. → … until the reply lands.
-    // Same speech key throughout so the bubble doesn't re-pop each step.
-    const thinkKey = Date.now();
-    const frames = [".", "..", "…"];
-    let frame = 0;
-    setSpeech({ text: frames[0] ?? ".", key: thinkKey });
-    if (speechTimer.current) clearTimeout(speechTimer.current);
-    speechTimer.current = setTimeout(() => setSpeech(null), 60000);
-    const dotTimer = setInterval(() => {
-      frame = (frame + 1) % frames.length;
-      setSpeech({ text: frames[frame] ?? "…", key: thinkKey });
-    }, 400);
+    startThinking();
+    // No spoken acknowledgement: it is a fixed line, and fixed
+    // lines are never read in the device voice (without VM-side
+    // TTS audio they stay silent — only "…" shows the wait). The
+    // send tap still primes the shared audio element
+    // so the generated audio arriving later can play.
+    const session = beginVoiceSession();
+    talkSentAtMsRef.current = performance.now();
+    talkClientTotalMsRef.current = null;
+    const voiceOnAtSend = voiceOnRef.current;
+    // a new talk supersedes any parked unheard voice and any
+    // pending "heard" record for the interrupted playback
+    clearParkedVoice();
+    cancelHeardTimer();
+    if (voiceOnAtSend) {
+      primeVoiceAudio();
+      // also unlock the device voice in this tap, so the
+      // fallback can actually speak if generation fails
+      primeDeviceVoice();
+    }
     const at = new Date();
     const nowLabel = formatNowLabel(at, PHASE_LABEL[dominantPhase(at)]);
     try {
-      const { reply } = await api.talkToCharacter({
+      const result = await api.talkToCharacter({
         lang: LANG,
+        voiceOn: voiceOnAtSend,
         message: text,
-        history: historyRef.current.slice(-8),
         nowLabel,
         weatherLabel: weather
           ? `${UI.weather[weather.kind]} ${weather.temp}°`
           : null,
       });
-      historyRef.current = [
-        ...historyRef.current,
-        { role: "user" as const, text },
-        { role: "character" as const, text: reply },
-      ].slice(-8);
-      // the pair was saved server-side (owner); refresh the window
-      void queryClient.invalidateQueries({ queryKey: ["chatHistory"] });
-      const ms = Math.min(14000, Math.max(5200, 2600 + reply.length * 110));
-      replyLockUntil.current = Date.now() + ms;
-      speak(reply, ms);
-      heroRef.current?.poke();
+      if (result.status === "pending" && result.requestId !== null) {
+        // the message was saved server-side; refresh the window so
+        // it shows with the pending "…" while the agent works
+        // no local chatHistory invalidation: the server
+        // invalidates it in the same action (batched with
+        // talkReply); a local one here refetched the
+        // history a beat earlier, still masked/stale, and
+        // the server event then refetched it again — two
+        // render waves for one change
+        // Chat light routes: a fast-route switch seeds the
+        // room/job queries from this result (partial update,
+        // no refetch), and an ambiguous target opens the pick
+        // window at once (the talkReply loop keeps it synced).
+        applyChatLightOutcomeRef.current(result);
+        if (result.lightChoice) {
+          setLightChoiceError("");
+          setLightChoice({
+            requestId: result.requestId,
+            targetOn: result.lightChoice.targetOn,
+          });
+        }
+        await waitForTalkReply(result.requestId, session, voiceOnAtSend);
+        return;
+      }
+      // busy / unavailable carry a character-toned line from the
+      // server; a failed start uses the usual failure line
+      if (result.message) {
+        const ms = 5200;
+        replyLockUntil.current = Date.now() + ms;
+        speak(result.message, ms);
+      } else {
+        speakTalkResult(null, null, null, session);
+      }
     } catch {
-      const ms = 5200;
-      replyLockUntil.current = Date.now() + ms;
-      speak(TALK_FAILURE_LINE, ms);
+      speakTalkResult(null, null, null, session);
     } finally {
-      clearInterval(dotTimer);
+      // waitForTalkReply already cleared these on the pending path;
+      // clearing again is harmless
+      stopThinking();
       talkPendingRef.current = false;
       setTalkPending(false);
     }
@@ -1366,11 +4877,15 @@ export function App() {
   const pointerTap = (action: () => void) => ({
     onPointerDown: (e: ReactPointerEvent) => {
       e.preventDefault();
-      pointerHandledAtRef.current = Date.now();
+      pointerHandledRef.current = {
+        at: Date.now(),
+        x: e.clientX,
+        y: e.clientY,
+      };
       action();
     },
     onClick: () => {
-      if (Date.now() - pointerHandledAtRef.current < 700) return;
+      if (Date.now() - pointerHandledRef.current.at < 700) return;
       // The pill only appears once the keyboard is measured open,
       // after the opening tap has ended, so its click cannot land
       // here; this guard is belt-and-braces for a click trailing
@@ -1379,6 +4894,39 @@ export function App() {
       action();
     },
   });
+
+  // Swallow the click trailing a send/close pointerdown tap when
+  // it lands at the same spot on some other control: sending hides
+  // the pill during pointerdown, so on pointerup the browser can
+  // deliver the click to whatever was under the pill (the light
+  // button at the right edge opened its window exactly that way).
+  // Capture phase on the root runs before any button's own click
+  // handler. Keyboard/assistive clicks carry no coordinates and
+  // are never swallowed; neither is a genuine tap a moment later
+  // or at a different place.
+  // A long press on send/close must not outrun the guard window:
+  // refresh the tap time when the finger lifts at the same spot,
+  // so the 700ms is measured from release, not from pointerdown.
+  const refreshPointerTap = (e: ReactPointerEvent) => {
+    const tap = pointerHandledRef.current;
+    if (tap.at === 0 || Date.now() - tap.at >= 5000) return;
+    if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 64) return;
+    tap.at = Date.now();
+  };
+  const suppressTrailingClick = (e: ReactMouseEvent) => {
+    const tap = pointerHandledRef.current;
+    if (tap.at === 0 || Date.now() - tap.at >= 700) return;
+    if (e.clientX === 0 && e.clientY === 0) return;
+    if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 64) return;
+    if (
+      e.target instanceof HTMLElement &&
+      e.target.closest("[data-talk-button]") !== null
+    ) {
+      return; // the send/close button's own trailing click
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  };
 
   // No scrolling. The room (Hero) is fixed to the whole screen:
   // from the very top of the webview — safe area cancelled,
@@ -1401,6 +4949,10 @@ export function App() {
   return (
     <div
       ref={rootRef}
+      onPointerDownCapture={playParkedVoice}
+      onClickCapture={suppressTrailingClick}
+      onPointerUpCapture={refreshPointerTap}
+      onPointerCancelCapture={refreshPointerTap}
       className="fixed inset-x-0 top-0 overflow-hidden text-[var(--text)]"
       style={{
         // Exactly the measured full keyboard-free height in px —
@@ -1422,88 +4974,115 @@ export function App() {
         speech={speech}
         onSpeak={speak}
         onActivitySpeak={speakActivity}
-        onInteract={() => setHintVisible(false)}
+        onInteract={hideHint}
         hintVisible={hintVisible && (isWide || chatPhase === "closed")}
         hintRaised={isWide}
         anchorScreenY={anchorScreenY}
         floorScreenY={floorScreenY}
         fullHeight={fullHeight}
+        lights={roomLights}
+        onToggleLight={toggleLight}
       />
 
-      {/* keyboard diagnostic readout: measured values for a
+      {/* keyboard diagnostic window: measured values for a
           screenshot on the real device (see keyboardDiag.ts).
-          The chip toggles it (persisted); pointerdown is
-          preventDefaulted so tapping it never blurs the talk
-          input or focuses anything. The toggle chip sits at the
-          left edge under the clock and the weather button; the
-          readout window opens to the right of the chip (never
-          over it, so the chip stays tappable) and stays at the
-          very top of the screen so the open keyboard can never
-          cover the measured values in the screenshot. */}
-      {KEYBOARD_DIAG && (
-        <>
+          Placed from the top of the screen (just under the
+          header / safe area), independent of the toggle chip's
+          position, and stretched the full width inside the
+          left/right safe areas with a 0.5rem margin. It stays
+          in front (z-50) while open — it is the panel the user
+          just asked for — with its own close button on the
+          right, since at this height it can cover the chip
+          underneath (the chip itself stays behind the
+          right-side windows). */}
+      {KEYBOARD_DIAG && diagOn && (
+        <div
+          className="fixed z-50 rounded-lg text-white"
+          style={{
+            left: "calc(var(--twsa-safe-area-inset-left, 0px) + 0.5rem)",
+            right: "calc(var(--twsa-safe-area-inset-right, 0px) + 0.5rem)",
+            top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 0.75rem)",
+            background: "rgba(0,0,0,0.55)",
+            pointerEvents: "auto",
+          }}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            diagTapAtRef.current = Date.now();
+          }}
+        >
+          <pre
+            ref={diagPreRef}
+            aria-hidden
+            className="overflow-y-auto whitespace-pre-wrap break-all px-2 py-1.5 pr-9 font-mono text-[10px] leading-[1.45]"
+            style={{
+              maxHeight:
+                "calc(100lvh - var(--header-height, 0px) - var(--twsa-safe-area-inset-top, 0px) - 7rem)",
+            }}
+          />
           <button
             type="button"
             tabIndex={-1}
-            aria-pressed={diagOn}
-            aria-label={UI.diagToggleAria}
+            aria-label={UI.diagCloseAria}
             onPointerDown={(e) => {
               e.preventDefault();
               e.stopPropagation();
               toggleDiag();
             }}
-            className="absolute z-[60] flex h-[22px] min-h-0 w-10 items-center justify-center rounded-full border border-white/40 bg-black/35 text-[10px] font-light tracking-[0.08em] text-white backdrop-blur-md"
-            style={{
-              // left edge aligned with the clock / weather button
-              // (left-5 = 1.25rem), and low enough to clear the
-              // weather button shown while no weather is loaded:
-              // that button spans 8.625rem–10.625rem, so 11.5rem
-              // leaves a 14px gap; with weather loaded the weather
-              // line ends around 8.1rem, well clear of the chip
-              left: "1.25rem",
-              top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 11.5rem)",
-            }}
+            className="absolute right-1 top-1 flex h-7 w-7 min-h-0 items-center justify-center rounded-full border border-white/40 bg-black/55 text-white"
           >
-            {diagOn ? UI.diagChipOn : UI.diagChipOff}
+            <X size={14} strokeWidth={1.5} aria-hidden />
           </button>
-          {diagOn && (
-            <pre
-              ref={diagPreRef}
-              aria-hidden
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                diagTapAtRef.current = Date.now();
-              }}
-              className="fixed z-50 whitespace-pre-wrap break-all rounded-lg px-2 py-1.5 font-mono text-[10px] leading-[1.45] text-white"
-              style={{
-                // right of the toggle chip (1.25rem offset + 2.5rem
-                // chip + 0.5rem gap) and stretched to the right
-                // edge (0.5rem margin) so the readout uses the
-                // full available width instead of wrapping tall
-                left: "4.25rem",
-                right: "0.5rem",
-                top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 0.5rem)",
-                background: "rgba(0,0,0,0.55)",
-                pointerEvents: "auto",
-              }}
-            />
-          )}
-        </>
+        </div>
+      )}
+
+      {/* keyboard diagnostic toggle chip: on the left, under the
+          clock and the weather line/button (which end by
+          10.625rem, so 11.5rem keeps a clear gap), aligned with
+          their left edge. It sits behind the windows the
+          right-side buttons open (z-[5]: above the room, below
+          the right column z-10 and the light / approval windows
+          z-30), so an open window is never poked through by the
+          chip. Pointerdown is preventDefaulted so tapping it
+          never blurs the talk input or focuses anything; the
+          readout itself is the fixed panel at the top of the
+          screen (see above). */}
+      {KEYBOARD_DIAG && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-pressed={diagOn}
+          aria-label={UI.diagToggleAria}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            toggleDiag();
+          }}
+          className="fixed left-5 z-[5] flex h-[22px] min-h-0 w-10 items-center justify-center rounded-full border border-white/40 bg-black/55 text-[10px] font-light tracking-[0.08em] text-white"
+          style={{
+            top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 11.5rem)",
+          }}
+        >
+          {diagOn ? UI.diagChipOn : UI.diagChipOff}
+        </button>
       )}
 
       {/* Top-right column: the task-status card (案B) with the wave
-          BGM toggle under it and the chat-history toggle under that.
+          BGM, voice, chat-history and light toggles under it.
           The card is a semi-transparent glass card aligned to the
           right edge, starting level with the clock's date line; its
           width is capped so it can never reach the big clock on the
           left (the calc reserves the clock's ~12.5rem plus the right
           margin), and the buttons flow below whatever height the
-          card takes instead of sitting at a fixed offset. The column
-          stretches down to just above the chat button so the history
-          window can flex into the remaining height; the column
-          itself lets touches through to the room, only its children
-          receive them. */}
+          card takes instead of sitting at a fixed offset. The four
+          buttons stay contiguous under the card and the history
+          window opens below them (the light window is a
+          near-fullscreen overlay outside the column), so opening
+          a window never moves a button. The column stretches down
+          to just above the chat button so the history window can
+          flex into the remaining height; the column itself lets
+          touches through to the room, only its children receive
+          them. Each piece is a memoised leaf (see above), so a
+          status change re-renders only the piece that shows it. */}
       <div
         className="pointer-events-none absolute right-4 z-10 flex flex-col items-end gap-2"
         style={{
@@ -1512,191 +5091,54 @@ export function App() {
             "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 5.75rem)",
         }}
       >
-      {/* work running in the main chat / sub chats, right-aligned in
-          the card. Tap to ask the agent to re-check (throttled
-          server-side to once per 5 minutes); the footer shows when
-          the snapshot was taken. Hidden for non-owners, whose
-          getTaskStatus returns available=false. */}
-      {taskStatus.data?.available && (
-        <button
-          type="button"
-          onClick={() => requestTaskCheck.mutate()}
-          disabled={
-            taskStatus.data.state === "checking" || requestTaskCheck.isPending
-          }
-          aria-label={UI.taskCheckAria}
-          className="pointer-events-auto w-[min(41vw,15rem,calc(100vw-13.5rem))] shrink-0 rounded-2xl border border-white/40 bg-[#2c4f73]/30 px-3.5 py-2.5 text-right text-white shadow-[0_8px_28px_rgba(40,70,100,0.25)] backdrop-blur-md [text-shadow:0_1px_8px_rgba(40,70,100,0.6)] disabled:opacity-90"
-        >
-          <span className="flex items-center justify-end gap-1.5 text-[10px] font-light tracking-[0.14em] text-white/85">
-            {UI.taskTitle}
-            <RefreshCw
-              size={11}
-              strokeWidth={1.5}
-              aria-hidden
-              className={
-                taskStatus.data.state === "checking" ? "animate-spin" : ""
-              }
-            />
-          </span>
-          {taskStatus.data.lines.length > 0 ? (
-            taskStatus.data.lines.map((line, i) => (
-              <span
-                key={i}
-                className="mt-1 block break-words text-[11.5px] font-light leading-snug tracking-[0.03em]"
-              >
-                {line}
-              </span>
-            ))
-          ) : (
-            <span className="mt-1 block text-[11.5px] font-light leading-snug tracking-[0.03em]">
-              {taskStatus.data.state === "checking"
-                ? UI.taskChecking
-                : UI.taskNotChecked}
-            </span>
-          )}
-          <span className="mt-1.5 block text-[10px] font-light tracking-[0.06em] text-white/75">
-            {taskStatus.data.state === "checking"
-              ? UI.taskChecking
-              : taskStatus.data.note
-                ? taskStatus.data.note
-                : taskStatus.data.updatedAt
-                  ? UI.taskAsOf(
-                      formatTime(new Date(taskStatus.data.updatedAt)),
-                    )
-                  : UI.taskTapToCheck}
-          </span>
-        </button>
-      )}
-
-      {/* wave BGM toggle: small glass button under the task card,
-          right-aligned with it; tap to fade the waves in or out */}
-      <button
-        type="button"
-        onClick={toggleBgm}
-        aria-pressed={bgmOn}
-        aria-label={bgmOn ? UI.bgmStopAria : UI.bgmPlayAria}
-        className={`pointer-events-auto flex h-10 w-10 shrink-0 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
-          bgmOn
-            ? "border-white/70 bg-white/70 text-[#36536e]"
-            : "border-white/35 bg-white/20 text-white/85"
-        }`}
-      >
-        <Waves size={17} strokeWidth={1.5} aria-hidden />
-      </button>
-
-      {/* chat history toggle: under the wave BGM button */}
-      <button
-        type="button"
-        onClick={() => setHistoryOpen((open) => !open)}
-        aria-pressed={historyOpen}
-        aria-expanded={historyOpen}
-        aria-label={historyOpen ? UI.historyCloseAria : UI.historyOpenAria}
-        className={`pointer-events-auto flex h-10 w-10 shrink-0 items-center justify-center rounded-full border backdrop-blur-md transition-colors ${
-          historyOpen
-            ? "border-white/70 bg-white/70 text-[#36536e]"
-            : "border-white/35 bg-white/20 text-white/85"
-        }`}
-      >
-        <History size={17} strokeWidth={1.5} aria-hidden />
-      </button>
-
-      {/* chat history window: translucent glass over the room (the
-          room stays visible through it), scrollable, with a close
-          button. Fills the column height left below the buttons,
-          stopping above the chat button. */}
+      <TaskStatusCard />
+      <SideButtons
+        bgmOn={bgmOn}
+        voiceOn={voiceOn}
+        historyOpen={historyOpen}
+        lightOpen={lightOpen}
+        onToggleBgm={toggleBgm}
+        onToggleVoice={toggleVoice}
+        onToggleHistory={toggleHistoryWindow}
+        onToggleLightWindow={toggleLightWindow}
+      />
       {historyOpen && (
-        <section
-          role="dialog"
-          aria-label={UI.historyTitle}
-          className="chat-history-window pointer-events-auto flex min-h-0 w-[min(88vw,22rem)] flex-1 flex-col overflow-hidden rounded-3xl border border-white/40 bg-[#2c4f73]/30 text-white shadow-[0_8px_28px_rgba(40,70,100,0.25)] backdrop-blur-md"
-        >
-          <div className="flex shrink-0 items-center justify-between py-2 pl-4 pr-2">
-            <h2 className="text-[11px] font-light tracking-[0.14em] text-white/85 [text-shadow:0_1px_8px_rgba(40,70,100,0.6)]">
-              {UI.historyTitle}
-            </h2>
-            <button
-              type="button"
-              onClick={() => setHistoryOpen(false)}
-              aria-label={UI.historyWindowCloseAria}
-              className="flex h-8 w-8 items-center justify-center rounded-full text-white/85 transition-colors hover:bg-white/20"
-            >
-              <X size={16} strokeWidth={1.5} aria-hidden />
-            </button>
-          </div>
-          <div
-            ref={historyScrollRef}
-            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pb-3.5"
-          >
-            {chatHistory.isPending ? (
-              <p className="pt-6 text-center text-[12px] font-light tracking-[0.06em] text-white/85">
-                {UI.historyLoading}
-              </p>
-            ) : chatHistory.isError ? (
-              <div className="pt-6 text-center">
-                <p className="text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/85">
-                  {UI.historyLoadFailed}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void chatHistory.refetch()}
-                  className="mt-3 rounded-full border border-white/50 bg-white/20 px-4 py-1.5 text-[12px] font-light tracking-[0.06em] text-white"
-                >
-                  {UI.historyRetry}
-                </button>
-              </div>
-            ) : !chatHistory.data?.available ? (
-              <p className="pt-6 text-center text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/85">
-                {UI.historyOwnerOnly}
-              </p>
-            ) : chatHistory.data.messages.length === 0 && !talkPending ? (
-              <p className="pt-6 text-center text-[12px] font-light leading-relaxed tracking-[0.06em] text-white/85">
-                {UI.historyEmpty}
-                <br />
-                {UI.historyEmptyHint}
-              </p>
-            ) : (
-              <div className="flex flex-col gap-2.5">
-                {chatHistory.data.messages.map((m) => {
-                  const at = new Date(m.createdAt);
-                  const sameDay =
-                    at.toDateString() === new Date().toDateString();
-                  const timeLabel = sameDay
-                    ? formatTime(at)
-                    : `${formatMonthDay(at)} ${formatTime(at)}`;
-                  const mine = m.role === "user";
-                  return (
-                    <div
-                      key={m.id}
-                      className={`max-w-[85%] ${mine ? "self-end" : "self-start"}`}
-                    >
-                      <p
-                        className={`mb-0.5 text-[10px] font-light tracking-[0.06em] text-white/75 [text-shadow:0_1px_8px_rgba(40,70,100,0.6)] ${mine ? "text-right" : ""}`}
-                      >
-                        {mine ? USER_NAME : CHARACTER_NAME}{UI.nameTimeSeparator}{timeLabel}
-                      </p>
-                      <p
-                        className={`whitespace-pre-wrap break-words rounded-2xl px-3 py-2 text-[13px] font-light leading-relaxed tracking-[0.03em] ${
-                          mine
-                            ? "rounded-br-md bg-white/80 text-[#36536e]"
-                            : "rounded-bl-md border border-white/25 bg-[#2c4f73]/45 text-white"
-                        }`}
-                      >
-                        {m.text}
-                      </p>
-                    </div>
-                  );
-                })}
-                {talkPending && (
-                  <p className="self-start rounded-2xl rounded-bl-md border border-white/25 bg-[#2c4f73]/45 px-3 py-2 text-[13px] font-light tracking-[0.2em] text-white/85">
-                    …
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-        </section>
+        <ChatHistoryWindow
+          talkPending={talkPending}
+          onClose={closeHistoryWindow}
+        />
       )}
       </div>
+
+      {/* light-job polling leaf: renders nothing, keeps job
+          polls out of App's render path entirely */}
+      <LightJobWatcher
+        onApproval={onLightApproval}
+        onApprovalDone={onLightApprovalDone}
+        onFinished={onLightJobFinished}
+        onPendingChange={onLightJobPendingChange}
+        onTimings={onLightJobTimings}
+      />
+
+      {/* talk-reply event observer leaf: renders nothing, keeps
+          talkReply refetches out of App's render path */}
+      <TalkReplyWatcher
+        requestId={talkReplyWatchId}
+        onData={notifyTalkReply}
+      />
+
+      {lightOpen && (
+        <LightWindow
+          roomLights={roomLights}
+          allLightsOn={allLightsOn}
+          anyLightOn={anyLightOn}
+          lightNote={lightNote}
+          onLightNote={setLightNote}
+          onToggleLight={toggleLight}
+          onToggleAll={toggleAllLights}
+          onClose={closeLightWindow}
+        />
+      )}
 
       {/* round chat button at the bottom right (the resting state,
           below wide width only — at PC width the bar below is
@@ -1714,7 +5156,7 @@ export function App() {
             "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 0.75rem)",
         }}
       >
-        <span className="flex h-14 w-14 items-center justify-center rounded-full border border-white/60 bg-white/80 text-[#3f7ea6] shadow-[0_10px_30px_rgba(60,100,140,0.35)] backdrop-blur-md">
+        <span className="flex h-14 w-14 items-center justify-center rounded-full border border-white/60 bg-white/90 text-[#3f7ea6] shadow-[0_10px_30px_rgba(60,100,140,0.35)]">
           <MessageCircle
             size={27}
             strokeWidth={1.8}
@@ -1790,7 +5232,7 @@ export function App() {
               tabIndex={-1}
               data-talk-button
               aria-label={UI.talkCloseAria}
-              className={`pointer-events-auto h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/50 bg-[var(--surface)] text-[var(--text)] shadow-[0_10px_36px_rgba(60,100,140,0.35)] backdrop-blur-md ${
+              className={`pointer-events-auto h-11 w-11 shrink-0 items-center justify-center rounded-full border border-white/50 bg-[var(--surface)] text-[var(--text)] shadow-[0_10px_36px_rgba(60,100,140,0.35)] ${
                 // no close button at wide width: the bar stays open
                 pillVisible && !isWide ? "flex" : "hidden"
               }`}
@@ -1802,7 +5244,7 @@ export function App() {
               aria-label={UI.talkFormAria(CHARACTER_NAME)}
               className={
                 barVisible
-                  ? "pointer-events-none flex min-w-0 flex-1 items-center gap-2 rounded-full border border-white/50 bg-[var(--surface)] p-1.5 shadow-[0_10px_36px_rgba(60,100,140,0.35)] backdrop-blur-md transition-colors focus-within:border-white/85"
+                  ? "pointer-events-none flex min-w-0 flex-1 items-center gap-2 rounded-full border border-white/50 bg-[var(--surface)] p-1.5 shadow-[0_10px_36px_rgba(60,100,140,0.35)] transition-colors focus-within:border-white/85"
                   : "pointer-events-none flex h-[4.75rem] w-14 shrink-0 items-center"
               }
             >
@@ -1856,6 +5298,38 @@ export function App() {
           </div>
         </div>
       </div>
+
+      {/* parked reply voice: the bubble is on "…" until a tap
+          unlocks playback, so say so instead of stopping
+          silently on the dots (the text itself still appears
+          only when the voice starts, or after the parked
+          reveal deadline) */}
+      {parkedVoiceHint && (
+        <div
+          aria-live="polite"
+          className="frosted-window pointer-events-none absolute left-1/2 z-20 -translate-x-1/2 whitespace-nowrap rounded-full border border-white/40 px-3 py-1 text-[11px] font-light tracking-[0.08em] text-white"
+          style={{
+            bottom:
+              "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 5.75rem)",
+            background: "rgba(38, 64, 92, 0.55)",
+          }}
+        >
+          {UI.parkedVoiceHint}
+        </div>
+      )}
+
+      {lightChoice !== null && (
+        <LightChoiceWindow
+          targetOn={lightChoice.targetOn}
+          choosing={lightChoosing}
+          error={lightChoiceError}
+          onChoose={chooseLightChoice}
+        />
+      )}
+
+      {approvalWindow !== null && (
+        <ApprovalWindow onDismiss={dismissApprovalWindow} />
+      )}
     </div>
   );
 }

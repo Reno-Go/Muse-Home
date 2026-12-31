@@ -118,6 +118,23 @@ body {
   }
 }
 
+/* ---- frosted-glass windows (history / lights / approval) ----
+   Dark blue-grey translucent glass over the room: the backdrop
+   blur is what makes it read as frosted glass rather than a flat
+   tint, so the gradient stays light enough for the blurred room
+   to show through. The blur is confined to the window element
+   itself (never a full-screen scrim) and its amount is never
+   animated, so opening a window does not set the whole screen
+   recompositing; translateZ(0) keeps the window on its own
+   compositing layer. The soft text shadow carries white-text
+   readability over the brighter parts of the room. */
+.frosted-window {
+  -webkit-backdrop-filter: blur(12px) saturate(1.35);
+  backdrop-filter: blur(12px) saturate(1.35);
+  transform: translateZ(0);
+  text-shadow: 0 1px 8px rgba(20, 45, 70, 0.45);
+}
+
 /* ---- fixed screen: the keyboard overlays the room, never pushes it ----
    The page itself cannot scroll, so focusing the talk input cannot
    shove the whole screen up; the input lifts above the keyboard via

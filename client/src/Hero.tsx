@@ -1,11 +1,13 @@
 import {
   forwardRef,
+  memo,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
+  type RefObject,
 } from "react";
 import {
   Cloud,
@@ -17,7 +19,7 @@ import {
   Sun,
   type LucideIcon,
 } from "lucide-react";
-import { RoomScene } from "./room3d";
+import { RoomScene, type RoomLightCircuit, type RoomLights } from "./room3d";
 import {
   pickDanceLine,
   pickLine,
@@ -52,6 +54,13 @@ export interface HeroHandle {
   poke: () => void;
   /** room camera liftCurrent, for the keyboard diagnostic readout */
   getCameraLift: () => number;
+  /**
+   * Hold WebGL quality-tier changes while a window is open or a
+   * light job runs: stepping the tier reallocates the drawing
+   * buffer, a whole-room flicker that reads as a page reload.
+   * Imperative (like setLights) so it never re-renders Hero.
+   */
+  setQualityHold: (held: boolean) => void;
 }
 
 // Button label per failure state (each already says "retry": the
@@ -102,10 +111,171 @@ interface HeroProps {
   // frozen keyboard-free height, same as the App root, so the room
   // canvas and the root never disagree about the screen foot
   fullHeight: number | null;
+  // the room's four light circuits (bed / sofa / floor / main),
+  // switched from the light window and by bidirectional HomeKit sync
+  lights: RoomLights;
+  // tapping a lamp in the room (the sphere lamp = sofa circuit,
+  // the floor lamp in front of it = floor circuit) toggles that
+  // circuit through the same path as the light window (incl. real link)
+  onToggleLight: (circuit: RoomLightCircuit) => void;
 }
 
-export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
-  { now, weather, weatherState, onReloadWeather, speech, onSpeak, onActivitySpeak, onInteract, hintVisible, hintRaised, anchorScreenY, floorScreenY, fullHeight },
+
+// Partial-update leaves inside the room overlay: the clock /
+// weather, the speech bubble, and the hint each re-render only
+// when their own props change, so e.g. a new speech line (every
+// few seconds of idle chatter) updates the bubble's text alone
+// and never touches the clock, the hint, or the canvas section.
+const ClockWeather = memo(function ClockWeather({
+  now,
+  weather,
+  weatherState,
+  onReloadWeather,
+}: {
+  now: Date;
+  weather: HeroWeather | null;
+  weatherState: WeatherState;
+  onReloadWeather: () => void;
+}) {
+  const WeatherIcon = weather ? WEATHER_ICON[weather.kind] : CloudSun;
+  const dateLabel = `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
+  const timeLabel = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  return (
+    <>
+      <div
+        className="absolute left-5 flex flex-col items-start text-white [text-shadow:0_1px_10px_rgba(40,70,100,0.6)]"
+        style={{
+          top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 1.3125rem)",
+        }}
+      >
+        <span className="text-[11px] font-light tracking-[0.22em]">{dateLabel}</span>
+        <span className="mt-1 text-[64px] font-extralight leading-none tracking-[0.04em] tabular-nums">{timeLabel}</span>
+        {weather && (
+          <span className="mt-2 flex items-center gap-1.5 text-xs font-light tracking-[0.12em]">
+            <WeatherIcon size={14} strokeWidth={1.5} aria-hidden />
+            {UI.weather[weather.kind]} {weather.temp}°
+            {weather.max !== null && weather.min !== null && (
+              <span className="text-white/75">
+                {weather.max}° / {weather.min}°
+              </span>
+            )}
+          </span>
+        )}
+      </div>
+
+      {!weather && (
+        <button
+          type="button"
+          data-chrome-interactive
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={onReloadWeather}
+          disabled={weatherState === "loading"}
+          aria-busy={weatherState === "loading"}
+          className="pointer-events-auto absolute left-5 flex h-8 max-w-[calc(100%-2.5rem)] items-center gap-1.5 whitespace-nowrap rounded-full bg-white/25 px-3.5 text-xs font-light tracking-[0.12em] text-white disabled:opacity-70"
+          style={{
+            // under the clock (date + big time end ~8.2rem down), so
+            // it never collides with the top-right task card / BGM;
+            // fixed 2rem height, so its bottom edge is at 10.625rem
+            // and the diagnostic chip below (11.5rem) keeps a clear gap
+            top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 8.625rem)",
+          }}
+          aria-label={
+            weatherState === "idle" || weatherState === "loading"
+              ? UI.weatherShowAria
+              : `${WEATHER_FAILURE_LABEL[weatherState]} — ${UI.weatherRetryAria}`
+          }
+        >
+          <CloudSun size={15} strokeWidth={1.5} aria-hidden className="shrink-0" />
+          <span className="truncate">
+            {weatherState === "loading"
+              ? UI.weatherLoading
+              : weatherState === "idle"
+                ? UI.weatherHere
+                : WEATHER_FAILURE_LABEL[weatherState]}
+          </span>
+        </button>
+      )}
+    </>
+  );
+});
+
+// The bubble element is never remounted for a new line (no key):
+// the text updates in place, so the character-following position
+// the scene writes directly into its style is kept instead of
+// snapping back to the centre and jumping to the character on
+// the next frame — a visible screen switch on every line. The
+// pop animation plays only when the bubble first appears.
+const SpeechBubble = memo(function SpeechBubble({
+  text,
+  bubbleRef,
+}: {
+  text: string | null;
+  bubbleRef: RefObject<HTMLDivElement | null>;
+}) {
+  if (!text) return null;
+  return (
+        <div
+          ref={bubbleRef}
+          style={{ left: "50%", top: "52%" }}
+          className="hero-speech pointer-events-none absolute w-max min-w-16 max-w-[80%] -translate-x-1/2 -translate-y-full rounded-[20px] bg-white/85 px-4 py-2.5 text-center text-sm font-normal leading-relaxed text-[#43566a] shadow-[0_8px_28px_rgba(70,105,140,0.3)]"
+          role="status"
+        >
+          {text}
+          <span className="absolute -bottom-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rotate-45 bg-white/85" aria-hidden />
+        </div>
+  );
+});
+
+const HintStrip = memo(function HintStrip({
+  visible,
+  raised,
+}: {
+  visible: boolean;
+  raised: boolean;
+}) {
+  if (!visible) return null;
+  return (
+        <div
+          className={`absolute left-3 rounded-2xl bg-white/20 px-2 py-1.5 text-center text-[clamp(8.5px,2.7vw,11px)] font-light leading-[1.55] tracking-[0.02em] text-white ${
+            raised ? "right-4" : "right-20 translate-y-1/2"
+          }`}
+          style={{
+            // Along the foot of the room, clear of the round chat
+            // button at the bottom right (right-20 reserves its
+            // 56px circle plus a small gap). Vertically the hint is
+            // centred on the centre of the whole chat button block
+            // (circle + label): the block sits 0.75rem above the
+            // safe bottom and is 76px tall (56px circle + 4px gap +
+            // 16px label), so its centre is safe + 12px + 38px =
+            // safe + 50px; bottom points there and translate-y-1/2
+            // drops the hint by half its own height onto it. At wide width
+            // there is no chat button, so the hint instead sits
+            // above the always-open talk bar. The hint is two fixed
+            // lines (i18n hintLines) sized with the viewport so
+            // each line fits without wrapping to a third line on a
+            // phone; at wide width they join back into one line.
+            bottom: raised
+              ? "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 5.5rem)"
+              : "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 50px)",
+          }}
+        >
+          {UI.hintLines.map((line, i) => (
+            <span key={line} className={raised ? "inline" : "block"}>
+              {raised && i > 0 ? UI.hintSeparator : null}
+              {line}
+            </span>
+          ))}
+        </div>
+  );
+});
+
+// Memoised: status updates elsewhere on the page (task card,
+// lights polling, talk state) must not re-render — let alone
+// remount — the 3D room. App passes stable callbacks and only
+// changes these props when the room itself should change.
+export const Hero = memo(
+  forwardRef<HeroHandle, HeroProps>(function Hero(
+  { now, weather, weatherState, onReloadWeather, speech, onSpeak, onActivitySpeak, onInteract, hintVisible, hintRaised, anchorScreenY, floorScreenY, fullHeight, lights, onToggleLight },
   ref,
 ) {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -117,8 +287,6 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
   onActivitySpeakRef.current = onActivitySpeak;
   const [webglFailed, setWebglFailed] = useState(false);
   const [modelMissing, setModelMissing] = useState(false);
-
-  const WeatherIcon = weather ? WEATHER_ICON[weather.kind] : CloudSun;
 
   useEffect(() => {
     if (!mountRef.current) return;
@@ -156,6 +324,14 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
     roomRef.current?.setWeather(weather?.kind ?? null);
   }, [weather]);
 
+  // Lighting reaches the 3D room only through this imperative
+  // call — never through a re-render of the canvas section —
+  // and the scene eases lamp intensity toward the new state
+  // over a few hundred ms instead of switching in one frame.
+  useEffect(() => {
+    roomRef.current?.setLights(lights);
+  }, [lights]);
+
   // light follows the real clock (App ticks `now` every 20s)
   useEffect(() => {
     roomRef.current?.applyTime(now);
@@ -183,6 +359,9 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
     },
     getCameraLift() {
       return roomRef.current?.getLiftCurrent() ?? 0;
+    },
+    setQualityHold(held: boolean) {
+      roomRef.current?.setQualityHold(held);
     },
   }));
 
@@ -288,8 +467,12 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
     g.lastCharTapAt = result.kind === "character" && !isDoubleChar ? nowMs : 0;
 
     if (result.kind === "lamp") {
-      const on = room.toggleLamp();
-      onSpeak(on ? INTERACTION_LINES.lampOn : INTERACTION_LINES.lampOff);
+      // a tapped lamp's circuit (sphere = sofa, floor lamp = floor);
+      // App flips it (and the linked real lights, when real link is
+      // on) and the new state flows back in through the lights prop
+      const circuit = result.circuit ?? "sofa";
+      onSpeak(!lights[circuit] ? INTERACTION_LINES.lampOn : INTERACTION_LINES.lampOff);
+      onToggleLight(circuit);
       return;
     }
     if (result.kind === "plant") {
@@ -317,9 +500,6 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
       room.poke();
     }
   };
-
-  const dateLabel = `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
-  const timeLabel = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
 
   return (
     <section
@@ -401,112 +581,20 @@ export const Hero = forwardRef<HeroHandle, HeroProps>(function Hero(
 
       {/* minimal chrome over the room */}
       <div className="pointer-events-none absolute inset-0">
-      {/* date / time / weather in the original large-clock design:
-          small date line, big thin time below it, weather under the
-          time — near the top of the room, below the host's overlaying
-          navigation buttons */}
-      <div
-        className="absolute left-5 flex flex-col items-start text-white [text-shadow:0_1px_10px_rgba(40,70,100,0.6)]"
-        style={{
-          top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 1.3125rem)",
-        }}
-      >
-        <span className="text-[11px] font-light tracking-[0.22em]">{dateLabel}</span>
-        <span className="mt-1 text-[64px] font-extralight leading-none tracking-[0.04em] tabular-nums">{timeLabel}</span>
-        {weather && (
-          <span className="mt-2 flex items-center gap-1.5 text-xs font-light tracking-[0.12em]">
-            <WeatherIcon size={14} strokeWidth={1.5} aria-hidden />
-            {UI.weather[weather.kind]} {weather.temp}°
-            {weather.max !== null && weather.min !== null && (
-              <span className="text-white/75">
-                {weather.max}° / {weather.min}°
-              </span>
-            )}
-          </span>
-        )}
-      </div>
-
-      {!weather && (
-        <button
-          type="button"
-          data-chrome-interactive
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={onReloadWeather}
-          disabled={weatherState === "loading"}
-          aria-busy={weatherState === "loading"}
-          className="pointer-events-auto absolute left-5 flex h-8 max-w-[calc(100%-2.5rem)] items-center gap-1.5 whitespace-nowrap rounded-full bg-white/25 px-3.5 text-xs font-light tracking-[0.12em] text-white disabled:opacity-70"
-          style={{
-            // under the clock (date + big time end ~8.2rem down), so
-            // it never collides with the top-right task card / BGM;
-            // fixed 2rem height, so its bottom edge is at 10.625rem
-            // and the diagnostic chip below (11.5rem) keeps a clear gap
-            top: "calc(var(--header-height, 0px) + var(--twsa-safe-area-inset-top, 0px) + 8.625rem)",
-          }}
-          aria-label={
-            weatherState === "idle" || weatherState === "loading"
-              ? UI.weatherShowAria
-              : `${WEATHER_FAILURE_LABEL[weatherState]} — ${UI.weatherRetryAria}`
-          }
-        >
-          <CloudSun size={15} strokeWidth={1.5} aria-hidden className="shrink-0" />
-          <span className="truncate">
-            {weatherState === "loading"
-              ? UI.weatherLoading
-              : weatherState === "idle"
-                ? UI.weatherHere
-                : WEATHER_FAILURE_LABEL[weatherState]}
-          </span>
-        </button>
-      )}
-
-      {/* speech bubble */}
-      {speech && (
-        <div
-          key={speech.key}
-          ref={bubbleRef}
-          style={{ left: "50%", top: "52%" }}
-          className="hero-speech pointer-events-none absolute w-max min-w-16 max-w-[80%] -translate-x-1/2 -translate-y-full rounded-[20px] bg-white/85 px-4 py-2.5 text-center text-sm font-normal leading-relaxed text-[#43566a] shadow-[0_8px_28px_rgba(70,105,140,0.3)]"
-          role="status"
-        >
-          {speech.text}
-          <span className="absolute -bottom-1.5 left-1/2 h-3 w-3 -translate-x-1/2 rotate-45 bg-white/85" aria-hidden />
-        </div>
-      )}
-
-      {hintVisible && (
-        <div
-          className={`absolute left-3 rounded-2xl bg-white/20 px-2 py-1.5 text-center text-[clamp(8.5px,2.7vw,11px)] font-light leading-[1.55] tracking-[0.02em] text-white ${
-            hintRaised ? "right-4" : "right-20 translate-y-1/2"
-          }`}
-          style={{
-            // Along the foot of the room, clear of the round chat
-            // button at the bottom right (right-20 reserves its
-            // 56px circle plus a small gap). Vertically the hint is
-            // centred on the centre of the whole chat button block
-            // (circle + label): the block sits 0.75rem above the
-            // safe bottom and is 76px tall (56px circle + 4px gap +
-            // 16px label), so its centre is safe + 12px + 38px =
-            // safe + 50px; bottom points there and translate-y-1/2
-            // drops the hint by half its own height onto it. At wide width
-            // there is no chat button, so the hint instead sits
-            // above the always-open talk bar. The hint is two fixed
-            // lines (i18n hintLines) sized with the viewport so
-            // each line fits without wrapping to a third line on a
-            // phone; at wide width they join back into one line.
-            bottom: hintRaised
-              ? "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 5.5rem)"
-              : "calc(max(var(--bottom-padding, 0px), var(--twsa-safe-area-inset-bottom, 0px)) + 50px)",
-          }}
-        >
-          {UI.hintLines.map((line, i) => (
-            <span key={line} className={hintRaised ? "inline" : "block"}>
-              {hintRaised && i > 0 ? UI.hintSeparator : null}
-              {line}
-            </span>
-          ))}
-        </div>
-      )}
+        {/* date / time / weather in the original large-clock
+            design: small date line, big thin time below it,
+            weather under the time — near the top of the room,
+            below the host's overlaying navigation buttons */}
+        <ClockWeather
+          now={now}
+          weather={weather}
+          weatherState={weatherState}
+          onReloadWeather={onReloadWeather}
+        />
+        <SpeechBubble text={speech?.text ?? null} bubbleRef={bubbleRef} />
+        <HintStrip visible={hintVisible} raised={hintRaised} />
       </div>
     </section>
   );
-});
+  }),
+);

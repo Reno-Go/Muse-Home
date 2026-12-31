@@ -43,3 +43,37 @@ icon.webp
 # Internal builder instructions and markers — not part of the published source
 AGENTS.md
 .xmds-icon
+
+# Optional VM-side TTS assets: models, reference voices, and
+# generated audio stay on the user's VM, never in git (see the
+# "Voice (optional VM-side TTS)" section of README.md). The
+# generic daemon / wrapper template / hook scripts / installer
+# under vm/ ARE tracked; only their runtime outputs are not.
+# Generated reply chunks are runtime blob data, deleted on the
+# next talk.
+tts/
+voice/
+vm/runtime/
+vm/cache/
+__pycache__/
+# Unix socket the VM-side voice daemon listens on (runtime
+# file, recreated by the daemon; see README "Voice")
+*.sock
+*.onnx
+*.pth
+*.pt
+*.gguf
+reference-voice.*
+*.voice.*
+*.wav
+# Insurance-queue token and its hash file (install.sh creates
+# them under ~/workspace/scripts/private/, outside the repo;
+# these patterns keep a stray copy out of git anywhere)
+*home-voice-worker-token*
+*.token.txt
+
+# Generated privileged contract descriptors (build output)
+server/.generated/
+
+# Runtime blob data (generated voice audio etc.) — never publish
+blobs/

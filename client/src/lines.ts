@@ -368,9 +368,19 @@ const INTERACTION_LINES_BY_LANG = {
 };
 export const INTERACTION_LINES = INTERACTION_LINES_BY_LANG[LANG];
 
-// Shown in the speech bubble when an AI talk reply fails to generate.
+// Shown in the speech bubble when a talk reply fails to arrive
+// (the agent could not start, or never reported back in time).
 const TALK_FAILURE_LINE_BY_LANG = {
   ja: "ごめんね、今うまく考えられなかった…もう一度話しかけてみて",
   en: "Sorry, I couldn't think of a reply just now… try talking to me again",
 };
 export const TALK_FAILURE_LINE = TALK_FAILURE_LINE_BY_LANG[LANG];
+
+// Shown in the speech bubble when the voice toggle is switched
+// on. Fixed lines are bubble-only (never the device voice), so
+// the wording does not claim the line itself is audible.
+const VOICE_ON_LINE_BY_LANG = {
+  ja: "声オンにしたよ。これからは声でもお話しするね",
+  en: "Voice is on — I'll talk out loud from now on",
+};
+export const VOICE_ON_LINE = VOICE_ON_LINE_BY_LANG[LANG];
