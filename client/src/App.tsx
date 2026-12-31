@@ -73,8 +73,10 @@ import {
 } from "./keyboardDiag";
 import {
   diagNoteAlive,
+  diagNoteDiagTextUpdate,
   diagNoteEvent,
   diagNoteFetch,
+  diagNoteInvalidate,
   diagNoteLightApproval,
   diagNoteLightFinish,
   diagNoteLightJobStart,
@@ -1417,7 +1419,17 @@ function seedLightJobPending(
   diagNoteLightJobStart(pending.requestId, pending.startedAt);
   queryClient.setQueryData<LightJobData>(LIGHT_JOB_KEY, (old) =>
     old
-      ? { ...old, pending }
+      ? // same job already seeded/seen: keep the reference, so
+        // the watcher and light window do not re-render for a
+        // seed that changes nothing they show
+        old.pending?.requestId === pending.requestId &&
+        old.pending.kind === pending.kind &&
+        old.pending.circuit === pending.circuit &&
+        old.pending.auto === pending.auto &&
+        old.pending.awaitingApproval === pending.awaitingApproval &&
+        old.pending.awaitingApprovalAt === pending.awaitingApprovalAt
+        ? old
+        : { ...old, pending }
       : {
           available: true,
           serverNow: new Date().toISOString(),
@@ -1433,7 +1445,16 @@ function seedLightRoom(
   circuitsOn: RoomLights,
 ) {
   queryClient.setQueryData<LightRoomData>(LIGHT_ROOM_KEY, (old) =>
-    old ? { ...old, ...circuitsOn } : { available: true, ...circuitsOn },
+    old
+      ? // no circuit actually changed: keep the reference so
+        // App / Hero do not re-render for a no-change seed
+        old.bed === circuitsOn.bed &&
+        old.sofa === circuitsOn.sofa &&
+        old.floor === circuitsOn.floor &&
+        old.main === circuitsOn.main
+        ? old
+        : { ...old, ...circuitsOn }
+      : { available: true, ...circuitsOn },
   );
 }
 
@@ -1470,8 +1491,16 @@ const LightJobWatcher = memo(function LightJobWatcher({
   });
   const prevPendingRef = useRef<number | null>(null);
   const data = job.data;
+  // reload-diagnostic: journal each changed job snapshot the
+  // watcher actually sees (identity check — the stable select
+  // already drops no-change polls), codes + times only
+  const seenJobDataRef = useRef<LightJobData | null>(null);
   useEffect(() => {
     if (!data) return;
+    if (seenJobDataRef.current !== data) {
+      seenJobDataRef.current = data;
+      diagNoteEvent("job-update");
+    }
     onTimings(
       data.pending
         ? {
@@ -1607,8 +1636,18 @@ const TalkReplyWatcher = memo(function TalkReplyWatcher({
     notifyOnChangeProps: ["data"],
   });
   const data = query.data;
+  // reload-diagnostic: journal each changed talkReply
+  // snapshot (a server invalidation lands as fetch-talk then
+  // this), identity-deduped, no request id recorded
+  const seenTalkDataRef = useRef<TalkReplyData | null>(null);
   useEffect(() => {
-    if (requestId !== null && data) onData(requestId, data);
+    if (requestId !== null && data) {
+      if (seenTalkDataRef.current !== data) {
+        seenTalkDataRef.current = data;
+        diagNoteEvent("talk-update");
+      }
+      onData(requestId, data);
+    }
   }, [requestId, data, onData]);
   return null;
 });
@@ -1646,9 +1685,11 @@ const TaskStatusCard = memo(function TaskStatusCard() {
     meta: { skipAutoInvalidate: true },
     mutationFn: () => api.requestTaskStatus({ lang: LANG }),
     onSuccess: () => {
+      diagNoteInvalidate("task");
       void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
     },
     onError: () => {
+      diagNoteInvalidate("task");
       void queryClient.invalidateQueries({ queryKey: ["taskStatus"] });
     },
   });
@@ -2523,6 +2564,7 @@ const LightWindow = memo(function LightWindow({
   // added/removed); toggles and job starts seed their queries
   // from the mutation result instead of refetching anything.
   const invalidateConfig = useCallback(() => {
+    diagNoteInvalidate("config");
     void queryClient.invalidateQueries({ queryKey: LIGHT_CONFIG_KEY });
   }, [queryClient]);
   const configQuery = useQuery({
@@ -2555,7 +2597,7 @@ const LightWindow = memo(function LightWindow({
     mutationFn: (enabled: boolean) => api.setRealLink({ enabled }),
     onSuccess: (_result, enabled) => {
       queryClient.setQueryData<LightConfigData>(LIGHT_CONFIG_KEY, (old) =>
-        old ? { ...old, realLink: enabled } : old,
+        old && old.realLink !== enabled ? { ...old, realLink: enabled } : old,
       );
     },
     onError: () => onLightNote(UI.lightStartFailed),
@@ -2568,7 +2610,9 @@ const LightWindow = memo(function LightWindow({
     mutationFn: (minutes: number) => api.setSyncInterval({ minutes }),
     onSuccess: (_result, minutes) => {
       queryClient.setQueryData<LightConfigData>(LIGHT_CONFIG_KEY, (old) =>
-        old ? { ...old, syncIntervalMin: minutes } : old,
+        old && old.syncIntervalMin !== minutes
+          ? { ...old, syncIntervalMin: minutes }
+          : old,
       );
     },
     onError: () => onLightNote(UI.lightStartFailed),
@@ -2626,7 +2670,8 @@ const LightWindow = memo(function LightWindow({
         });
       } else if (result.status === "busy") {
         // another job is running; read just the job state
-        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        diagNoteInvalidate("job");
+      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
       }
       lightJobNote(result.status);
     },
@@ -2656,7 +2701,8 @@ const LightWindow = memo(function LightWindow({
           approvalToClearMs: null,
         });
       } else if (result.status === "busy") {
-        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        diagNoteInvalidate("job");
+      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
       }
       lightJobNote(result.status);
     },
@@ -3586,7 +3632,8 @@ export function App() {
           approvalToClearMs: null,
         });
       } else if (result.realStatus === "busy") {
-        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        diagNoteInvalidate("job");
+      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
         setLightNote(UI.lightBusy);
       } else if (result.realStatus === "failed")
         setLightNote(UI.lightStartFailed);
@@ -3636,7 +3683,8 @@ export function App() {
           approvalToClearMs: null,
         });
       } else if (result.realStatus === "busy") {
-        void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
+        diagNoteInvalidate("job");
+      void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
         setLightNote(UI.lightBusy);
       } else if (result.realStatus === "failed")
         setLightNote(UI.lightStartFailed);
@@ -3685,8 +3733,18 @@ export function App() {
     );
     if (outcome.room) {
       lastLocalLightAtRef.current = Date.now();
-      setRoomLights(outcome.room);
-      seedLightRoom(queryClient, outcome.room);
+      const room = outcome.room;
+      // same circuits as already shown: keep the reference so
+      // App / Hero do not re-render for a no-change outcome
+      setRoomLights((prev) =>
+        prev.bed === room.bed &&
+        prev.sofa === room.sofa &&
+        prev.floor === room.floor &&
+        prev.main === room.main
+          ? prev
+          : room,
+      );
+      seedLightRoom(queryClient, room);
     }
     if (
       outcome.realStatus === "pending" &&
@@ -3705,6 +3763,7 @@ export function App() {
         approvalToClearMs: null,
       });
     } else if (outcome.realStatus === "busy") {
+      diagNoteInvalidate("job");
       void queryClient.invalidateQueries({ queryKey: LIGHT_JOB_KEY });
       setLightNote(UI.lightBusy);
     } else if (outcome.realStatus === "failed")
@@ -4082,6 +4141,9 @@ export function App() {
       if (el && text !== lastText) {
         lastText = text;
         el.textContent = text;
+        // count the readout's own writes in the mutable sink
+        // (shown as diagText= beside the render counts)
+        diagNoteDiagTextUpdate();
       }
     };
     tick();

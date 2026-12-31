@@ -49,14 +49,26 @@
 //   step reallocates the drawing buffer (whole-room flicker),
 //   and a lost context blanks the canvas; both are stamped so
 //   they can be matched against the operation times.
-// - event journal: the last 24 events before/after this boot
+// - event journal: the last 32 events before/after this boot
 //   (fixed event codes + clock times only, kept in
 //   sessionStorage as a ring buffer), so after a same-session
 //   reboot the sequence that led into it — light finish,
 //   visibility change, blur, resize, error, window open/close,
 //   chat send, reply shown, voice start/blocked/end, then
 //   boot — can be read in order with each event's offset from
-//   this boot. The reboot itself is a host-side event; this
+//   this boot. Client invalidations (inv-config / inv-job /
+//   inv-task), actual refetches (fetch-config / fetch-room /
+//   fetch-job / fetch-history / fetch-task / fetch-talk) and
+//   watcher sightings of a changed snapshot (talk-update /
+//   job-update) are journalled too: a server-side invalidation
+//   is not directly visible on the client, but it lands here
+//   as the refetch it caused plus the changed snapshot the
+//   watcher then saw, in that order. The measurement window's
+//   own text updates are counted (not journalled — at a 100ms
+//   cadence they would flood the ring) and shown beside the
+//   render counts, so the readout's own footprint is visible
+//   without the counting causing a render. The reboot itself
+//   is a host-side event; this
 //   journal does not suppress it and is not a root-cause fix
 //   for any one trigger (a reboot can also happen away from a
 //   light finish) — it only makes the moments before it
@@ -135,7 +147,18 @@ export type ReloadDiagEventCode =
   | "light-op"
   | "light-job"
   | "light-approval"
-  | "light-finish";
+  | "light-finish"
+  | "fetch-config"
+  | "fetch-room"
+  | "fetch-job"
+  | "fetch-history"
+  | "fetch-task"
+  | "fetch-talk"
+  | "inv-config"
+  | "inv-job"
+  | "inv-task"
+  | "talk-update"
+  | "job-update";
 
 const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "boot",
@@ -173,6 +196,17 @@ const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "light-job",
   "light-approval",
   "light-finish",
+  "fetch-config",
+  "fetch-room",
+  "fetch-job",
+  "fetch-history",
+  "fetch-task",
+  "fetch-talk",
+  "inv-config",
+  "inv-job",
+  "inv-task",
+  "talk-update",
+  "job-update",
 ]);
 
 interface JournalEntry {
@@ -226,6 +260,8 @@ interface ReloadDiagState {
   // known-alive time as read at this boot (null on the first
   // boot of a session), lastAliveAt is this page's latest.
   journal: JournalEntry[];
+  /** measurement-window textContent writes (see header) */
+  diagTextUpdates: number;
   prevLastAliveAt: number | null;
   lastAliveAt: number;
 }
@@ -236,14 +272,14 @@ const OP_KEY = "home-reload-diag-op";
 const JOURNAL_KEY = "home-reload-diag-journal";
 const ALIVE_KEY = "home-reload-diag-alive";
 
-// Journal bounds: the last 24 entries are kept; consecutive
+// Journal bounds: the last 32 entries are kept; consecutive
 // repeats of one code within the coalesce window fold into
 // the last entry (count + latest time), and a coalesced
 // update is written to storage at most once a second — a
 // resize/error storm therefore costs neither ring slots nor
 // a write per event, while a distinct event always persists
 // at once (it may be the last thing before a reboot).
-const JOURNAL_MAX = 24;
+const JOURNAL_MAX = 32;
 const JOURNAL_COALESCE_MS = 2000;
 const JOURNAL_PERSIST_MIN_MS = 1000;
 
@@ -461,6 +497,7 @@ export const reloadDiag: ReloadDiagState = {
   contextLostAt: null,
   contextRestoredAt: null,
   journal: restoredJournal,
+  diagTextUpdates: 0,
   prevLastAliveAt,
   lastAliveAt: bootAtMs,
 };
@@ -584,9 +621,40 @@ export function diagNoteRender(name: ReloadDiagRenderName): void {
   reloadDiag.renders[name] += 1;
 }
 
-/** Count one actual query fetch (queryFn execution). */
+/**
+ * Count one actual query fetch (queryFn execution) and
+ * journal it under its fixed fetch-* code. A server-side
+ * invalidation shows up here as the refetch it caused (the
+ * invalidation event itself never reaches client code), and
+ * consecutive polls of one query coalesce in the journal, so
+ * a 1-second job poll costs one ring slot, not one per poll.
+ */
 export function diagNoteFetch(name: ReloadDiagFetchName): void {
   reloadDiag.fetches[name] += 1;
+  diagNoteEvent(`fetch-${name}` as ReloadDiagEventCode);
+}
+
+/**
+ * A client-side query invalidation, by domain only (config /
+ * job / task — the only keys client code invalidates; the
+ * request id inside a talkReply key is never recorded).
+ * Journalled before the refetch it triggers, so the pair
+ * reads inv-* → fetch-* in the sequence.
+ */
+export function diagNoteInvalidate(
+  name: "config" | "job" | "task",
+): void {
+  diagNoteEvent(`inv-${name}` as ReloadDiagEventCode);
+}
+
+/**
+ * One measurement-window text update (the 100ms readout tick
+ * actually changed the text). Counted in the mutable sink
+ * only — no journal entry, no state — so the readout's own
+ * footprint can be read beside the render counts.
+ */
+export function diagNoteDiagTextUpdate(): void {
+  reloadDiag.diagTextUpdates += 1;
 }
 
 /**
@@ -971,7 +1039,7 @@ export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
     formatJournal(s),
     formatLastAlive(s),
     `${UI.reloadDiagRefetch}: config=${f.config} room=${f.room} job=${f.job} history=${f.history} task=${f.task} talk=${f.talk}`,
-    `${UI.reloadDiagRenders}: app=${r.app} hero=${r.hero} clock=${r.heroClock} bubble=${r.heroBubble} hint=${r.heroHint} side=${r.sideButtons} task=${r.taskCard} hist=${r.historyWindow} appr=${r.approvalWindow} choice=${r.choiceWindow} jobW=${r.jobWatcher} talkW=${r.talkWatcher} light=${r.lightWindow} hdr=${r.lightHeader} all=${r.lightAll} lamp=${r.lightLamp} link=${r.lightLinkRow} real=${r.lightRealLink} sync=${r.lightSync} note=${r.lightNote}`,
+    `${UI.reloadDiagRenders}: app=${r.app} diagText=${s.diagTextUpdates} hero=${r.hero} clock=${r.heroClock} bubble=${r.heroBubble} hint=${r.heroHint} side=${r.sideButtons} task=${r.taskCard} hist=${r.historyWindow} appr=${r.approvalWindow} choice=${r.choiceWindow} jobW=${r.jobWatcher} talkW=${r.talkWatcher} light=${r.lightWindow} hdr=${r.lightHeader} all=${r.lightAll} lamp=${r.lightLamp} link=${r.lightLinkRow} real=${r.lightRealLink} sync=${r.lightSync} note=${r.lightNote}`,
     `${UI.reloadDiagQuality}=${s.qualityTier ?? "-"} ${UI.reloadDiagQualityChanged} ${clock(s.qualityChangedAt)} / ${UI.reloadDiagContextLost}=${s.contextLostCount} ${clock(s.contextLostAt)}`,
   ].join("\n");
 }
