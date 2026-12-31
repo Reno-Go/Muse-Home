@@ -50,46 +50,60 @@
 //   and a lost context blanks the canvas; both are stamped so
 //   they can be matched against the operation times.
 // - event journal: the last 32 events before/after this boot
-//   (fixed event codes + clock times only, kept in
-//   sessionStorage as a ring buffer), so after a same-session
+//   (fixed event codes, allow-listed bridge-inv query heads,
+//   and clock times only, kept in sessionStorage as a ring
+//   buffer), so after a same-session
 //   reboot the sequence that led into it — light finish,
 //   visibility change, blur, resize, error, window open/close,
 //   chat send, reply shown, voice start/blocked/end, then
 //   boot — can be read in order with each event's offset from
 //   this boot. Host bridge notifications are journalled as
-//   they arrive (bridge-inv for a targeted server-side
-//   invalidation, bridge-inv-all when it invalidates every
-//   query, bridge-auth-refresh when an auth-refresh round
-//   trip answers), alongside client invalidations (inv-config
-//   / inv-job / inv-task), actual refetches (fetch-config /
-//   fetch-room / fetch-job / fetch-history / fetch-task /
-//   fetch-talk) and watcher sightings of a changed snapshot
-//   (talk-update / job-update), so a server invalidation, the
-//   refetch it caused, and the changed snapshot the watcher
-//   then saw can be matched in that order. The bridge
-//   listener is passive observation only: it reads the
-//   message type (and, for an invalidation, only whether the
-//   query-key list is empty) and records a fixed code — no
-//   query key, request id, origin action call id, token, or
-//   any other payload value is read into the journal, shown,
-//   or persisted, and the SDK's own listener is untouched
-//   (no preventDefault / stopPropagation). The measurement
-//   window's
-//   own text updates are counted (not journalled — at a 100ms
-//   cadence they would flood the ring) and shown beside the
-//   render counts, so the readout's own footprint is visible
+//   they arrive (bridge-inv:<heads> for a targeted
+//   server-side invalidation, bridge-inv-all when it
+//   invalidates every query, bridge-auth-refresh when an
+//   auth-refresh round trip answers), alongside client
+//   invalidations (inv-config / inv-job / inv-task), actual
+//   refetches (fetch-config / fetch-room / fetch-job /
+//   fetch-history / fetch-task / fetch-talk) and watcher
+//   sightings of a changed snapshot (talk-update /
+//   job-update), so a server invalidation, the refetch it
+//   caused, and the changed snapshot the watcher then saw
+//   can be matched in that order — including which query
+//   domain the invalidation named, which the bare bridge-inv
+//   code could not distinguish. The bridge listener is
+//   passive observation only. For an invalidation it reads
+//   each effective key's first element only and keeps it
+//   solely when it is one of this space's known query heads
+//   (talkReply / chatHistory / lights / taskStatus — the
+//   only first elements the client or server uses); any
+//   other or non-string head is rounded to the fixed label
+//   "other". The deduplicated head set is shown in a stable
+//   order (bridge-inv:lights, or bridge-inv:lights+talkReply
+//   for one batched notification). The second and later key
+//   elements — a talkReply request id, the lights
+//   config/room/job detail — are never read into the
+//   journal, shown, or persisted, and neither are origin
+//   action call ids, tokens, or any other payload value.
+//   The SDK's own listener is untouched (no preventDefault /
+//   stopPropagation). The measurement window's own text
+//   updates are counted (not journalled — at a 100ms cadence
+//   they would flood the ring) and shown beside the render
+//   counts, so the readout's own footprint is visible
 //   without the counting causing a render. The reboot itself
-//   is a host-side event; this
-//   journal does not suppress it and is not a root-cause fix
-//   for any one trigger (a reboot can also happen away from a
-//   light finish) — it only makes the moments before it
-//   traceable. Consecutive repeats of one code (resize storms,
-//   error repeats) coalesce into one entry with a count, and
+//   is a host-side event; this journal does not suppress it
+//   and is not a root-cause fix for any one trigger (a
+//   reboot can also happen away from a light finish) — it
+//   only makes the moments before it traceable. Consecutive
+//   repeats of one code (resize storms, error repeats)
+//   coalesce into one entry with a count — for bridge-inv
+//   only when the head set is also identical, so a change of
+//   invalidated domain stays a separate entry — and
 //   coalesced updates persist at most once a second, so the
 //   journal cannot turn into a storage-write storm. No
 //   personal data, location, accessory id, request id, chat
-//   text, or error message/stack is ever recorded: codes are
-//   a fixed allow-list, validated again on restore.
+//   text, or error message/stack is ever recorded: codes and
+//   bridge-inv heads are fixed allow-lists, validated again
+//   on restore.
 // - last alive: the previous page's last known-alive time
 //   (updated by journal events and by App's existing 20-second
 //   clock timer — no new polling, no extra render), so the
@@ -299,11 +313,93 @@ const EVENT_CODES: ReadonlySet<string> = new Set<ReloadDiagEventCode>([
   "bridge-auth-refresh",
 ]);
 
+// Query-key first elements a bridge-inv entry may name: the
+// only heads this space's client queries and server
+// invalidations actually use, plus the fixed "other" label
+// every unknown or non-string head is rounded to. Nothing
+// beyond a key's first element is ever read (see the header
+// note), so a request id or a lights config/room/job detail
+// cannot enter the journal. The order below is the stable
+// display/persistence order for a batched notification's
+// deduplicated head set.
+export type ReloadDiagBridgeInvHead =
+  | "chatHistory"
+  | "lights"
+  | "talkReply"
+  | "taskStatus"
+  | "other";
+
+const BRIDGE_INV_HEAD_ORDER: readonly ReloadDiagBridgeInvHead[] = [
+  "chatHistory",
+  "lights",
+  "talkReply",
+  "taskStatus",
+  "other",
+];
+
+const BRIDGE_INV_HEADS: ReadonlySet<string> = new Set(
+  BRIDGE_INV_HEAD_ORDER,
+);
+
+/**
+ * Round raw head values to the allow-list, deduplicate, and
+ * return them in the stable order. Applied to a live
+ * notification's first elements and again to a restored
+ * journal entry, so an unknown string can never be shown
+ * even if storage was written by something else.
+ */
+function sanitizeBridgeInvHeads(
+  values: Iterable<unknown>,
+): ReloadDiagBridgeInvHead[] {
+  const seen = new Set<ReloadDiagBridgeInvHead>();
+  for (const value of values) {
+    seen.add(
+      typeof value === "string" && BRIDGE_INV_HEADS.has(value)
+        ? (value as ReloadDiagBridgeInvHead)
+        : "other",
+    );
+  }
+  return BRIDGE_INV_HEAD_ORDER.filter((head) => seen.has(head));
+}
+
+/**
+ * The head set of one invalidation notification. Only array
+ * keys count (mirroring the SDK, which ignores non-array
+ * entries and invalidates every query when no array key
+ * remains), and only each key's first element is read — the
+ * rest of the key is never touched. An empty result means
+ * the notification invalidates every query (bridge-inv-all).
+ */
+function bridgeInvHeadsFromQueryKeys(
+  queryKeys: readonly unknown[],
+): ReloadDiagBridgeInvHead[] {
+  const heads: unknown[] = [];
+  for (const key of queryKeys) {
+    if (Array.isArray(key)) heads.push(key[0]);
+  }
+  return sanitizeBridgeInvHeads(heads);
+}
+
+function sameBridgeInvHeads(
+  a: readonly ReloadDiagBridgeInvHead[] | undefined,
+  b: readonly ReloadDiagBridgeInvHead[] | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.length === b.length && a.every((head, i) => head === b[i]);
+}
+
 interface JournalEntry {
   code: ReloadDiagEventCode;
   at: number;
   /** coalesced repeats of this code (1 = single occurrence) */
   n: number;
+  /**
+   * bridge-inv only: the notification's deduplicated,
+   * allow-listed query-head set. Absent on every other code
+   * and on bridge-inv entries restored from the old
+   * persisted form, which recorded no heads.
+   */
+  bridgeHeads?: readonly ReloadDiagBridgeInvHead[];
 }
 
 export type ReloadDiagFetchName =
@@ -507,9 +603,14 @@ function persistOp(): void {
   }
 }
 
-// Persisted journal: [code, atMs, count] tuples only. Codes
-// are re-validated against the allow-list on restore, so
-// nothing but a known code + times can ever be displayed.
+// Persisted journal: [code, atMs, count] tuples, with a
+// fourth element — the allow-listed bridge-inv head set —
+// only on bridge-inv entries that have one. The old
+// three-element form restores as before (a plain bridge-inv
+// with no heads). Codes and heads are re-validated against
+// their allow-lists on restore (unknown heads round to
+// "other", heads on any other code are dropped), so nothing
+// but a known code/head + times can ever be displayed.
 function readPersistedJournal(): JournalEntry[] {
   try {
     const raw = sessionStorage.getItem(JOURNAL_KEY);
@@ -519,10 +620,19 @@ function readPersistedJournal(): JournalEntry[] {
     const entries: JournalEntry[] = [];
     for (const item of parsed) {
       if (!Array.isArray(item)) continue;
-      const [code, at, n] = item as [unknown, unknown, unknown];
+      const [code, at, n, heads] = item as [
+        unknown,
+        unknown,
+        unknown,
+        unknown,
+      ];
       if (typeof code !== "string" || !EVENT_CODES.has(code)) continue;
       if (typeof at !== "number" || !Number.isFinite(at) || at <= 0)
         continue;
+      const bridgeHeads =
+        code === "bridge-inv" && Array.isArray(heads)
+          ? sanitizeBridgeInvHeads(heads)
+          : [];
       entries.push({
         code: code as ReloadDiagEventCode,
         at,
@@ -530,6 +640,7 @@ function readPersistedJournal(): JournalEntry[] {
           typeof n === "number" && Number.isFinite(n) && n >= 1
             ? Math.floor(n)
             : 1,
+        ...(bridgeHeads.length > 0 ? { bridgeHeads } : {}),
       });
     }
     return entries.slice(-JOURNAL_MAX);
@@ -551,7 +662,11 @@ function persistJournal(force: boolean): void {
     sessionStorage.setItem(
       JOURNAL_KEY,
       JSON.stringify(
-        reloadDiag.journal.map((e) => [e.code, e.at, e.n]),
+        reloadDiag.journal.map((e) =>
+          e.code === "bridge-inv" && e.bridgeHeads?.length
+            ? [e.code, e.at, e.n, [...e.bridgeHeads]]
+            : [e.code, e.at, e.n],
+        ),
       ),
     );
     journalPersistedAt = now;
@@ -638,24 +753,37 @@ export const reloadDiag: ReloadDiagState = {
 };
 
 /**
- * Record one journal event (fixed code + time only). `atMs`
- * is for stamps learned after the fact (a light job's server
+ * Record one journal event (fixed code + time, plus the
+ * allow-listed head set for bridge-inv). `atMs` is for
+ * stamps learned after the fact (a light job's server
  * start/approval/finish times): the entry keeps that time so
  * the sequence stays chronological even when this page only
  * saw the result after a reboot; an identical code+time
  * already journalled is not duplicated. Consecutive repeats
- * of one code coalesce (see JOURNAL_COALESCE_MS). Writing
- * here touches no React state, so recording cannot itself
- * cause a render or a refetch.
+ * of one code coalesce (see JOURNAL_COALESCE_MS) — for
+ * bridge-inv only when the head set matches too, so
+ * invalidations of different query domains stay separate
+ * entries even back to back. Heads passed here are
+ * re-sanitized against the allow-list and ignored for every
+ * code but bridge-inv, so no caller can journal a free-form
+ * string. Writing here touches no React state, so recording
+ * cannot itself cause a render or a refetch.
  */
 export function diagNoteEvent(
   code: ReloadDiagEventCode,
   atMs?: number,
+  options?: { bridgeHeads?: readonly unknown[] },
 ): void {
   const at =
     atMs !== undefined && Number.isFinite(atMs) && atMs > 0
       ? atMs
       : Date.now();
+  const sanitizedHeads =
+    code === "bridge-inv" && options?.bridgeHeads
+      ? sanitizeBridgeInvHeads(options.bridgeHeads)
+      : [];
+  const bridgeHeads =
+    sanitizedHeads.length > 0 ? sanitizedHeads : undefined;
   if (at > reloadDiag.lastAliveAt && at <= Date.now()) {
     reloadDiag.lastAliveAt = at;
   }
@@ -664,7 +792,12 @@ export function diagNoteEvent(
   if (
     code !== "boot" &&
     atMs !== undefined &&
-    journal.some((e) => e.code === code && Math.abs(at - e.at) <= 1000)
+    journal.some(
+      (e) =>
+        e.code === code &&
+        sameBridgeInvHeads(e.bridgeHeads, bridgeHeads) &&
+        Math.abs(at - e.at) <= 1000,
+    )
   ) {
     // the same server-stamped event seen again (watcher poll /
     // last-result backfill after a reboot): already in the
@@ -675,6 +808,7 @@ export function diagNoteEvent(
     code !== "boot" &&
     last &&
     last.code === code &&
+    sameBridgeInvHeads(last.bridgeHeads, bridgeHeads) &&
     at >= last.at &&
     at - last.at <= JOURNAL_COALESCE_MS
   ) {
@@ -683,7 +817,12 @@ export function diagNoteEvent(
     persistJournal(false);
     return;
   }
-  journal.push({ code, at, n: 1 });
+  journal.push({
+    code,
+    at,
+    n: 1,
+    ...(bridgeHeads ? { bridgeHeads } : {}),
+  });
   if (journal.length > JOURNAL_MAX) {
     journal.splice(0, journal.length - JOURNAL_MAX);
   }
@@ -749,22 +888,29 @@ try {
   document.addEventListener("resume", () => diagNoteEvent("resume"));
   // Host bridge notifications, observed passively so a
   // server-side invalidation can be timed against the
-  // refetch it causes (until now only the fetch-* side was
-  // journalled). Only the message type is matched; for an
-  // invalidation the sole payload fact read is whether the
-  // effective query-key list is empty (the SDK invalidates
-  // every query then, and ignores a message whose list is
-  // not an array — mirrored here so the journal records
-  // what actually took effect). Query keys, request ids,
-  // origin action call ids, tokens, and every other payload
-  // value stay unread: nothing but the fixed code and the
-  // clock time enters the journal. The source check mirrors
-  // the SDK's own (only the framing host, or same-origin
-  // when top-level), and nothing is prevented or stopped,
-  // so the SDK listener behaves exactly as without this.
-  // The auth-refresh request itself is posted to the parent
-  // and is not observable here; its result message arriving
-  // is the observable evidence the round trip happened.
+  // refetch it causes and told apart by query domain (the
+  // bare bridge-inv code could not say whether lights,
+  // talkReply, chatHistory, or taskStatus was invalidated
+  // just before a reboot). Only the message type is
+  // matched; for an invalidation, each effective key's
+  // first element is read and kept only when it is a known
+  // query head (unknown/non-string heads round to "other";
+  // see bridgeInvHeadsFromQueryKeys). A message whose
+  // query-key list is not an array is ignored, and a list
+  // with no array key is bridge-inv-all — both mirroring
+  // the SDK, so the journal records what actually took
+  // effect. The second and later key elements (request
+  // ids, lights config/room/job detail), origin action call
+  // ids, tokens, and every other payload value stay unread:
+  // nothing but the fixed code, the allow-listed head set,
+  // and the clock time enters the journal. The source check
+  // mirrors the SDK's own (only the framing host, or
+  // same-origin when top-level), and nothing is prevented
+  // or stopped, so the SDK listener behaves exactly as
+  // without this. The auth-refresh request itself is posted
+  // to the parent and is not observable here; its result
+  // message arriving is the observable evidence the round
+  // trip happened.
   window.addEventListener(
     "message",
     (event) => {
@@ -783,12 +929,12 @@ try {
             ? (payload as { queryKeys?: unknown }).queryKeys
             : undefined;
         if (!Array.isArray(queryKeys)) return;
-        const effective = queryKeys.filter((key) =>
-          Array.isArray(key),
-        ).length;
-        diagNoteEvent(
-          effective === 0 ? "bridge-inv-all" : "bridge-inv",
-        );
+        const bridgeHeads = bridgeInvHeadsFromQueryKeys(queryKeys);
+        if (bridgeHeads.length === 0) {
+          diagNoteEvent("bridge-inv-all");
+        } else {
+          diagNoteEvent("bridge-inv", undefined, { bridgeHeads });
+        }
       } else if (
         type === "hatch:space-action-auth-refresh-result"
       ) {
@@ -831,9 +977,10 @@ export function diagNoteRender(name: ReloadDiagRenderName): void {
 /**
  * Count one actual query fetch (queryFn execution) and
  * journal it under its fixed fetch-* code. A server-side
- * invalidation is journalled on arrival as bridge-inv /
- * bridge-inv-all (see the bridge listener), so the pair
- * bridge-inv → fetch-* times the notification against the
+ * invalidation is journalled on arrival as
+ * bridge-inv:<heads> / bridge-inv-all (see the bridge
+ * listener), so the pair bridge-inv:<heads> → fetch-*
+ * times the notification against the
  * refetch it caused; consecutive polls of one query
  * coalesce in the journal, so a 1-second job poll costs
  * one ring slot, not one per poll.
@@ -1213,7 +1360,11 @@ function bootRelation(s: ReloadDiagState): string {
 // the fact carry their server stamp, so insertion order is
 // not always time order), each with its offset from this
 // boot: negative before the reboot, positive on this page.
-// A coalesced entry shows its repeat count.
+// A coalesced entry shows its repeat count. A bridge-inv
+// entry names its allow-listed head set after a colon
+// (bridge-inv:lights, bridge-inv:lights+talkReply); a
+// restored old-form entry with no heads stays plain
+// bridge-inv.
 function formatJournal(s: ReloadDiagState): string {
   if (s.journal.length === 0) return `${UI.reloadDiagJournal}: -`;
   const parts = [...s.journal]
@@ -1224,8 +1375,12 @@ function formatJournal(s: ReloadDiagState): string {
         e.code === "boot" && e.at === s.bootAt
           ? ""
           : ` (${deltaSec > 0 ? "+" : deltaSec < 0 ? "-" : ""}${Math.abs(deltaSec).toFixed(1)}s)`;
+      const label =
+        e.code === "bridge-inv" && e.bridgeHeads?.length
+          ? `bridge-inv:${e.bridgeHeads.join("+")}`
+          : e.code;
       const count = e.n > 1 ? ` x${e.n}` : "";
-      return `${clock(e.at)} ${e.code}${count}${delta}`;
+      return `${clock(e.at)} ${label}${count}${delta}`;
     });
   return `${UI.reloadDiagJournal}: ${parts.join(" → ")}`;
 }
