@@ -31,25 +31,22 @@
 #     an installed copy do not survive — edit the repository
 #     file instead. Execute permission comes from the
 #     repository file itself.
-#   - links the generic TTS wrapper from
-#     vm/home-tts.example.sh ONLY when no wrapper exists yet.
-#     An existing home-tts.sh (your configured real copy, or
-#     a link to somewhere else) is never replaced unless
-#     --force is given (--force backs it up to home-tts.sh.bak
-#     first, then links the template). Editing through the
-#     fresh wrapper symlink edits the repository template:
-#     never put secrets or machine-specific settings in it —
-#     replace the symlink with a real copy before configuring
-#     by editing (see README). The wrapper owns the two-class
-#     voice cache (pinned fixed phrases, unlimited; transient
-#     ordinary replies, newest 200 by default) under its
-#     runtime cache/{pinned,transient} directories, created on
-#     first use — an existing wrapper from before the split
-#     keeps working (the daemon and the privileged handler
-#     retry without --cache-class and report bypass), but only
-#     an updated wrapper gets the pinned/transient separation,
-#     so merge the cache section into a configured copy by
-#     hand or re-install --force and re-apply your TTS settings
+#   - links the generic TTS wrapper (vm/home-tts.example.sh)
+#     once a real config file exists outside git (default
+#     scripts/private/home-tts.env, mode 600; created as a
+#     commented skeleton when missing). Real settings (engine,
+#     model, voice, start command) live only in that config,
+#     never in the wrapper. A legacy configured real copy with
+#     no config file is kept until its settings are migrated
+#     into the config (--force backs it up, links the wrapper,
+#     and creates the skeleton; migrate settings before use).
+#     The supervisor hook fingerprints wrapper + config +
+#     HOME_TTS_WATCH_FILES and restarts only the wrapper-started
+#     resident service (pidfile identity re-verified, synthesis
+#     lock respected) after a stable validated change. The
+#     wrapper owns the two-class voice cache (pinned fixed
+#     phrases, unlimited; transient ordinary replies, newest
+#     200 by default) under its runtime cache/{pinned,transient}.
 #   - generates the insurance-queue token (mode 600, value
 #     never printed) when missing, and prints / writes only
 #     its SHA-256 hash for the space's real config. The token,
@@ -75,10 +72,10 @@
 #     operation; this script cannot do it)
 #
 # The TTS engine, model and voice files are NOT installed:
-# prepare your own local TTS service and configure the wrapper
-# (HOME_TTS_BIN / HOME_TTS_MODEL / HOME_TTS_VOICE_FILE /
-# HOME_TTS_PORT / HOME_TTS_START_CMD — see
-# vm/home-tts.example.sh). Until then the daemon answers
+# prepare your own local TTS service and configure it in the
+# real config file outside git (HOME_TTS_BIN / HOME_TTS_MODEL /
+# HOME_TTS_VOICE_FILE / HOME_TTS_PORT / HOME_TTS_START_CMD —
+# see vm/home-tts.example.sh). Until then the daemon answers
 # /health but synthesis fails over to the device voice.
 #
 # Paths can be overridden: HOME_WORKSPACE (default
@@ -118,6 +115,7 @@ HOOKS_DIR="${HOME_HOOKS_DIR:-$HOME/hooks}"
 TOKEN_FILE="$PRIVATE_DIR/home-voice-worker-token.txt"
 HASH_FILE="$PRIVATE_DIR/home-voice-worker-token.sha256"
 WRAPPER_FILE="$SCRIPTS_DIR/home-tts.sh"
+TTS_CONFIG_FILE="${HOME_TTS_CONFIG:-$PRIVATE_DIR/home-tts.env}"
 SLUG_FILE="$RUNTIME_DIR/space-slug"
 
 # Slug: argument, else the repository's space.json, else ask.
@@ -217,16 +215,55 @@ link_file "$VM_DIR/hooks/home-voice-worker.sh" \
 link_file "$VM_DIR/hooks/home-tts-keepalive.sh" \
   "$HOOKS_DIR/scripts/home-tts-keepalive.sh"
 
-# --- TTS wrapper: never clobber a configured copy ------------------
-# Fresh install links the template; an existing wrapper (real
-# configured copy or a link elsewhere) is kept unless --force.
+# --- TTS wrapper + real config (settings outside git) --------------
+# Create the config skeleton (mode 600) when missing; never
+# overwrite an existing config. Link the wrapper when a config
+# already existed or no wrapper exists yet. A legacy configured
+# real copy with no config is kept (settings may be embedded in
+# it) unless --force: migrate its settings into the config,
+# then re-run install to link the wrapper.
+CONFIG_EXISTED=0
+CONFIG_ACTIVE=0
+if [ -f "$TTS_CONFIG_FILE" ]; then
+  CONFIG_EXISTED=1
+  # An uncommented skeleton is not a migration yet: only a
+  # config with active assignments lets install replace a
+  # legacy configured wrapper with the link.
+  if grep -Eq '^[[:space:]]*(:[[:space:]]*"\$\{HOME_TTS_|export[[:space:]]+HOME_TTS_|HOME_TTS_)' "$TTS_CONFIG_FILE"; then
+    CONFIG_ACTIVE=1
+  fi
+fi
+if [ "$CONFIG_EXISTED" = 1 ]; then
+  say "kept existing TTS config: $TTS_CONFIG_FILE"
+elif [ "$DRY_RUN" = 1 ]; then
+  say "[dry-run] would create TTS config skeleton (mode 600): $TTS_CONFIG_FILE"
+else
+  mkdir -p "$(dirname "$TTS_CONFIG_FILE")"
+  (umask 077 && cat > "$TTS_CONFIG_FILE" <<'EOF'
+# Real TTS settings (outside git, mode 600). Uncomment and set.
+# : "${HOME_TTS_MANAGE_PROCESS:=1}"
+# : "${HOME_TTS_BIN:=/path/to/your-tts}"
+# : "${HOME_TTS_MODEL:=your-model}"
+# : "${HOME_TTS_VOICE_FILE:=/path/to/voice-file}"
+# : "${HOME_TTS_VOICE_NAME:=your-voice}"
+# : "${HOME_TTS_PORT:=18080}"
+# : "${HOME_TTS_LANGS:=ja en}"
+# : "${HOME_TTS_START_CMD:=\"$HOME_TTS_BIN\" serve \"$HOME_TTS_MODEL\" --port \"$HOME_TTS_PORT\" >>\"$HOME_TTS_RUNTIME_DIR/serve.log\" 2>&1 &}"
+# : "${HOME_TTS_WATCH_FILES:=}"
+EOF
+  )
+  chmod 600 "$TTS_CONFIG_FILE"
+  say "created TTS config skeleton (mode 600): $TTS_CONFIG_FILE"
+fi
 if [ -L "$WRAPPER_FILE" ] \
    && [ "$(readlink "$WRAPPER_FILE")" = "$VM_DIR/home-tts.example.sh" ]; then
   say "unchanged (link): $WRAPPER_FILE -> $VM_DIR/home-tts.example.sh"
-elif [ -e "$WRAPPER_FILE" ] || [ -L "$WRAPPER_FILE" ]; then
-  if [ "$FORCE" != 1 ]; then
-    say "kept existing wrapper (not overwritten; --force to replace with a link to the template): $WRAPPER_FILE"
-  elif [ "$DRY_RUN" = 1 ]; then
+elif [ "$CONFIG_ACTIVE" = 1 ] || [ ! -e "$WRAPPER_FILE" ] && [ ! -L "$WRAPPER_FILE" ]; then
+  link_file "$VM_DIR/home-tts.example.sh" "$WRAPPER_FILE"
+  say "NOTE: wrapper settings belong in $TTS_CONFIG_FILE"
+  say "      (outside git), never in the linked wrapper."
+elif [ "$FORCE" = 1 ]; then
+  if [ "$DRY_RUN" = 1 ]; then
     say "[dry-run] would back up and replace wrapper with link: $WRAPPER_FILE -> $VM_DIR/home-tts.example.sh"
   else
     if [ -f "$WRAPPER_FILE" ] && [ ! -L "$WRAPPER_FILE" ]; then
@@ -236,25 +273,13 @@ elif [ -e "$WRAPPER_FILE" ] || [ -L "$WRAPPER_FILE" ]; then
     rm -f "$WRAPPER_FILE"
     ln -s "$VM_DIR/home-tts.example.sh" "$WRAPPER_FILE"
     say "linked: $WRAPPER_FILE -> $VM_DIR/home-tts.example.sh"
-    say "NOTE: the wrapper now links the generic template in the"
-    say "      repository — editing through the link edits the"
-    say "      template. Configure via HOME_TTS_BIN / HOME_TTS_MODEL /"
-    say "      HOME_TTS_VOICE_FILE / HOME_TTS_PORT / HOME_TTS_START_CMD,"
-    say "      or replace the link with a real copy before editing"
-    say "      settings into it (see README). Never put secrets or"
-    say "      machine-specific settings in the repository template."
+    say "NOTE: migrate the backed-up wrapper's settings into"
+    say "      $TTS_CONFIG_FILE before using voice."
   fi
 else
-  link_file "$VM_DIR/home-tts.example.sh" "$WRAPPER_FILE"
-  say "NOTE: the wrapper links the generic template in the"
-  say "      repository — editing through the link edits the"
-  say "      template. Configure your local TTS service via"
-  say "      HOME_TTS_BIN / HOME_TTS_MODEL / HOME_TTS_VOICE_FILE /"
-  say "      HOME_TTS_PORT / HOME_TTS_START_CMD, or replace the link"
-  say "      with a real copy before editing settings into it"
-  say "      (see README). The TTS engine, model and voice files"
-  say "      are yours to prepare; until configured, synthesis"
-  say "      falls back to the device voice."
+  say "kept legacy configured wrapper (no active config yet): $WRAPPER_FILE"
+  say "  migrate its settings into $TTS_CONFIG_FILE, then re-run"
+  say "  install to link the wrapper (or use --force)."
 fi
 
 # --- insurance-queue token (value never printed) -------------------
@@ -336,4 +361,4 @@ say "done. Installed files are symlinks into $VM_DIR — updating"
 say "the repository updates them (hook scripts from their next"
 say "poll, the daemon via its self-restart + supervisor)."
 say "Re-running this script repairs links after moving the"
-say "repository; your configured wrapper and token are kept."
+say "repository; your TTS config and token are kept."

@@ -5,6 +5,11 @@
 # itself, its model and voice files are the user's own; this
 # only checks /health and asks the generic wrapper to warm up
 # (which starts the service when HOME_TTS_START_CMD is set).
+# Primary lifecycle management (wrapper/config/watch-file
+# change detection and restart of the wrapper-started
+# service) lives in the 5s supervisor hook; this 300s
+# keepalive is the backup health check. The wrapper lock
+# serialises warmup against supervisor restarts/synthesis.
 # HOME_TTS_PORT / HOME_TTS_URL / HOME_TTS_WRAPPER /
 # HOME_WORKSPACE override the defaults below.
 set -euo pipefail

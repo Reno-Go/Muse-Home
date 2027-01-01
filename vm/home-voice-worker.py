@@ -236,7 +236,22 @@ _LINK_TARGETS = [
 
 
 def _heal_links() -> None:
-    for dst, src in _LINK_TARGETS:
+    targets = list(_LINK_TARGETS)
+    # Wrapper link only once real settings live in the config
+    # file outside git; never replace a legacy configured copy.
+    _tts_config = os.environ.get("HOME_TTS_CONFIG") or os.path.join(
+        WORKSPACE, "scripts/private/home-tts.env")
+    try:
+        import re as _re
+        _active = bool(_re.search(
+            r'^\s*(:\s*"\$\{HOME_TTS_|export\s+HOME_TTS_|HOME_TTS_)',
+            open(_tts_config, encoding="utf-8", errors="replace").read(),
+            _re.M))
+    except Exception:
+        _active = False
+    if _active:
+        targets.append((WRAPPER, os.path.join(_VM_DIR, "home-tts.example.sh")))
+    for dst, src in targets:
         try:
             if not os.path.isfile(src):
                 continue

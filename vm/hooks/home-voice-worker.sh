@@ -38,6 +38,15 @@ source "$HATCH_HOOK_RUNTIME"
 #     neither this file nor the launcher means the saved script
 #     itself was changed, and wakes an agent to re-register the
 #     launcher. Edit the repository file, not installed copies.
+#   - TTS wrapper/service: the installed wrapper is a symlink
+#     into the repository once a real config file exists
+#     outside git (settings never live in the wrapper). This
+#     supervisor fingerprints wrapper + config + watch files
+#     and, after a stable validated change, restarts only the
+#     wrapper-started resident service recorded in its pidfile
+#     (identity + listening port re-verified, synthesis lock
+#     respected). Unknown listeners are never stopped, and no
+#     --stop/--restart contract is required from the engine.
 #   - hook definitions: a registered hook keeps its own prompt /
 #     interval / timeout. When a vm/hooks/*.json template drifts
 #     from the registered definition, this hook wakes an agent
@@ -132,6 +141,26 @@ if vm_dir and os.path.isdir(vm_dir):
          os.path.join(runtime_dir, "hook-templates/home-tts-keepalive.json"),
          os.path.join(vm_dir, "hooks/home-tts-keepalive.json")),
     ]
+    # Wrapper link self-heal only once real settings live in
+    # the config file outside git; a legacy configured real
+    # copy with no config is never replaced here.
+    _tts_config = os.environ.get("HOME_TTS_CONFIG") or os.path.join(
+        workspace, "scripts/private/home-tts.env")
+    _tts_config_active = False
+    try:
+        import re as _re
+        _tts_config_active = bool(_re.search(
+            r'^\s*(:\s*"\$\{HOME_TTS_|export\s+HOME_TTS_|HOME_TTS_)',
+            open(_tts_config, encoding="utf-8", errors="replace").read(),
+            _re.M))
+    except Exception:
+        pass
+    if _tts_config_active:
+        targets.append(
+            ("tts-wrapper",
+             os.environ.get("HOME_TTS_WRAPPER") or os.path.join(
+                 workspace, "scripts/home-tts.sh"),
+             os.path.join(vm_dir, "home-tts.example.sh")))
     launchers = {
         "supervisor-script": os.path.join(
             vm_dir, "hooks/home-voice-worker.launcher.sh"),
@@ -215,6 +244,244 @@ if vm_dir and os.path.isdir(vm_dir):
             definition_drift.append({"id": hook_id, "fields": fields})
     if definition_drift:
         drift_hash = digest.hexdigest()[:16]
+# --- TTS wrapper / resident service management ----------------
+# The wrapper is a symlink into the repository once a real
+# config file exists outside git (settings never live in the
+# wrapper). This supervisor fingerprints wrapper + config +
+# watch files (model/voice/executable by stat, so large files
+# are never hashed on the 5s poll). After the same changed
+# fingerprint is seen twice and the new wrapper/config pass
+# syntax validation, it restarts the resident service: stop
+# only the pid the wrapper recorded in its pidfile after
+# re-verifying cmdline hash + listening port, under the same
+# lock synthesis holds shared (busy = defer to next poll),
+# then wrapper --warmup + health check. Unknown listeners
+# (externally managed services) are never stopped. No
+# --stop/--restart contract is required from the engine.
+tts = {"managed": False, "ok": None, "restarted": False,
+       "drift": False, "deferred": None, "error": None,
+       "fingerprint": None}
+tts_wake_reason = None
+try:
+    import fcntl, re, signal, subprocess, urllib.request
+    tts_config = os.environ.get("HOME_TTS_CONFIG") or os.path.join(
+        workspace, "scripts/private/home-tts.env")
+    tts_wrapper = os.environ.get("HOME_TTS_WRAPPER") or os.path.join(
+        workspace, "scripts/home-tts.sh")
+    cfg = {}
+    if os.path.isfile(tts_config):
+        for line in open(tts_config, encoding="utf-8", errors="replace"):
+            line = line.strip()
+            m = re.match(r':\s*"\$\{(HOME_TTS_[A-Z_]+):=(.*)\}"\s*$', line)
+            if not m:
+                m = re.match(r'(?:export\s+)?(HOME_TTS_[A-Z_]+)=(.*)$', line)
+            if not m:
+                continue
+            value = m.group(2).strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            value = value.replace("${HOME}", os.path.expanduser("~")) \
+                         .replace("$HOME", os.path.expanduser("~"))
+            cfg[m.group(1)] = value
+    def cfg_get(key, default=""):
+        return os.environ.get(key) or cfg.get(key) or default
+    tts_port = int(cfg_get("HOME_TTS_PORT", "18080"))
+    tts_base = cfg_get("HOME_TTS_URL", f"http://127.0.0.1:{tts_port}")
+    tts_runtime = cfg_get("HOME_TTS_RUNTIME_DIR") or runtime_dir
+    tts_manage = cfg_get("HOME_TTS_MANAGE_PROCESS") == "1"
+    local_base = bool(re.match(
+        r"https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(/|$)", tts_base))
+    def tts_health():
+        try:
+            with urllib.request.urlopen(tts_base + "/health", timeout=2) as r:
+                return 200 <= r.status < 300
+        except Exception:
+            return False
+    def listener_pid(port):
+        inodes = set()
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                lines = open(path).read().splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                parts = line.split()
+                if len(parts) > 9 and parts[3] == "0A" and \
+                        int(parts[1].rsplit(":", 1)[1], 16) == port:
+                    inodes.add(parts[9])
+        if not inodes:
+            return None
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                for fd in os.listdir(f"/proc/{name}/fd"):
+                    try:
+                        target = os.readlink(f"/proc/{name}/fd/{fd}")
+                    except OSError:
+                        continue
+                    if target.startswith("socket:[") and target[8:-1] in inodes:
+                        return int(name)
+            except OSError:
+                continue
+        return None
+    def owned_pid():
+        try:
+            rec = json.load(open(os.path.join(
+                tts_runtime, "tts-server.pid.json")))
+            pid = int(rec["pid"])
+            if int(rec.get("port", -1)) != tts_port:
+                return None
+            cmdline = open(f"/proc/{pid}/cmdline", "rb").read()
+            if hashlib.sha256(cmdline).hexdigest() != rec.get("cmdline_sha256"):
+                return None
+            return pid
+        except Exception:
+            return None
+    def fingerprint():
+        digest = hashlib.sha256()
+        for label, path in (("wrapper", os.path.realpath(tts_wrapper)),
+                            ("config", tts_config)):
+            digest.update(label.encode())
+            try:
+                with open(path, "rb") as fh:
+                    digest.update(fh.read())
+            except OSError:
+                digest.update(b"<missing>")
+        watch = []
+        for key in ("HOME_TTS_BIN", "HOME_TTS_VOICE_FILE", "HOME_TTS_MODEL"):
+            value = cfg_get(key)
+            if value and os.path.isfile(value):
+                watch.append(value)
+        watch += [p for p in cfg_get("HOME_TTS_WATCH_FILES").split(":") if p]
+        for path in sorted(set(watch)):
+            digest.update(b"\0watch\0" + path.encode())
+            try:
+                st = os.stat(path)
+                digest.update(f"{st.st_size}:{st.st_mtime_ns}:{st.st_ino}".encode())
+            except OSError:
+                digest.update(b"<missing>")
+        for key in ("HOME_TTS_PORT", "HOME_TTS_URL", "HOME_TTS_MANAGE_PROCESS",
+                    "HOME_TTS_START_CMD", "HOME_TTS_PRESTART_CMD"):
+            digest.update(b"\0env\0" + key.encode() + b"=" +
+                          (os.environ.get(key) or "").encode())
+        return digest.hexdigest()
+    def validate_new():
+        for path in (os.path.realpath(tts_wrapper), tts_config):
+            if os.path.isfile(path):
+                r = subprocess.run(["sh", "-n", path],
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=10)
+                if r.returncode != 0:
+                    return "syntax-invalid"
+        extra = cfg_get("HOME_TTS_REQUEST_EXTRA_JSON")
+        if extra:
+            try:
+                if not isinstance(json.loads(extra), dict):
+                    return "extra-json-invalid"
+            except Exception:
+                return "extra-json-invalid"
+        bin_path = cfg_get("HOME_TTS_BIN")
+        if bin_path and "/" in bin_path and not os.access(bin_path, os.X_OK):
+            return "bin-not-executable"
+        if not cfg_get("HOME_TTS_START_CMD"):
+            return "start-cmd-missing"
+        return None
+    current_fp = fingerprint()
+    tts["fingerprint"] = current_fp[:16]
+    tts["ok"] = tts_health() if local_base else None
+    baseline = state.get("tts_baseline")
+    tts["drift"] = bool(baseline and baseline != current_fp)
+    owned = owned_pid() if local_base else None
+    tts["managed"] = bool(local_base and (tts_manage or owned))
+    if not dry_run and tts["managed"]:
+        def tts_fail(error):
+            global tts_wake_reason
+            tts["error"] = error
+            state["tts_fails"] = int(state.get("tts_fails", 0)) + 1
+            wake_key = current_fp[:16] + ":" + error
+            if state.get("tts_error_wake_key") != wake_key or \
+                    now - float(state.get("tts_error_wake_at", 0)) >= 3600:
+                tts_wake_reason = "TTS resident service needs attention"
+                state["tts_error_wake_key"] = wake_key
+                state["tts_error_wake_at"] = now
+        def warmup():
+            env = dict(os.environ)
+            env["HOME_TTS_CONFIG"] = tts_config
+            env["HOME_TTS_LOCK_HELD"] = "1"
+            r = subprocess.run([tts_wrapper, "--warmup"], env=env,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=100)
+            return r.returncode == 0 and tts_health()
+        def restart_or_start():
+            os.makedirs(tts_runtime, exist_ok=True)
+            lock_fh = open(os.path.join(tts_runtime, "tts-server.lock"), "a+")
+            try:
+                try:
+                    fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    tts["deferred"] = "busy"
+                    return False
+                if fingerprint() != current_fp:
+                    tts["deferred"] = "changed-again"
+                    return False
+                pid = owned_pid()
+                if tts_health():
+                    if not pid or listener_pid(tts_port) != pid:
+                        tts_fail("unmanaged-listener")
+                        return False
+                    os.kill(pid, signal.SIGTERM)
+                    deadline = time.time() + 10
+                    while time.time() < deadline:
+                        try:
+                            os.kill(pid, 0)
+                        except OSError:
+                            break
+                        time.sleep(0.2)
+                    else:
+                        if owned_pid() == pid:
+                            os.kill(pid, signal.SIGKILL)
+                            time.sleep(0.5)
+                    tts["restarted"] = True
+                if warmup():
+                    tts["ok"] = True
+                    state["tts_baseline"] = current_fp
+                    state.pop("tts_candidate", None)
+                    state.pop("tts_candidate_count", None)
+                    state["tts_fails"] = 0
+                    return True
+                tts["ok"] = False
+                tts_fail("warmup-failed")
+                return False
+            finally:
+                lock_fh.close()
+        if baseline is None:
+            if tts["ok"]:
+                state["tts_baseline"] = current_fp
+            else:
+                restart_or_start()
+        elif current_fp == baseline:
+            state.pop("tts_candidate", None)
+            state.pop("tts_candidate_count", None)
+            if not tts["ok"]:
+                restart_or_start()
+        else:
+            if state.get("tts_candidate") == current_fp:
+                state["tts_candidate_count"] = \
+                    int(state.get("tts_candidate_count", 1)) + 1
+            else:
+                state["tts_candidate"] = current_fp
+                state["tts_candidate_count"] = 1
+            if state["tts_candidate_count"] >= 2:
+                invalid = validate_new()
+                if invalid:
+                    # Keep the old service running on a broken edit.
+                    tts_fail(invalid)
+                else:
+                    restart_or_start()
+except Exception as e:
+    tts["error"] = "supervisor-tts-" + type(e).__name__
+
 fails = 0 if daemon_ok else int(state.get("fails", 0)) + 1
 pending_id = None
 pending_age_secs = None
@@ -266,6 +533,9 @@ if (definition_drift or script_drift) and not dry_run and (
     state["drift_wake_hash"] = drift_hash
     state["script_drift_woken"] = script_drift
     state["drift_wake_at"] = now
+if tts_wake_reason and not wake:
+    wake = True
+    reason = tts_wake_reason
 state["fails"] = fails
 json.dump(state, open(state_file, "w"))
 iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -277,6 +547,8 @@ json.dump({"id": "home-voice-worker-supervisor", "last_run_at": iso,
            "healed_links": healed,
            "definition_drift": [d["id"] for d in definition_drift],
            "script_drift": script_drift,
+           "tts_ok": tts["ok"], "tts_restarted": tts["restarted"],
+           "tts_error": tts["error"], "tts_drift": tts["drift"],
            "result": "condition_met" if wake else "no_condition",
            "last_result": "condition_met" if wake else "no_condition"},
           open(heartbeat, "w"), ensure_ascii=False)
@@ -289,7 +561,7 @@ print(json.dumps({"wake": wake, "reason": reason, "daemon_ok": daemon_ok,
                   "healed_links": healed, "link_drift": link_drift,
                   "heal_errors": heal_errors,
                   "definition_drift": definition_drift,
-                  "script_drift": script_drift,
+                  "script_drift": script_drift, "tts": tts,
                   "fails": fails, "error": error}))
 PY
 )
