@@ -100,6 +100,8 @@ const ja = {
   talkTimingRouteFast: "高速照明",
   talkTimingRouteChoice: "選択経由",
   talkTimingRouteAgent: "エージェント",
+  talkTimingRouteButtonOn: "ボタン点灯",
+  talkTimingRouteButtonOff: "ボタン消灯",
   talkTimingRouteUnknown: "ルート不明",
   talkTimingChoiceShown: "送信→選択表示",
   talkTimingChoiceWait: "選択待ち",
@@ -156,6 +158,18 @@ const ja = {
   reloadDiagLastAlive: "最終生存",
   reloadDiagPrevAlive: "前回ページ",
   reloadDiagBootDetail: "起動詳細",
+  // performance governor (perfGovernor.ts): fixed reason code,
+  // initial/current tier, target fps, frame avg/p95, init and
+  // first-frame times; longtask/heap/context-loss stay on the
+  // boot-detail and quality lines above
+  reloadDiagPerf: "性能ガバナー",
+  reloadDiagPerfReason: "判定",
+  reloadDiagPerfInitTier: "初期段階",
+  reloadDiagPerfTargetFps: "目標fps",
+  reloadDiagPerfLight: "軽量",
+  reloadDiagPerfFrame: "フレーム",
+  reloadDiagPerfInit: "初期化",
+  reloadDiagPerfFirstFrame: "初回フレーム",
   // latest background-agent completion against this boot
   // (reloadDiag.ts): kind, start / result save / bridge-inv
   // arrival / first client sighting, each with its offset
@@ -276,10 +290,10 @@ const ja = {
   lightAccessoryOn: "オン",
   lightAccessoryOff: "オフ",
   lightAccessoryUnreachable: "到達不可",
+  lightSync: "双方向同期",
   lightSyncInterval: "双方向同期の間隔",
   lightSyncIntervalHint:
     "ホームを開いている間、この間隔でリアルの状態を確認して部屋に反映するよ",
-  lightSyncOff: "オフ",
   lightSyncMinutes: (n: number) => `${n}分`,
   lightSyncNow: "今すぐ同期",
   lightLastSync: (time: string) => `最終同期 ${time}`,
@@ -378,6 +392,8 @@ const en: typeof ja = {
   talkTimingRouteFast: "fast light",
   talkTimingRouteChoice: "choice",
   talkTimingRouteAgent: "agent",
+  talkTimingRouteButtonOn: "button on",
+  talkTimingRouteButtonOff: "button off",
   talkTimingRouteUnknown: "route unknown",
   talkTimingChoiceShown: "send→choice shown",
   talkTimingChoiceWait: "choice wait",
@@ -426,6 +442,14 @@ const en: typeof ja = {
   reloadDiagLastAlive: "last alive",
   reloadDiagPrevAlive: "prev page",
   reloadDiagBootDetail: "boot detail",
+  reloadDiagPerf: "perf governor",
+  reloadDiagPerfReason: "reason",
+  reloadDiagPerfInitTier: "initial tier",
+  reloadDiagPerfTargetFps: "target fps",
+  reloadDiagPerfLight: "lightweight",
+  reloadDiagPerfFrame: "frame",
+  reloadDiagPerfInit: "init",
+  reloadDiagPerfFirstFrame: "first frame",
   // latest background-agent completion against this boot
   // (see the Japanese labels above)
   reloadDiagAgentRelation: "agent completion vs boot",
@@ -532,10 +556,10 @@ const en: typeof ja = {
   lightAccessoryOn: "On",
   lightAccessoryOff: "Off",
   lightAccessoryUnreachable: "Unreachable",
+  lightSync: "Two-way sync",
   lightSyncInterval: "Two-way sync interval",
   lightSyncIntervalHint:
     "While Home is open, the real state is checked at this interval and reflected in the room",
-  lightSyncOff: "Off",
   lightSyncMinutes: (n: number) => `${n} min`,
   lightSyncNow: "Sync now",
   lightLastSync: (time: string) => `Last synced ${time}`,

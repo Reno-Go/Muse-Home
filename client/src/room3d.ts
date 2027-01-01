@@ -29,8 +29,17 @@ import { INTERACTION_LINES } from "./lines";
 import {
   diagNoteContextLost,
   diagNoteContextRestored,
+  diagNotePerfFirstFrame,
+  diagNotePerfFrame,
+  diagNotePerfInit,
+  diagNotePerfStep,
   diagNoteQuality,
 } from "./reloadDiag";
+import {
+  FrameGovernor,
+  classifyInitialQuality,
+  type PerfPlan,
+} from "./perfGovernor";
 // NOTE (publishing): assets/character.glb and the space icon (icon.webp)
 // are included only because the room needs them to run. Their
 // redistribution rights are unconfirmed, so exclude both when
@@ -629,7 +638,24 @@ export class RoomScene {
   private elapsed = 0;
   private frameCount = 0;
   private qualityTier = 0;
-  private slowTime = 0;
+  // performance governor (perfGovernor.ts): initial classification
+  // from certain signals only, then measured one-tier step-downs.
+  // The plan bounds fps / pixel ratio / decor update rate so a
+  // software-WebGL or low-end environment stays operable (and an
+  // audit capture can finish) without lowering a normal GPU.
+  private governor: FrameGovernor | null = null;
+  private perfPlan: PerfPlan | null = null;
+  private decorAccum = 0;
+  private lastPerfNoteAt = 0;
+  // lightweight tier (perfGovernor tier 4): idle rendering drops
+  // to the plan's idleFps; any interaction (tap, drag, grab,
+  // poke/pet/dance, lamp switch, keyboard lift) raises the cap
+  // back to targetFps for a few seconds. Starts idle so a
+  // software-rendered open is still-image-like from the first
+  // frame instead of bursting at the active cap.
+  private lastInteractionAt = 0;
+  private effectiveFps = 60;
+  private destroyed = false;
   // quality-tier changes are held while a window is open or a
   // light job runs (setQualityHold from App), and briefly after
   // a light switch, so the drawing buffer is never reallocated
@@ -926,20 +952,43 @@ export class RoomScene {
   private interObs: IntersectionObserver | null = null;
 
   constructor(private container: HTMLElement) {
+    const initStartedAt = performance.now();
     this.reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     // Software WebGL (headless capture, very low-end devices) cannot
     // shade this scene at full quality (~1fps, captures time out), so
-    // probe first and start stepped down there: no MSAA, no cast
-    // shadows (contact discs still ground everything), pixel ratio 1.
-    const probe = document.createElement("canvas").getContext("webgl2");
+    // probe first and let the performance governor classify the
+    // initial tier from certain signals only (software rasteriser,
+    // reported low memory / low CPU). The raw renderer string is
+    // used for this test alone and never recorded or shown; only
+    // the governor's fixed reason code reaches the diagnostic sink.
+    // The probe context is explicitly released: browsers cap live
+    // WebGL contexts, and a leaked probe per mount would eventually
+    // force the real canvas's context out.
+    const probeCanvas = document.createElement("canvas");
+    const probe = probeCanvas.getContext("webgl2");
     const dbg = probe?.getExtension("WEBGL_debug_renderer_info");
     const rendererName = probe && dbg ? String(probe.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : "";
     const softwareGL = /swiftshader|llvmpipe|software/i.test(rendererName);
-    if (softwareGL) this.qualityTier = 3;
+    probe?.getExtension("WEBGL_lose_context")?.loseContext();
+    const nav = navigator as Navigator & { deviceMemory?: number };
+    const plan = classifyInitialQuality({
+      softwareGL,
+      deviceMemoryGb:
+        typeof nav.deviceMemory === "number" ? nav.deviceMemory : null,
+      hardwareConcurrency:
+        typeof navigator.hardwareConcurrency === "number"
+          ? navigator.hardwareConcurrency
+          : null,
+    });
+    this.perfPlan = plan;
+    this.qualityTier = plan.tier;
+    this.governor = new FrameGovernor(plan.tier);
     diagNoteQuality(this.qualityTier);
-    this.renderer = new THREE.WebGLRenderer({ antialias: !softwareGL, alpha: false, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(softwareGL ? 1 : Math.min(window.devicePixelRatio || 1, 1.25));
-    this.renderer.shadowMap.enabled = !softwareGL;
+    this.renderer = new THREE.WebGLRenderer({ antialias: plan.antialias, alpha: false, powerPreference: "high-performance" });
+    this.renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, plan.pixelRatioCap),
+    );
+    this.renderer.shadowMap.enabled = plan.shadows;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.03;
@@ -965,14 +1014,20 @@ export class RoomScene {
       this.onContextRestored,
     );
 
-    // soft studio reflections so glass/metal/wood read as real materials
-    this.pmrem = new THREE.PMREMGenerator(this.renderer);
-    const envScene = new RoomEnvironment();
-    this.envTex = this.pmrem.fromScene(envScene, 0.04).texture;
+    // Soft studio reflections so glass/metal/wood read as real
+    // materials. Skipped at tier >= 2: PMREM generation is a burst
+    // of render-target work during init, and on software/low-end
+    // rendering startup and operability outrank the reflection
+    // (glass/metal simply get no env map there).
+    if (plan.tier < 2) {
+      this.pmrem = new THREE.PMREMGenerator(this.renderer);
+      const envScene = new RoomEnvironment();
+      this.envTex = this.pmrem.fromScene(envScene, 0.04).texture;
+      envScene.dispose();
+    }
     // Not scene.environment: that makes every standard material sample
     // the PMREM cubemap per fragment. Only glass/metal get the env map.
     this.scene.environmentIntensity = 0.24;
-    envScene.dispose();
 
     this.camera = new THREE.PerspectiveCamera(54, 0.8, 0.1, 80);
     // fog sits beyond the pulled-back camera so the far wall stays clear
@@ -1068,8 +1123,8 @@ export class RoomScene {
 
     // lights: window key light, soft fill, hemisphere ambience, warm lamps
     this.scene.add(this.hemi);
-    this.sun.castShadow = true;
-    const shadowSize = 1024;
+    this.sun.castShadow = plan.shadows;
+    const shadowSize = plan.tier >= 2 ? 512 : 1024;
     this.sun.shadow.mapSize.set(shadowSize, shadowSize);
     this.sun.shadow.camera.left = -6;
     this.sun.shadow.camera.right = 6;
@@ -1123,6 +1178,9 @@ export class RoomScene {
       }),
     );
     this.burst.frustumCulled = false;
+    // lightweight tier freezes decor, burst included: hide the
+    // points instead of leaving a static spray after a poke
+    this.burst.visible = plan.decorAnimation;
     this.scene.add(this.burst);
 
     const rainCount = 170;
@@ -1162,6 +1220,16 @@ export class RoomScene {
     this.applyTime(new Date());
     this.placeInitialActivity();
     this.renderOnce();
+    // governor record for the measurement window: fixed reason
+    // code, initial tier, target fps, and how long init took, so
+    // the next audit timeout can be split into init cost vs
+    // sustained frame cost instead of guessed at
+    diagNotePerfInit({
+      reason: plan.reason,
+      initialTier: plan.tier,
+      targetFps: plan.targetFps,
+      initMs: performance.now() - initStartedAt,
+    });
   }
 
   /**
@@ -1214,6 +1282,7 @@ export class RoomScene {
   };
 
   private onContextRestored = () => {
+    if (this.destroyed) return;
     this.contextLost = false;
     diagNoteContextRestored();
     // force the renderer size to be re-applied on the new context
@@ -2387,7 +2456,13 @@ export class RoomScene {
         this.cheekUniforms.uCharSize.value.copy(size);
         for (const mesh of sourceMeshes) {
           this.smoothBack(mesh.geometry as THREE.BufferGeometry, bounds);
-          this.buildFurShells(mesh, bounds, scale);
+          // lightweight tier: no fur shells at all — building them
+          // (decimation + 12 shader programs) is init main-thread
+          // work a software renderer cannot spare, and the solid
+          // model alone keeps the silhouette readable
+          if ((this.perfPlan?.furShells ?? 12) > 0) {
+            this.buildFurShells(mesh, bounds, scale);
+          }
         }
         this.applyFurVisibility();
         this.renderOnce();
@@ -2689,14 +2764,20 @@ export class RoomScene {
 
   /**
    * Adaptive quality sheds fur shells first (evenly spaced, outermost
-   * kept so the silhouette length survives): 12 on a real GPU, 8 on
-   * software rendering / low-end devices.
+   * kept so the silhouette length survives): the count comes from
+   * the governor plan — 12 on a real GPU down to none at the
+   * lightweight tier.
    */
   private applyFurVisibility() {
-    const counts = [12, 10, 8, 5];
-    const want = counts[clamp(this.qualityTier, 0, 3)] as number;
+    const want = this.perfPlan?.furShells ?? 12;
     const total = this.furMeshes.length;
     if (total === 0) return;
+    if (want <= 0) {
+      this.furMeshes.forEach((shell) => {
+        shell.visible = false;
+      });
+      return;
+    }
     const chosen = new Set<number>();
     for (let i = 0; i < want; i++) {
       chosen.add(Math.round((i * (total - 1)) / Math.max(want - 1, 1)));
@@ -3006,6 +3087,7 @@ export class RoomScene {
    * the lift back up from wherever it had eased to.
    */
   setAnchorScreenY(screenY: number | null) {
+    if (screenY !== null) this.noteInteraction();
     if (screenY === null) {
       if (this.anchorScreenY !== null && this.liftCurrent > 0.002) {
         this.liftReturnFrom = this.liftCurrent;
@@ -3186,7 +3268,7 @@ export class RoomScene {
    */
   setQualityHold(held: boolean) {
     this.qualityHeld = held;
-    this.slowTime = 0;
+    this.governor?.resetSlowEvidence();
     if (!held) {
       // Releasing the hold (light job finished / window closed)
       // must not let a tier step land right at that moment:
@@ -3211,14 +3293,16 @@ export class RoomScene {
       return;
     }
     this.lights = { ...lights };
+    this.noteInteraction();
     // only the target moves here; frame() eases the levels.
     // Hold quality changes through the fade as well.
     this.qualityHoldUntil = performance.now() + 900;
-    this.slowTime = 0;
+    this.governor?.resetSlowEvidence();
     this.renderOnce();
   }
 
   poke() {
+    this.noteInteraction();
     this.action = "poke";
     this.actionT = 0;
     if (this.mode === "seated" || this.mode === "mount") {
@@ -3233,12 +3317,14 @@ export class RoomScene {
     this.burstAt(this.headPoint(), 0xfff0c0, 14, 1);
   }
   pet() {
+    this.noteInteraction();
     this.action = "pet";
     this.actionT = 0;
     this.squashVel -= 2.2;
     this.burstAt(this.headPoint(), 0xf4b8c8, 12, 0.8);
   }
   dance() {
+    this.noteInteraction();
     if (this.mode === "seated" || this.mode === "mount") {
       // hop down first, then dance on the floor
       this.pendingDance = true;
@@ -3252,6 +3338,7 @@ export class RoomScene {
     this.burstAt(this.headPoint(), 0xd8ecff, 22, 1.2);
   }
   wigglePlant() {
+    this.noteInteraction();
     this.plantWiggle = 1;
     this.burstAt(new THREE.Vector3(-2.85, 1.25, -1.88), 0xb5d2ba, 10, 0.7);
   }
@@ -3414,6 +3501,7 @@ export class RoomScene {
    * for the UI to handle.
    */
   commandTap(ndcX: number, ndcY: number): TapResult {
+    this.noteInteraction();
     const result = this.tapAt(ndcX, ndcY);
     if (result.kind === "seat" && result.seat) {
       if (result.seat === "bedSit" || result.seat === "bedLie") {
@@ -3576,6 +3664,7 @@ export class RoomScene {
    * throws. Grabbing a seated the character keeps them seated until pulled.
    */
   beginGrab(ndcX: number, ndcY: number): boolean {
+    this.noteInteraction();
     if (this.mode === "mount" || this.mode === "dismount") return false;
     if (this.tapAt(ndcX, ndcY).kind !== "character") return false;
     this.preGrabSeat = this.mode === "seated" ? this.seatKind : null;
@@ -3605,6 +3694,7 @@ export class RoomScene {
   }
 
   dragCharacter(ndcX: number, ndcY: number) {
+    this.noteInteraction();
     if (this.mode !== "grabbed") return;
     const hit = this.floorHit(ndcX, ndcY);
     if (hit) {
@@ -3623,6 +3713,7 @@ export class RoomScene {
    * and the daily rhythm waits a while before moving them again.
    */
   endGrab(): number {
+    this.noteInteraction();
     if (this.mode !== "grabbed") return 0;
     if (this.atSpot && this.pos.distanceTo(this.atSpotPos) > 0.45) {
       this.atSpot = null; // pulled away from the patrol spot
@@ -3682,7 +3773,14 @@ export class RoomScene {
     this.vel.multiplyScalar(0.25);
   }
 
+  /** Mark user interaction: raises the lightweight tier's fps
+   *  cap from idleFps to targetFps for a few seconds. */
+  private noteInteraction() {
+    this.lastInteractionAt = performance.now();
+  }
+
   setDrag(dxPx: number, dyPx: number, active: boolean) {
+    if (active) this.noteInteraction();
     if (active && !this.dragging) {
       this.dragBaseAz = this.camAzTarget;
       this.dragBaseEl = this.camElTarget;
@@ -3696,31 +3794,70 @@ export class RoomScene {
     }
   }
 
+  /**
+   * Render cap for this tick. Only the lightweight tier splits
+   * idle/active: no recent interaction, no drag/grab/action, and
+   * no keyboard lift in flight means the idle cap (~5fps,
+   * still-image-like); anything else gets the active cap so
+   * input stays responsive. Every other tier always uses its
+   * targetFps (idleFps equals it there).
+   */
+  private effectiveTargetFps(now: number): number {
+    const plan = this.perfPlan;
+    if (!plan) return 60;
+    if (plan.idleFps >= plan.targetFps) return plan.targetFps;
+    const active =
+      this.dragging ||
+      this.mode === "grabbed" ||
+      this.mode === "slide" ||
+      this.mode === "mount" ||
+      this.mode === "dismount" ||
+      this.action !== "none" ||
+      this.anchorScreenY !== null ||
+      this.liftReturning() ||
+      now - this.lastInteractionAt < 3000;
+    return active ? plan.targetFps : plan.idleFps;
+  }
+
   // ---------- loop: fixed-step physics + interpolated render ----------
   start() {
-    if (this.running || this.contextLost) return;
+    if (this.running || this.contextLost || this.destroyed) return;
     this.running = true;
     this.lastT = performance.now();
     const loop = (t: number) => {
       if (!this.running) return;
-      // Cap rendering at ~60fps: on 120Hz displays rAF otherwise
-      // renders this full-screen scene twice as often as it can
-      // be seen, doubling GPU/memory pressure for no visible
+      // Cap rendering at the governor plan's target fps (60 on a
+      // normal GPU, less when stepped down): on 120Hz displays rAF
+      // otherwise renders this full-screen scene twice as often as
+      // it can be seen, doubling GPU/memory pressure for no visible
       // gain — the kind of sustained load that gets a webview
-      // reloaded under memory pressure. Physics interpolation
-      // already handles the variable frame dt.
-      if (t - this.lastT < 15) {
+      // reloaded under memory pressure. At low tiers the cap also
+      // leaves main-thread gaps between frames for input and audit
+      // probes. The 1ms epsilon keeps a 60Hz display at 60fps
+      // instead of halving it. Physics interpolation already
+      // handles the variable frame dt.
+      const targetFps = this.effectiveTargetFps(t);
+      this.effectiveFps = targetFps;
+      if (t - this.lastT < 1000 / targetFps - 1) {
         this.raf = requestAnimationFrame(loop);
         return;
       }
-      // clamp long frames (tab switch, GC) so physics never lurches
+      // clamp long frames (tab switch, GC) so physics never
+      // lurches; the lightweight tier's idle frames are ~200ms
+      // apart by design, so its clamp keeps simulation time real
+      // (the character patrols at normal speed, repainted rarely)
       const rawDt = (t - this.lastT) / 1000;
-      const frameDt = clamp(rawDt, 0, 0.1);
+      const frameDt = clamp(
+        rawDt,
+        0,
+        (this.perfPlan?.decorAnimation ?? true) ? 0.1 : 0.25,
+      );
       this.lastT = t;
-      this.adaptQuality(rawDt);
+      this.noteFrameInterval(rawDt * 1000);
       try {
         this.frame(frameDt);
         this.renderer.render(this.scene, this.camera);
+        diagNotePerfFirstFrame(performance.now());
       } catch {
         // keep the loop alive; a single bad frame must not freeze the room
       } finally {
@@ -3741,13 +3878,29 @@ export class RoomScene {
   }
 
   renderOnce() {
-    if (!this.running && !this.contextLost) {
+    if (!this.running && !this.contextLost && !this.destroyed) {
       this.frame(FIXED_DT);
       this.renderer.render(this.scene, this.camera);
+      diagNotePerfFirstFrame(performance.now());
     }
   }
 
+  /**
+   * Release everything this scene owns, exactly once: observers,
+   * listeners, the render loop, and every geometry / material /
+   * texture reachable from the scene graph (shared resources are
+   * collected into sets first, so a texture or material used by
+   * many meshes is disposed once, not per mesh), shadow render
+   * targets, the PMREM generator and its env texture, and the
+   * renderer itself including its GL context — browsers cap live
+   * contexts, so destroy/recreate cycles (remount, audit reload)
+   * must not accumulate contexts or leave a second loop running.
+   * Idempotent: a second destroy, or start/renderOnce after
+   * destroy, is a no-op.
+   */
   destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.charDisposed = true;
     this.stop();
     document.removeEventListener("visibilitychange", this.onVis);
@@ -3760,21 +3913,67 @@ export class RoomScene {
       this.onContextRestored,
     );
     this.resizeObs?.disconnect();
+    this.resizeObs = null;
     this.interObs?.disconnect();
+    this.interObs = null;
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    const textures = new Set<THREE.Texture>();
+    const textureKeys = [
+      "map",
+      "alphaMap",
+      "aoMap",
+      "bumpMap",
+      "displacementMap",
+      "emissiveMap",
+      "envMap",
+      "lightMap",
+      "metalnessMap",
+      "normalMap",
+      "roughnessMap",
+    ] as const;
     this.scene.traverse((obj) => {
-      if (obj instanceof THREE.Mesh || obj instanceof THREE.Points || obj instanceof THREE.LineSegments || obj instanceof THREE.Sprite) {
-        if (obj instanceof THREE.Mesh || obj instanceof THREE.Points || obj instanceof THREE.LineSegments) {
-          obj.geometry.dispose();
+      const mesh = obj as THREE.Mesh;
+      if (mesh.geometry) geometries.add(mesh.geometry);
+      const m = mesh.material as
+        | THREE.Material
+        | THREE.Material[]
+        | undefined;
+      const list = Array.isArray(m) ? m : m ? [m] : [];
+      for (const material of list) {
+        if (materials.has(material)) continue;
+        materials.add(material);
+        const record = material as unknown as Record<string, unknown>;
+        for (const key of textureKeys) {
+          const tex = record[key];
+          if (tex instanceof THREE.Texture) textures.add(tex);
         }
-        const m = (obj as THREE.Mesh).material as THREE.Material | THREE.Material[];
-        if (Array.isArray(m)) m.forEach((x) => x.dispose());
-        else m?.dispose();
+        const uniforms = (
+          material as THREE.ShaderMaterial
+        ).uniforms as Record<string, { value?: unknown }> | undefined;
+        if (uniforms) {
+          for (const uniform of Object.values(uniforms)) {
+            if (uniform?.value instanceof THREE.Texture)
+              textures.add(uniform.value);
+          }
+        }
       }
     });
+    for (const geometry of geometries) geometry.dispose();
+    for (const texture of textures) texture.dispose();
+    for (const material of materials) material.dispose();
     this.sprite.dispose();
-    this.envTex?.dispose();
+    if (this.envTex && !textures.has(this.envTex)) this.envTex.dispose();
+    this.envTex = null;
     this.pmrem?.dispose();
+    this.pmrem = null;
+    if (this.sun.shadow.map) {
+      this.sun.shadow.map.dispose();
+      this.sun.shadow.map = null;
+    }
+    this.renderer.renderLists.dispose();
     this.renderer.dispose();
+    this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
   }
 
@@ -4005,45 +4204,70 @@ export class RoomScene {
   }
 
   /**
-   * Adaptive quality: if frames stay slow for a long stretch
-   * (low-end GPU under load), step the pixel ratio down a
-   * little, then the shadow resolution, so the room stays
-   * smooth instead of freezing. Deliberately conservative: each
-   * step is a visible whole-room change (the drawing buffer is
-   * reallocated / shadows redraw), so a brief slow patch — model
-   * loading, a voice chunk arriving, a window opening — must
-   * never trigger one, and shadows are never switched off
-   * mid-session (that recompiles every material: a freeze and
-   * flash). Software WebGL still starts fully stepped down
-   * (tier 3 in the constructor), where capturability matters
-   * more than the switch being seen.
+   * Performance governor feed: every rendered frame's interval
+   * goes to the governor (perfGovernor.ts), which asks for a
+   * one-tier step-down only after the average and p95 frame
+   * times have both stayed slow for a sustained stretch.
+   * Deliberately conservative: each step is a visible whole-room
+   * change (the drawing buffer is reallocated / shadows redraw),
+   * so a brief slow patch — model loading, a voice chunk
+   * arriving, a window opening — must never trigger one, and
+   * shadows are never switched off mid-session (that recompiles
+   * every material: a freeze and flash); tiers 3-4 reached by
+   * measurement shed fps/pixels/decor/fur instead. Software
+   * WebGL still starts at the lightweight tier (constructor),
+   * where capturability matters more than the switch being seen.
+   * Quality never steps back up within a session.
    */
-  private adaptQuality(rawDt: number) {
-    if (this.qualityTier >= 2 || rawDt <= 0 || rawDt > 2) return;
+  private noteFrameInterval(intervalMs: number) {
+    const governor = this.governor;
+    if (!governor) return;
     // never step the tier while a window is open, a light job
     // runs, or a lamp fade is settling: the buffer realloc /
     // shadow redraw would flicker the whole room exactly when
     // the user is looking at the change they just made. The
-    // slow-frame evidence is discarded, so a step after the
-    // hold needs a fresh sustained slow stretch.
-    if (this.qualityHeld || performance.now() < this.qualityHoldUntil) {
-      this.slowTime = 0;
-      return;
+    // governor discards the slow evidence while held, so a step
+    // after the hold needs a fresh sustained slow stretch.
+    const held =
+      this.qualityHeld || performance.now() < this.qualityHoldUntil;
+    const plan = governor.noteFrame(intervalMs, held);
+    // frame summary for the measurement window, at most once a
+    // second, into the plain diagnostic sink — no React state,
+    // no refetch, so measuring cannot cause a redraw
+    const now = performance.now();
+    // periodic diagnostic writes are minimal at the lightweight
+    // tier (every 5s, matching its idle repaint rate)
+    const noteEveryMs =
+      (this.perfPlan?.decorAnimation ?? true) ? 1000 : 5000;
+    if (now - this.lastPerfNoteAt >= noteEveryMs) {
+      this.lastPerfNoteAt = now;
+      const summary = governor.summary();
+      diagNotePerfFrame({
+        avgMs: summary.avgMs,
+        p95Ms: summary.p95Ms,
+        // effective cap (idle ~5 at the lightweight tier), so
+        // the frame average is read against the cap that caused
+        // it, not mistaken for a stall
+        targetFps: this.effectiveFps,
+      });
     }
-    if (rawDt > 0.05) this.slowTime += rawDt;
-    else this.slowTime = Math.max(0, this.slowTime - rawDt * 2);
-    if (this.slowTime < 5) return;
-    this.slowTime = 0;
-    this.qualityTier++;
+    if (!plan) return;
+    this.perfPlan = plan;
+    if (!plan.decorAnimation) this.burst.visible = false;
+    this.qualityTier = plan.tier;
     diagNoteQuality(this.qualityTier);
+    diagNotePerfStep(plan.targetFps);
     this.applyFurVisibility();
-    if (this.qualityTier === 1) {
-      // one gentle step (1.25 → 1.1), never an increase
-      this.renderer.setPixelRatio(
-        Math.min(this.renderer.getPixelRatio(), 1.1),
-      );
+    // pixel ratio only ever steps down, never up
+    const nextRatio = Math.min(
+      this.renderer.getPixelRatio(),
+      plan.pixelRatioCap,
+    );
+    if (nextRatio !== this.renderer.getPixelRatio()) {
+      this.renderer.setPixelRatio(nextRatio);
       this.resize();
-    } else if (this.qualityTier === 2) {
+    }
+    if (plan.tier === 2) {
       this.sun.shadow.mapSize.set(512, 512);
       if (this.sun.shadow.map) {
         this.sun.shadow.map.dispose();
@@ -4057,11 +4281,28 @@ export class RoomScene {
     this.elapsed += frameDt;
     const t = this.elapsed;
     const calm = this.reduced ? 0.35 : 1;
+    // Decorative updates (curtains, clouds, particles, weather)
+    // run every Nth frame at stepped-down tiers, advancing by the
+    // accumulated dt so their speed is unchanged; camera, lamps,
+    // and character physics always run every frame. This bounds
+    // per-frame CPU on software/low-end rendering without
+    // touching how the room or character moves.
+    const decorEvery = this.perfPlan?.decorEvery ?? 1;
+    const decorAnimation = this.perfPlan?.decorAnimation ?? true;
+    this.decorAccum += frameDt;
+    // lightweight tier: decor animation is frozen outright
+    // (curtains/clouds/particles/weather keep their last pose);
+    // camera, lamps, and character still update every frame
+    const decorDue =
+      decorAnimation &&
+      (decorEvery <= 1 || this.frameCount % decorEvery === 0);
+    const decorDt = this.decorAccum;
+    if (decorDue) this.decorAccum = 0;
 
     // camera: critically-damped-feeling follow, gentle idle drift.
     // The whole room is in frame now, so the view only leans slightly
     // toward whichever seat the character occupies on narrow (phone) framing.
-    const idleAz = Math.sin(t * 0.1) * 0.012 * calm;
+    const idleAz = decorAnimation ? Math.sin(t * 0.1) * 0.012 * calm : 0;
     this.camAz = damp(this.camAz, this.camAzTarget + (this.dragging ? 0 : idleAz), this.dragging ? 9 : 2.2, frameDt);
     this.camEl = damp(this.camEl, this.camElTarget, this.dragging ? 9 : 1.5, frameDt);
     const narrow = clamp((1.05 - this.camera.aspect) / 0.6, 0, 1);
@@ -4109,7 +4350,7 @@ export class RoomScene {
     }
 
     // curtains: travelling waves down the cloth
-    for (let ci = 0; ci < this.curtains.length; ci++) {
+    for (let ci = 0; decorDue && ci < this.curtains.length; ci++) {
       const { pivot, mesh, base } = this.curtains[ci] as { pivot: THREE.Group; mesh: THREE.Mesh; base: Float32Array };
       const posAttr = mesh.geometry.attributes.position as THREE.BufferAttribute;
       const arr = posAttr.array as Float32Array;
@@ -4129,29 +4370,50 @@ export class RoomScene {
     if (this.marker.visible || this.objectMarkActive) {
       if (t > this.markerUntil) this.hideMarker();
       else {
-        const pulse = 1 + Math.sin(t * 6) * 0.09 * calm;
+        const pulse = decorAnimation
+          ? 1 + Math.sin(t * 6) * 0.09 * calm
+          : 1;
         this.marker.scale.set(pulse, 1, pulse);
-        this.markerMat.opacity = 0.72 + Math.sin(t * 6) * 0.2;
+        this.markerMat.opacity = decorAnimation
+          ? 0.72 + Math.sin(t * 6) * 0.2
+          : 0.72;
         // the tapped object breathes with a warm glow until arrival
         const fade = this.objectMarkFade();
         this.objectMark.visible = fade > 0.02;
         this.objectMarkMat.opacity =
-          (0.38 + Math.sin(t * 6) * 0.14 * calm) * fade;
+          (decorAnimation
+            ? 0.38 + Math.sin(t * 6) * 0.14 * calm
+            : 0.38) * fade;
       }
     }
     this.plantWiggle = Math.max(0, this.plantWiggle - frameDt * 1.3);
-    this.plantGroup.rotation.z =
-      Math.sin(t * 0.85) * 0.01 * calm + Math.sin(t * 15) * 0.045 * this.plantWiggle;
-    this.plantGroup.rotation.x = Math.cos(t * 0.7) * 0.008 * calm;
-    for (const cloud of this.clouds) {
-      cloud.position.x += frameDt * 0.07 * calm;
+    if (decorAnimation) {
+      this.plantGroup.rotation.z =
+        Math.sin(t * 0.85) * 0.01 * calm + Math.sin(t * 15) * 0.045 * this.plantWiggle;
+      this.plantGroup.rotation.x = Math.cos(t * 0.7) * 0.008 * calm;
+    }
+    for (const cloud of decorDue ? this.clouds : []) {
+      cloud.position.x += decorDt * 0.07 * calm;
       if (cloud.position.x > 8) cloud.position.x = -8;
     }
-    (this.seaMat.uniforms.time as { value: number }).value = t;
+    if (decorAnimation) {
+      (this.seaMat.uniforms.time as { value: number }).value = t;
+    }
+    const lampLevelsBefore = { ...this.lampLevels };
     this.easeLampLevels(frameDt);
-    this.updateLamp(t);
+    // lamp flicker is decor: at the lightweight tier the lamp
+    // state is written only while a fade is actually easing
+    // (applyTime also writes it on clock/weather changes)
+    if (
+      decorAnimation ||
+      (["bed", "sofa", "floor", "main"] as const).some(
+        (c) => this.lampLevels[c] !== lampLevelsBefore[c],
+      )
+    ) {
+      this.updateLamp(decorAnimation ? t : 0);
+    }
 
-    if (this.weather === "thunder") {
+    if (decorAnimation && this.weather === "thunder") {
       if (t > this.nextThunder) {
         this.thunderFlash = 1;
         this.nextThunder = t + rand(6, 13);
@@ -4160,63 +4422,68 @@ export class RoomScene {
       this.hemi.intensity += this.thunderFlash * 0.45;
     }
 
-    // dust motes
-    for (let i = 0; i < this.motePos.length / 3; i++) {
-      const yi = i * 3 + 1;
-      this.motePos[yi] = (this.motePos[yi] ?? 0) + frameDt * 0.045 * calm;
-      this.motePos[i * 3] = (this.motePos[i * 3] ?? 0) + Math.sin(t * 0.55 + i * 1.3) * frameDt * 0.018;
-      if ((this.motePos[yi] ?? 0) > 3.6) this.motePos[yi] = 0.15;
-    }
-    (this.motes.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-
-    if (this.rain.visible) {
-      for (let i = 0; i < this.rainPos.length / 6; i++) {
-        const o = i * 6;
-        const fall = frameDt * 5.4;
-        this.rainPos[o + 1] = (this.rainPos[o + 1] ?? 0) - fall;
-        this.rainPos[o + 4] = (this.rainPos[o + 4] ?? 0) - fall;
-        if ((this.rainPos[o + 1] ?? 0) < 0.15) {
-          const y = rand(3.8, 4.6);
-          this.rainPos[o + 1] = y;
-          this.rainPos[o + 4] = y - 0.24;
-          this.rainPos[o] = rand(-2.8, 2.4);
-          this.rainPos[o + 3] = (this.rainPos[o] ?? 0) - 0.035;
-        }
+    if (decorDue) {
+      // dust motes
+      for (let i = 0; i < this.motePos.length / 3; i++) {
+        const yi = i * 3 + 1;
+        this.motePos[yi] = (this.motePos[yi] ?? 0) + decorDt * 0.045 * calm;
+        this.motePos[i * 3] = (this.motePos[i * 3] ?? 0) + Math.sin(t * 0.55 + i * 1.3) * decorDt * 0.018;
+        if ((this.motePos[yi] ?? 0) > 3.6) this.motePos[yi] = 0.15;
       }
-      (this.rain.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-    }
-    if (this.snow.visible) {
-      for (let i = 0; i < this.snowPos.length / 3; i++) {
+      (this.motes.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+
+      if (this.rain.visible) {
+        for (let i = 0; i < this.rainPos.length / 6; i++) {
+          const o = i * 6;
+          const fall = decorDt * 5.4;
+          this.rainPos[o + 1] = (this.rainPos[o + 1] ?? 0) - fall;
+          this.rainPos[o + 4] = (this.rainPos[o + 4] ?? 0) - fall;
+          if ((this.rainPos[o + 1] ?? 0) < 0.15) {
+            const y = rand(3.8, 4.6);
+            this.rainPos[o + 1] = y;
+            this.rainPos[o + 4] = y - 0.24;
+            this.rainPos[o] = rand(-2.8, 2.4);
+            this.rainPos[o + 3] = (this.rainPos[o] ?? 0) - 0.035;
+          }
+        }
+        (this.rain.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      }
+      if (this.snow.visible) {
+        for (let i = 0; i < this.snowPos.length / 3; i++) {
+          const o = i * 3;
+          this.snowPos[o + 1] = (this.snowPos[o + 1] ?? 0) - decorDt * 0.45;
+          this.snowPos[o] = (this.snowPos[o] ?? 0) + Math.sin(t * 1.25 + i * 1.7) * decorDt * 0.12;
+          if ((this.snowPos[o + 1] ?? 0) < 0.1) {
+            this.snowPos[o + 1] = rand(4, 4.7);
+            this.snowPos[o] = rand(-3, 2.6);
+          }
+        }
+        (this.snow.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      }
+
+      // burst particles with gravity + drag
+      for (let i = 0; i < this.burstLife.length; i++) {
+        if ((this.burstLife[i] ?? 0) >= (this.burstMax[i] ?? 1)) continue;
+        this.burstLife[i] = (this.burstLife[i] ?? 0) + decorDt;
         const o = i * 3;
-        this.snowPos[o + 1] = (this.snowPos[o + 1] ?? 0) - frameDt * 0.45;
-        this.snowPos[o] = (this.snowPos[o] ?? 0) + Math.sin(t * 1.25 + i * 1.7) * frameDt * 0.12;
-        if ((this.snowPos[o + 1] ?? 0) < 0.1) {
-          this.snowPos[o + 1] = rand(4, 4.7);
-          this.snowPos[o] = rand(-3, 2.6);
-        }
+        this.burstVel[o + 1] = (this.burstVel[o + 1] ?? 0) - decorDt * 0.6;
+        const dragF = Math.exp(-1.6 * decorDt);
+        this.burstVel[o] = (this.burstVel[o] ?? 0) * dragF;
+        this.burstVel[o + 2] = (this.burstVel[o + 2] ?? 0) * dragF;
+        this.burstPos[o] = (this.burstPos[o] ?? 0) + (this.burstVel[o] ?? 0) * decorDt;
+        this.burstPos[o + 1] = (this.burstPos[o + 1] ?? 0) + (this.burstVel[o + 1] ?? 0) * decorDt;
+        this.burstPos[o + 2] = (this.burstPos[o + 2] ?? 0) + (this.burstVel[o + 2] ?? 0) * decorDt;
+        if ((this.burstLife[i] ?? 0) >= (this.burstMax[i] ?? 1)) this.burstPos[o + 1] = -50;
       }
-      (this.snow.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (this.burst.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      (this.burst.geometry.attributes.color as THREE.BufferAttribute).needsUpdate = true;
     }
-
-    // burst particles with gravity + drag
-    for (let i = 0; i < this.burstLife.length; i++) {
-      if ((this.burstLife[i] ?? 0) >= (this.burstMax[i] ?? 1)) continue;
-      this.burstLife[i] = (this.burstLife[i] ?? 0) + frameDt;
-      const o = i * 3;
-      this.burstVel[o + 1] = (this.burstVel[o + 1] ?? 0) - frameDt * 0.6;
-      const dragF = Math.exp(-1.6 * frameDt);
-      this.burstVel[o] = (this.burstVel[o] ?? 0) * dragF;
-      this.burstVel[o + 2] = (this.burstVel[o + 2] ?? 0) * dragF;
-      this.burstPos[o] = (this.burstPos[o] ?? 0) + (this.burstVel[o] ?? 0) * frameDt;
-      this.burstPos[o + 1] = (this.burstPos[o + 1] ?? 0) + (this.burstVel[o + 1] ?? 0) * frameDt;
-      this.burstPos[o + 2] = (this.burstPos[o + 2] ?? 0) + (this.burstVel[o + 2] ?? 0) * frameDt;
-      if ((this.burstLife[i] ?? 0) >= (this.burstMax[i] ?? 1)) this.burstPos[o + 1] = -50;
-    }
-    (this.burst.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-    (this.burst.geometry.attributes.color as THREE.BufferAttribute).needsUpdate = true;
 
     // ---- character physics: fixed substeps, then interpolate for render
-    this.accumulator = Math.min(this.accumulator + frameDt, FIXED_DT * 14);
+    this.accumulator = Math.min(
+      this.accumulator + frameDt,
+      decorAnimation ? FIXED_DT * 14 : 0.25,
+    );
     while (this.accumulator >= FIXED_DT) {
       this.prevPos.copy(this.pos);
       this.prevY = this.y;

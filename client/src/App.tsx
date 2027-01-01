@@ -106,15 +106,25 @@ const FIELDS = actionFields<typeof Actions>();
 // (inference → TTS → save → playback), chat light fast
 // (job start → reply save, HomeKit job completing after the
 // reply), chat light choice (choice shown → pick wait →
-// pick → save, the wait never read as processing), and
-// background agent (spawn → agent → TTS → save → playback).
+// pick → save, the wait never read as processing),
+// background agent (spawn → agent → TTS → save → playback),
+// and button light on/off (tap → room flip + real-light
+// job start → fixed-line save, the same spans as chat
+// light fast; "send" there is the tap).
 // Voice spans (privileged TTS daemon route, worker wait 0;
 // insurance queue claim/write-back; device-voice fallback
 // failure code) ride on every route alike. Unmeasured spans
 // are null and shown as "—", never estimated; a still-running
 // real-light job shows as running, never as finished.
 interface TalkTimings {
-  route: "inference" | "chat-light-fast" | "chat-light-choice" | "agent" | null;
+  route:
+    | "inference"
+    | "chat-light-fast"
+    | "chat-light-choice"
+    | "agent"
+    | "button-light-on"
+    | "button-light-off"
+    | null;
   voiceRequested: boolean;
   sentAt: string;
   spawnedAt: string | null;
@@ -192,7 +202,11 @@ function formatTalkTimings(
           ? UI.talkTimingRouteChoice
           : timings.route === "agent"
             ? UI.talkTimingRouteAgent
-            : UI.talkTimingRouteUnknown;
+            : timings.route === "button-light-on"
+              ? UI.talkTimingRouteButtonOn
+              : timings.route === "button-light-off"
+                ? UI.talkTimingRouteButtonOff
+                : UI.talkTimingRouteUnknown;
   const parts: string[] = [];
   // Route-specific head spans: only the spans this route
   // actually has, so a fast-route reply is not a row of "—"
@@ -206,7 +220,9 @@ function formatTalkTimings(
   }
   if (
     timings.route === "chat-light-fast" ||
-    timings.route === "chat-light-choice"
+    timings.route === "chat-light-choice" ||
+    timings.route === "button-light-on" ||
+    timings.route === "button-light-off"
   ) {
     // real-light job: start span, then its own span once it
     // lands — "running" (span still null) until then, and a
@@ -1303,6 +1319,7 @@ type LightJobResult = NonNullable<LightJobData["lastResult"]>;
 let lastConfigForApp: {
   available: boolean;
   realLink: boolean;
+  syncEnabled: boolean;
   syncIntervalMin: number;
   linksCount: number;
 } | null = null;
@@ -1312,6 +1329,7 @@ function selectLightConfigForApp(data: LightConfigData) {
   const next = {
     available: data.available,
     realLink: data.realLink,
+    syncEnabled: data.syncEnabled,
     syncIntervalMin: data.syncIntervalMin,
     linksCount,
   };
@@ -1319,6 +1337,7 @@ function selectLightConfigForApp(data: LightConfigData) {
     lastConfigForApp &&
     lastConfigForApp.available === next.available &&
     lastConfigForApp.realLink === next.realLink &&
+    lastConfigForApp.syncEnabled === next.syncEnabled &&
     lastConfigForApp.syncIntervalMin === next.syncIntervalMin &&
     lastConfigForApp.linksCount === next.linksCount
   ) {
@@ -2476,27 +2495,74 @@ const LightRealLinkSection = memo(function LightRealLinkSection({
 });
 
 const LightSyncSection = memo(function LightSyncSection({
+  syncEnabled,
   syncIntervalMin,
   lastSyncAt,
   realLink,
   jobRunning,
   syncPending,
+  togglePending,
   intervalPending,
+  onSetSyncEnabled,
   onSetSyncInterval,
   onSyncNow,
 }: {
+  syncEnabled: boolean;
   syncIntervalMin: number;
   lastSyncAt: string | null;
   realLink: boolean;
   jobRunning: boolean;
   syncPending: boolean;
+  togglePending: boolean;
   intervalPending: boolean;
+  onSetSyncEnabled: (enabled: boolean) => void;
   onSetSyncInterval: (minutes: number) => void;
   onSyncNow: () => void;
 }) {
   diagNoteRender("lightSync");
+  const handleToggle = useCallback(
+    () => onSetSyncEnabled(!syncEnabled),
+    [onSetSyncEnabled, syncEnabled],
+  );
+  // the stored interval is normally one of the choices, but
+  // keep a value set any other way visible instead of letting
+  // the select silently show the first option
+  const intervalOptions = [1, 3, 5, 10, 30].includes(syncIntervalMin)
+    ? [1, 3, 5, 10, 30]
+    : [syncIntervalMin, 1, 3, 5, 10, 30];
   return (
                 <div className="pb-1 pt-2">
+                  {/* title + hint on the left, toggle on the
+                      right — the same shape as the real-link
+                      row above. The hint stays under the title
+                      whether the toggle is on or off, so
+                      flipping it never moves the explanation;
+                      only the controls below appear/disappear */}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-[14px] font-light tracking-[0.05em]">
+                        {UI.lightSync}
+                      </p>
+                      <p className="mt-0.5 text-[11px] font-light leading-relaxed tracking-[0.04em] text-white/65">
+                        {UI.lightSyncIntervalHint}
+                      </p>
+                    </div>
+                    <LightSwitch
+                      checked={syncEnabled}
+                      label={UI.lightToggleAria(UI.lightSync)}
+                      disabled={togglePending}
+                      onToggle={handleToggle}
+                    />
+                  </div>
+                  {/* interval select and the manual sync button
+                      show only while the toggle is on, nested
+                      under it along a guide line (like the
+                      lamps under "all") so they read as the
+                      toggle's own settings; the chosen
+                      interval is kept while off, so turning
+                      it back on restores it */}
+                  {syncEnabled && (
+                    <div className="ml-1 mt-3 border-l border-white/20 pl-3">
                   <div className="flex items-center justify-between gap-3">
                     <p className="text-[12px] font-light tracking-[0.06em] text-white/85">
                       {UI.lightSyncInterval}
@@ -2510,18 +2576,13 @@ const LightSyncSection = memo(function LightSyncSection({
                       }
                       className="rounded-full border border-white/30 bg-white/85 px-3 py-1.5 text-[12px] font-light tracking-[0.03em] text-[#2c4f73] outline-none disabled:opacity-50"
                     >
-                      {[0, 1, 3, 5, 10, 30].map((n) => (
+                      {intervalOptions.map((n) => (
                         <option key={n} value={n}>
-                          {n === 0
-                            ? UI.lightSyncOff
-                            : UI.lightSyncMinutes(n)}
+                          {UI.lightSyncMinutes(n)}
                         </option>
                       ))}
                     </select>
                   </div>
-                  <p className="mt-1 text-[11px] font-light leading-relaxed tracking-[0.04em] text-white/65">
-                    {UI.lightSyncIntervalHint}
-                  </p>
                   <div className="mt-2 flex items-center justify-between gap-3">
                     <p className="min-w-0 text-[11px] font-light tracking-[0.04em] text-white/60">
                       {lastSyncAt
@@ -2539,6 +2600,8 @@ const LightSyncSection = memo(function LightSyncSection({
                       {UI.lightSyncNow}
                     </button>
                   </div>
+                    </div>
+                  )}
                 </div>
   );
 });
@@ -2603,8 +2666,10 @@ const LightNoteSection = memo(function LightNoteSection({
  * opening it never moves the buttons. The room's four circuits
  * (plus the master "all" switch), each lamp row expanding to
  * its HomeKit link toggles, then the real-link toggle with
- * the bidirectional sync area under it (interval, last-sync
- * time, and the manual sync button together). Accessory
+ * the bidirectional sync area under it (its own on/off
+ * toggle with the explanation under its title in both
+ * states; the interval select, last-sync time, and manual
+ * sync button show only while that toggle is on). Accessory
  * discovery (pulling the HomeKit light list in) is the
  * header button instead.
  * Content scrolls inside the window; the header with the close
@@ -2683,6 +2748,21 @@ const LightWindow = memo(function LightWindow({
     onSuccess: (_result, enabled) => {
       queryClient.setQueryData<LightConfigData>(LIGHT_CONFIG_KEY, (old) =>
         old && old.realLink !== enabled ? { ...old, realLink: enabled } : old,
+      );
+    },
+    onError: () => onLightNote(UI.lightStartFailed),
+  });
+  const syncEnabledMut = useMutation({
+    // partial updates only: opt out of the SDK mutation cache
+    // marking every query stale on success (that made the next
+    // observer mount refetch unrelated windows)
+    meta: { skipAutoInvalidate: true },
+    mutationFn: (enabled: boolean) => api.setSyncEnabled({ enabled }),
+    onSuccess: (_result, enabled) => {
+      queryClient.setQueryData<LightConfigData>(LIGHT_CONFIG_KEY, (old) =>
+        old && old.syncEnabled !== enabled
+          ? { ...old, syncEnabled: enabled }
+          : old,
       );
     },
     onError: () => onLightNote(UI.lightStartFailed),
@@ -2809,6 +2889,11 @@ const LightWindow = memo(function LightWindow({
   const onSetRealLink = useCallback(
     (enabled: boolean) => setRealLink(enabled),
     [setRealLink],
+  );
+  const setSyncEnabled = syncEnabledMut.mutate;
+  const onSetSyncEnabled = useCallback(
+    (enabled: boolean) => setSyncEnabled(enabled),
+    [setSyncEnabled],
   );
   const setSyncInterval = syncIntervalMut.mutate;
   const onSetSyncInterval = useCallback(
@@ -2999,18 +3084,24 @@ const LightWindow = memo(function LightWindow({
                 {configData?.available && (
                 <>
                 {/* bidirectional sync area, directly under the
-                    real-link toggle: on/off + interval, the
-                    last-sync time, and the manual "今すぐ同期"
-                    button together here — not in the header,
+                    real-link toggle: its own on/off toggle
+                    with the explanation under its title in
+                    both states, and only while it is on, the
+                    interval select, the last-sync time, and
+                    the manual "今すぐ同期" button nested
+                    below together here — not in the header,
                     whose button fetches the HomeKit light
                     list instead (see the header comment) */}
                 <LightSyncSection
+                  syncEnabled={configData.syncEnabled}
                   syncIntervalMin={configData.syncIntervalMin}
                   lastSyncAt={configData.lastSyncAt}
                   realLink={configData.realLink}
                   jobRunning={jobPending !== null}
                   syncPending={syncNowMut.isPending}
+                  togglePending={syncEnabledMut.isPending}
                   intervalPending={syncIntervalMut.isPending}
+                  onSetSyncEnabled={onSetSyncEnabled}
                   onSetSyncInterval={onSetSyncInterval}
                   onSyncNow={onSyncNow}
                 />
@@ -4005,6 +4096,40 @@ export function App() {
       diagNoteEvent(next.diag ? "win-diag-open" : "win-diag-close");
     journalWindowsRef.current = next;
   }, [lightOpen, historyOpen, approvalWindow, lightChoice, diagOn]);
+  // character voice toggle: the choice is remembered on
+  // this device; the ref lets the light toggles and speak()
+  // check it without stale closures. Declared here, before
+  // the light toggles, because a light tap must know
+  // synchronously (inside the gesture) whether to prime
+  // the audio and ask the server for the fixed line.
+  const [voiceOn, setVoiceOn] = useState<boolean>(() =>
+    readVoicePreference(),
+  );
+  const voiceOnRef = useRef(voiceOn);
+  // Light-button on/off fixed line, spoken exactly like a
+  // chat fixed reply (see saveButtonLightVoice in
+  // actions.ts): begin() runs inside the tap gesture —
+  // new voice session (the latest operation wins over any
+  // earlier reply voice), audio/device-voice priming, "…"
+  // bubble — and returns the session; settle() then waits
+  // on the talkReply long poll for the saved line + voice
+  // and plays it through the same speakTalkResult path.
+  // cancel() supersedes a still-pending/playing button
+  // line when a later toggle speaks nothing (voice off /
+  // lights unavailable), so a stale line never plays late
+  // and "…" never lingers; a later speaking toggle
+  // supersedes through begin()'s new session instead. The
+  // handlers are assigned below, once the talk wait/play
+  // helpers exist (the resumeTalkRef pattern).
+  const buttonLightVoiceRef = useRef<{
+    begin: () => number;
+    settle: (talkRequestId: number | null, session: number) => void;
+    cancel: () => void;
+  } | null>(null);
+  // the live button line's session / talk row, so a
+  // non-speaking toggle can supersede exactly it
+  const buttonVoiceSessionRef = useRef<number | null>(null);
+  const buttonVoiceRequestIdRef = useRef<number | null>(null);
   const [roomLights, setRoomLights] = useState<RoomLights>({
     bed: true,
     sofa: true,
@@ -4084,8 +4209,20 @@ export function App() {
     // marking every query stale on success (that made the next
     // observer mount refetch unrelated windows)
     meta: { skipAutoInvalidate: true },
-    mutationFn: (v: { circuit: RoomLightCircuit; on: boolean }) =>
-      api.setRoomLight(v),
+    mutationFn: (v: {
+      circuit: RoomLightCircuit;
+      on: boolean;
+      // voice session begun in the tap gesture for an
+      // on/off fixed line; null = no line (voice off or
+      // lights unavailable)
+      voiceSession: number | null;
+    }) =>
+      api.setRoomLight({
+        circuit: v.circuit,
+        on: v.on,
+        lang: LANG,
+        voiceOn: v.voiceSession !== null,
+      }),
     onSuccess: (result, variables) => {
       // partial update from the mutation result alone: the room
       // was already flipped optimistically, and a started job
@@ -4112,17 +4249,51 @@ export function App() {
         setLightNote(UI.lightStartFailed);
       else if (result.realStatus === "no-links")
         setLightNote(UI.lightNoLinksHint);
+      // the on/off fixed line (when one was saved):
+      // wait/play it through the chat reply path; a null id
+      // drops the "…" the tap put up
+      if (variables.voiceSession !== null)
+        buttonLightVoiceRef.current?.settle(
+          result.talkRequestId,
+          variables.voiceSession,
+        );
     },
-    onError: () => setLightNote(UI.lightStartFailed),
+    onError: (_error, variables) => {
+      setLightNote(UI.lightStartFailed);
+      if (variables.voiceSession !== null)
+        buttonLightVoiceRef.current?.settle(
+          null,
+          variables.voiceSession,
+        );
+    },
   });
+  // Decide the fixed-line voice for one toggle, inside the
+  // tap gesture: switching on or off with the voice on
+  // (and the lights available — a non-owner's local-only
+  // toggle speaks nothing) begins a session and primes the
+  // audio so the generated line can play when it arrives;
+  // the new session supersedes any earlier button line
+  // still pending or playing (rapid on→off / off→on), so
+  // it never speaks late. Voice off (or lights
+  // unavailable) begins nothing, shows no extra bubble,
+  // and cancels any earlier button line so its "…" or
+  // playback cannot outlive this toggle.
+  const buttonLightVoiceSession = (): number | null => {
+    if (!lightsAvailable || !voiceOnRef.current) {
+      buttonLightVoiceRef.current?.cancel();
+      return null;
+    }
+    return buttonLightVoiceRef.current?.begin() ?? null;
+  };
   const toggleLightImpl = (circuit: RoomLightCircuit) => {
     diagNoteLightOpStart(`${UI.lightJobTimingSet}:${circuit}`);
     const on = !roomLightsRef.current[circuit];
     lastLocalLightAtRef.current = Date.now();
     setRoomLights((prev) => ({ ...prev, [circuit]: on }));
     setLightNote("");
+    const voiceSession = buttonLightVoiceSession();
     if (lightsAvailable) {
-      setRoomLightMut.mutate({ circuit, on });
+      setRoomLightMut.mutate({ circuit, on, voiceSession });
     }
   };
   const toggleLightRef = useRef(toggleLightImpl);
@@ -4139,8 +4310,13 @@ export function App() {
     // marking every query stale on success (that made the next
     // observer mount refetch unrelated windows)
     meta: { skipAutoInvalidate: true },
-    mutationFn: (on: boolean) => api.setAllRoomLights({ on }),
-    onSuccess: (result) => {
+    mutationFn: (v: { on: boolean; voiceSession: number | null }) =>
+      api.setAllRoomLights({
+        on: v.on,
+        lang: LANG,
+        voiceOn: v.voiceSession !== null,
+      }),
+    onSuccess: (result, variables) => {
       seedLightRoom(queryClient, roomLightsRef.current);
       if (result.realStatus === "pending" && result.requestId !== null) {
         seedLightJobPending(queryClient, {
@@ -4163,8 +4339,20 @@ export function App() {
         setLightNote(UI.lightStartFailed);
       else if (result.realStatus === "no-links")
         setLightNote(UI.lightNoLinksHint);
+      if (variables.voiceSession !== null)
+        buttonLightVoiceRef.current?.settle(
+          result.talkRequestId,
+          variables.voiceSession,
+        );
     },
-    onError: () => setLightNote(UI.lightStartFailed),
+    onError: (_error, variables) => {
+      setLightNote(UI.lightStartFailed);
+      if (variables.voiceSession !== null)
+        buttonLightVoiceRef.current?.settle(
+          null,
+          variables.voiceSession,
+        );
+    },
   });
   const allLightsOn =
     roomLights.bed && roomLights.sofa && roomLights.floor && roomLights.main;
@@ -4176,8 +4364,9 @@ export function App() {
     lastLocalLightAtRef.current = Date.now();
     setRoomLights({ bed: on, sofa: on, floor: on, main: on });
     setLightNote("");
+    const voiceSession = buttonLightVoiceSession();
     if (lightsAvailable) {
-      setAllRoomLightsMut.mutate(on);
+      setAllRoomLightsMut.mutate({ on, voiceSession });
     }
   };
   const toggleAllLightsRef = useRef(toggleAllLightsImpl);
@@ -4299,17 +4488,21 @@ export function App() {
   }, []);
   const closeHistoryWindow = useCallback(() => setHistoryOpen(false), []);
   const closeLightWindow = useCallback(() => setLightOpen(false), []);
-  // Bidirectional sync while the page is open: at the configured
-  // interval (and once on open / when real link turns on, if the
-  // last sync is older than the interval — the server decides),
-  // ask the agent to re-read the linked HomeKit lights so the
-  // room follows the real state. Skipped while hidden.
+  // Bidirectional sync while the page is open: only while its
+  // own toggle is on, at the configured interval (and once on
+  // open / when real link or the sync toggle turns on, if the
+  // last sync is older than the interval — the server
+  // decides), ask the agent to re-read the linked HomeKit
+  // lights so the room follows the real state. Skipped while
+  // hidden.
   const lightLinksCount = lightConfig?.linksCount ?? 0;
   const syncAvailable = lightConfig?.available ?? false;
   const syncRealLink = lightConfig?.realLink ?? false;
+  const syncEnabled = lightConfig?.syncEnabled ?? false;
   const syncIntervalMin = lightConfig?.syncIntervalMin ?? 0;
   useEffect(() => {
-    if (!syncAvailable || !syncRealLink || syncIntervalMin <= 0) return;
+    if (!syncAvailable || !syncRealLink || !syncEnabled) return;
+    if (syncIntervalMin <= 0) return;
     if (lightLinksCount === 0) return;
     const tick = () => {
       if (document.visibilityState !== "visible") return;
@@ -4338,7 +4531,7 @@ export function App() {
     const id = setInterval(tick, syncIntervalMin * 60 * 1000);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncAvailable, syncRealLink, syncIntervalMin, lightLinksCount]);
+  }, [syncAvailable, syncRealLink, syncEnabled, syncIntervalMin, lightLinksCount]);
   const [speech, setSpeech] = useState<{ text: string; key: number } | null>(null);
   const { weather, state: weatherState, reload: reloadWeather } = useWeather();
   const hideHint = useCallback(() => setHintVisible(false), []);
@@ -4645,13 +4838,9 @@ export function App() {
     });
   }, []);
   const speechTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // character voice: speech-bubble lines read aloud (voice.ts).
-  // The toggle choice is remembered on this device; the ref lets
-  // speak() below check it without stale closures.
-  const [voiceOn, setVoiceOn] = useState<boolean>(() =>
-    readVoicePreference(),
-  );
-  const voiceOnRef = useRef(voiceOn);
+  // character voice: speech-bubble lines read aloud
+  // (voice.ts); the toggle state/ref are declared above,
+  // before the light toggles that read them at tap time.
   // While generated reply audio is on its way there is no extra
   // window or chip: the speech bubble stays on "…" until the
   // audio can play (or the device-voice fallback starts).
@@ -5264,6 +5453,14 @@ export function App() {
     session: number,
     timings?: TalkTimings | null,
   ) => {
+    // A newer operation (a chat send, a button light toggle,
+    // a parked-voice retry) began a new voice session while
+    // this reply was on its way: the latest operation owns
+    // the bubble and the voice, so this result neither
+    // plays late nor overwrites the newer "…"/line. The
+    // reply itself is still in the history (a button line
+    // has no history row and is simply dropped).
+    if (!isCurrentVoiceSession(session)) return;
     if (timings) talkTimingsRef.current = timings;
     if (!reply) {
       const ms = 5200;
@@ -5639,6 +5836,96 @@ export function App() {
       // playback-start mark invalidates it again to lift the
       // mask; closed, reopening fetches fresh.
     }
+  };
+  // Light-button on/off fixed line: the handlers the
+  // toggles call through buttonLightVoiceRef (declared
+  // with the light state above, assigned here once the
+  // talk wait/play helpers exist). begin runs inside the
+  // tap gesture; settle waits on the same talkReply long
+  // poll and plays through the same speakTalkResult as a
+  // chat reply — daemon audio, insurance-queue wait,
+  // device-voice fallback, parked-on-blocked, heard record
+  // and timings all included — without touching
+  // talkPending, so a chat send during the line supersedes
+  // it instead of answering busy. cancel (a later toggle
+  // that speaks nothing) supersedes only a still-current
+  // button line; a later speaking toggle supersedes via
+  // begin's new session.
+  buttonLightVoiceRef.current = {
+    begin: () => {
+      const session = beginVoiceSession();
+      buttonVoiceSessionRef.current = session;
+      buttonVoiceRequestIdRef.current = null;
+      // the newest operation supersedes a parked unheard
+      // voice and any pending "heard" record, as a send does
+      clearParkedVoice();
+      cancelHeardTimer();
+      // prime inside the gesture so the generated audio
+      // arriving later (or the device-voice fallback) can
+      // actually play
+      primeVoiceAudio();
+      primeDeviceVoice();
+      talkSentAtMsRef.current = performance.now();
+      talkClientTotalMsRef.current = null;
+      // "…" only until playback starts, as for chat
+      startThinking();
+      return session;
+    },
+    settle: (talkRequestId, session) => {
+      // superseded while the toggle request was in flight
+      // (another toggle either way, a chat send):
+      // the stale line never plays and never touches the
+      // bubble the newer operation owns
+      if (!isCurrentVoiceSession(session)) return;
+      if (talkRequestId === null) {
+        // no line was saved (voice-save failure): drop the
+        // "…" instead of leaving it up
+        buttonVoiceSessionRef.current = null;
+        if (speech?.text === "…") {
+          setSpeech(null);
+          if (speechTimer.current) clearTimeout(speechTimer.current);
+          replyLockUntil.current = 0;
+        }
+        return;
+      }
+      buttonVoiceRequestIdRef.current = talkRequestId;
+      void (async () => {
+        const { reply, voice, timings } = await pollTalkReply(
+          talkRequestId,
+          true,
+        );
+        if (!isCurrentVoiceSession(session)) return;
+        speakTalkResult(talkRequestId, reply, voice, session, timings);
+      })();
+    },
+    cancel: () => {
+      const session = buttonVoiceSessionRef.current;
+      if (session === null || !isCurrentVoiceSession(session)) return;
+      buttonVoiceSessionRef.current = null;
+      const requestId = buttonVoiceRequestIdRef.current;
+      buttonVoiceRequestIdRef.current = null;
+      // stop a pending/playing line; the settle/poll loops
+      // see the stale session and drop their result
+      beginVoiceSession();
+      clearParkedVoice();
+      cancelHeardTimer();
+      if (
+        requestId !== null &&
+        pendingRevealRef.current?.requestId === requestId
+      )
+        pendingRevealRef.current = null;
+      if (speech?.text === "…") {
+        // not yet revealed: the dots go with the line
+        setSpeech(null);
+        if (speechTimer.current) clearTimeout(speechTimer.current);
+        replyLockUntil.current = 0;
+      } else if (requestId !== null) {
+        // already revealed (playback had started): the text
+        // stays until its timer, and the line counts as
+        // heard so a reload/resume never replays it
+        markVoiceHeard(requestId);
+      }
+    },
   };
   // Reopening the page while the agent is still working (sent from
   // an earlier visit): resume the thinking bubble and the

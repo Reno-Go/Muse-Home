@@ -17,7 +17,18 @@ export const chatMessages = sqliteTable("chat_messages", {
 });
 
 // One row per talk exchange. The user's message is saved to
-// chat_messages at send time. Plain chat is answered by direct
+// chat_messages at send time. The one exception is the
+// light-button fixed line (route "button-light-on" /
+// "button-light-off"): it is not a conversation, so neither
+// a user message nor a character message is saved —
+// user_message_id holds the sentinel 0 (the column predates
+// this route and is NOT NULL; no code joins on it) and the
+// fixed line itself is kept in reply_text below, so the
+// whole voice pipeline (daemon generation at save, the
+// insurance queue, getTalkReply long polling, playback
+// sessions, unheard resume, timings) is reused exactly as
+// for a chat reply without polluting the chat history.
+// Plain chat is answered by direct
 // inference inside talkToCharacter; tool-needing requests spawn
 // the background agent and its reply comes back through the
 // saveAgentReply callback (authenticated by `nonce`). Either
@@ -33,6 +44,17 @@ export const talkRequests = sqliteTable("talk_requests", {
     .default("pending"),
   userMessageId: integer("user_message_id").notNull(),
   replyMessageId: integer("reply_message_id"),
+  // The fixed line itself, only for the history-less
+  // button-light routes (reply_message_id stays null
+  // there); null on every chat row, whose reply lives in
+  // chat_messages. The insurance claim/complete and the
+  // talk-reply reads take the text from here when no reply
+  // message exists, so the queue never needs a history row
+  // to hand the worker. Because there is no history row,
+  // there is also nothing for getChatHistory to mask: the
+  // "…" mask for this route is the bubble alone, held until
+  // playback starts exactly as for chat.
+  replyText: text("reply_text"),
   // Set by the agent (reportTalkAwaitingApproval) just
   // before an operation that may raise a permission card in
   // the main chat (while the card waits the agent cannot
@@ -85,7 +107,18 @@ export const talkRequests = sqliteTable("talk_requests", {
   // timings read derives those from the stamps they do
   // have, and leaves it null when even that is unclear.
   route: text("route", {
-    enum: ["inference", "chat-light-fast", "chat-light-choice", "agent"],
+    enum: [
+      "inference",
+      "chat-light-fast",
+      "chat-light-choice",
+      "agent",
+      // light button (or room lamp tap) switched a circuit
+      // or all circuits on / off with the voice on: the same
+      // deterministic fixed line as the chat fast route,
+      // spoken the same way, but history-less (see above)
+      "button-light-on",
+      "button-light-off",
+    ],
   }),
   // Choice route stamps: when the pick window's wait was
   // stored (send → choice shown) and when the pick/cancel
@@ -225,8 +258,9 @@ export const talkRequests = sqliteTable("talk_requests", {
   // Two-class voice cache (VM-side wrapper/daemon own the
   // cache; the space decides the class from the reply's
   // route): "pinned" for a fixed/deterministic phrase (the
-  // chat-light fast/choice replies and the choice cancel
-  // line — a finite set, cached without limit and never
+  // chat-light fast/choice replies, the choice cancel
+  // line, and the button-light on/off lines — the same finite
+  // set of wordings, cached without limit and never
   // evicted), "transient" for an ordinary inference/agent
   // reply (bounded cache, newest 200 by default). Recorded
   // at reply save so the insurance queue's claim can hand
@@ -337,14 +371,25 @@ export const lightSettings = sqliteTable("light_settings", {
   sofaOn: integer("sofa_on", { mode: "boolean" }).notNull().default(true),
   floorOn: integer("floor_on", { mode: "boolean" }).notNull().default(true),
   mainOn: integer("main_on", { mode: "boolean" }).notNull().default(true),
-  // Bidirectional sync: while the page is open and real link is
-  // on, the agent re-reads the linked HomeKit lights every
-  // sync_interval_min minutes (0 = off) and the room circuits
-  // follow the real state (any of a circuit's linked lights
-  // on → circuit on, all off → circuit off), so switching a real light
-  // off by hand also turns the room light off. last_sync_at is the last
-  // completed sync, shown in settings and used to sync on open
-  // when stale.
+  // Bidirectional sync has its own on/off toggle
+  // (sync_enabled), separate from the interval so switching
+  // it off and back on keeps the chosen interval: while the
+  // page is open, real link is on, and sync_enabled is on,
+  // the agent re-reads the linked HomeKit lights every
+  // sync_interval_min minutes and the room circuits follow
+  // the real state (any of a circuit's linked lights on →
+  // circuit on, all off → circuit off), so switching a real
+  // light off by hand also turns the room light off. The
+  // manual "sync now" is gated by the same toggle (its
+  // button only shows while the toggle is on). Before
+  // migration 0019 the off state was interval = 0; that
+  // migration moves it into sync_enabled and restores the
+  // interval to the 5-minute default. last_sync_at is the
+  // last completed sync, shown in settings and used to sync
+  // on open when stale.
+  syncEnabled: integer("sync_enabled", { mode: "boolean" })
+    .notNull()
+    .default(true),
   syncIntervalMin: integer("sync_interval_min").notNull().default(5),
   lastSyncAt: integer("last_sync_at", { mode: "timestamp_ms" }),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }),

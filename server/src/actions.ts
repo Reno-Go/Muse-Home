@@ -43,7 +43,16 @@
 //    inference or agent conversation), and an ambiguous
 //    target waits in the DB for the user's pick in a choice
 //    window instead of anyone guessing which real light to
-//    switch. Only the remaining tool requests — other
+//    switch. Switching a circuit (or all) on or off from
+//    the light button / room lamp tap with the voice on
+//    speaks the same deterministic fixed line (real-link
+//    wording split by the job's realStatus) through the
+//    same voice pipeline, as a history-less talk row
+//    (route "button-light-on" / "button-light-off",
+//    reply_text instead of chat messages — see
+//    schema.ts); any toggle with the voice off stays
+//    exactly as before.
+//    Only the remaining tool requests — other
 //    HomeKit operation, memory, web, connected services,
 //    device commands — go to the owner's background agent
 //    (ctx.agent.spawnTask). The routing
@@ -87,7 +96,8 @@
 //    fixed lines stay silent as before. The VM-side voice
 //    cache has two classes, decided here from the reply's
 //    route (never from text matching): the deterministic
-//    chat-light fast/choice replies (a finite set of fixed
+//    chat-light fast/choice replies and the button-light
+//    on/off lines (the same finite set of fixed
 //    phrases) are "pinned" — cached without limit, never
 //    evicted — and ordinary inference/agent replies are
 //    "transient" — bounded to the newest 200 by default in
@@ -523,6 +533,15 @@ function isTalkTimedOut(row: TalkRequestRow): boolean {
 // accepted (see there) so an operation result is never lost.
 async function loadPendingTalk(
   ctx: Ctx,
+  // The chat send's busy check excludes a still-generating
+  // button-light row: tapping a light on or off and then
+  // immediately sending a chat must not answer "busy" for
+  // the fixed line's generation — the send supersedes that
+  // voice instead (pruneOldVoiceChunks + the client session
+  // do the superseding). getPendingTalk keeps it, so
+  // reopening during generation / before hearing resumes
+  // the fixed line exactly like a chat reply.
+  opts?: { excludeButtonLight?: boolean },
 ): Promise<TalkRequestRow | null> {
   const db = ctx.db<typeof schema>();
   // Sweep first: every timed-out pending row fails (not just
@@ -551,7 +570,12 @@ async function loadPendingTalk(
           updatedAt: new Date(),
         })
         .where(eq(schema.talkRequests.id, row.id));
-    } else if (current === null) {
+    } else if (
+      current === null &&
+      !(
+        opts?.excludeButtonLight && isButtonLightRoute(row.route)
+      )
+    ) {
       current = row;
     }
   }
@@ -1057,7 +1081,8 @@ async function stampTalkLightJobDone(
 // would pin an ordinary reply that happens to repeat a stock
 // phrase and miss a fixed phrase whose wording changed:
 //   pinned    the deterministic chat-light fast/choice
-//             replies (incl. the choice cancel line): a
+//             replies (incl. the choice cancel line) and
+//             the button-light on/off lines (same wordings): a
 //             finite set of fixed phrases, cached on the VM
 //             without limit and never evicted.
 //   transient ordinary inference/agent replies: bounded
@@ -1075,12 +1100,29 @@ type VoiceCacheStatus =
   | "transient-hit"
   | "transient-miss"
   | "bypass";
-type TalkRoute = "inference" | "chat-light-fast" | "chat-light-choice" | "agent";
+type TalkRoute =
+  | "inference"
+  | "chat-light-fast"
+  | "chat-light-choice"
+  | "agent"
+  | "button-light-on"
+  | "button-light-off";
+
+// The history-less light-button fixed lines (on and off):
+// one predicate so the history, invalidation, busy-check,
+// and pinned-cache handling can never split between them.
+function isButtonLightRoute(
+  route: TalkRoute | null | undefined,
+): boolean {
+  return route === "button-light-on" || route === "button-light-off";
+}
 function voiceCacheClassForRoute(
   route: TalkRoute | null | undefined,
 ): VoiceCacheClass | null {
   if (!route) return null;
-  return route === "chat-light-fast" || route === "chat-light-choice"
+  return route === "chat-light-fast" ||
+    route === "chat-light-choice" ||
+    isButtonLightRoute(route)
     ? "pinned"
     : "transient";
 }
@@ -1089,7 +1131,14 @@ const talkTimingsOut = z.object({
   // which route handled the talk (null only on pre-route rows
   // whose stamps do not identify one)
   route: z
-    .enum(["inference", "chat-light-fast", "chat-light-choice", "agent"])
+    .enum([
+      "inference",
+      "chat-light-fast",
+      "chat-light-choice",
+      "agent",
+      "button-light-on",
+      "button-light-off",
+    ])
     .nullable(),
   voiceRequested: z.boolean(),
   sentAt: z.string(),
@@ -1562,6 +1611,7 @@ function approvalTiming(row: {
 const lightConfigOut = z.object({
   available: z.boolean(),
   realLink: z.boolean(),
+  syncEnabled: z.boolean(),
   syncIntervalMin: z.number(),
   lastSyncAt: z.string().nullable(),
   circuits: z.array(
@@ -1675,6 +1725,7 @@ async function loadLightConfig(
     return {
       available: false,
       realLink: false,
+      syncEnabled: false,
       syncIntervalMin: 5,
       lastSyncAt: null,
       circuits: CIRCUITS.map((circuit) => ({ circuit, links: [] })),
@@ -1692,6 +1743,7 @@ async function loadLightConfig(
   return {
     available: true,
     realLink: settings.realLink,
+    syncEnabled: settings.syncEnabled,
     syncIntervalMin: settings.syncIntervalMin,
     lastSyncAt: settings.lastSyncAt
       ? settings.lastSyncAt.toISOString()
@@ -1959,8 +2011,11 @@ async function saveTalkReplyOnce(
     beforeVoice?: Promise<unknown> | null;
     // Who is saving decides the notification (policy note):
     // a foreground caller (direct inference, chat-light
-    // fast/choice, the cancel pick) passes true and the
-    // reply + history keys are invalidated as one event; the
+    // fast/choice, the cancel pick, the button-light
+    // on/off lines) passes true and the reply key is invalidated
+    // (with the history key too, except the history-less
+    // button route, which has no history row to refresh);
+    // the
     // background-agent write-back (saveAgentReply) passes
     // false and sends nothing — the page's talkReply long
     // poll observes the save and locally refetches the
@@ -2019,10 +2074,20 @@ async function saveTalkReplyOnce(
     if (latest[0]?.id !== row.id) audio = null;
   }
   const now = new Date();
-  const inserted = await db
-    .insert(schema.chatMessages)
-    .values({ role: "character", text: replyText, createdAt: now })
-    .returning({ id: schema.chatMessages.id });
+  // History-less button-light line: no character message
+  // is saved (the toggle must not add to the chat history);
+  // the fixed line is stored on the talk row itself
+  // (reply_text) and reply_message_id stays null. Every
+  // other part of this save — daemon generation above, the
+  // insurance enqueue below, the audio chunk, the timings —
+  // is the chat path unchanged.
+  const historyless = isButtonLightRoute(args.route ?? row.route);
+  const inserted = historyless
+    ? []
+    : await db
+        .insert(schema.chatMessages)
+        .values({ role: "character", text: replyText, createdAt: now })
+        .returning({ id: schema.chatMessages.id });
   if (audio) {
     const ext = VOICE_CONTENT_TYPES[audio.contentType];
     const blobKey = `talk-voice/${row.id}/0.${ext}`;
@@ -2042,6 +2107,7 @@ async function saveTalkReplyOnce(
     .set({
       state: "done",
       replyMessageId: inserted[0]?.id ?? null,
+      replyText: historyless ? replyText : row.replyText,
       // the result is back: the approval guidance window closes
       awaitingApproval: false,
       awaitingApprovalLight: false,
@@ -2114,8 +2180,14 @@ async function saveTalkReplyOnce(
   // observes the saved reply/voice, then locally refetches
   // the history. Either way getChatHistory masks the reply
   // as "…" until playback actually starts, so the words
-  // never surface before they are heard.
-  if (args.notify) invalidateTalkReplyAndHistory(ctx, row.id);
+  // never surface before they are heard. The history-less
+  // button line invalidates talkReply only: there is no
+  // history row, so a chatHistory invalidation would only
+  // refetch an unchanged window.
+  if (args.notify) {
+    if (historyless) invalidateTalkReply(ctx, row.id);
+    else invalidateTalkReplyAndHistory(ctx, row.id);
+  }
   return true;
 }
 
@@ -2356,7 +2428,10 @@ const CHAT_LIGHT_LABEL: Record<Lang, Record<ChatLightTarget, string>> = {
   },
 };
 
-// The short fast-route reply. The room flip has happened by
+// The short fixed line, shared by the chat fast/choice
+// route and the light-button on/off toggles (same wording set,
+// so the pinned cache holds one copy of each). The room
+// flip has happened by
 // the time this is saved; the real lights have not finished
 // (pending), could not start (busy/failed), or were never
 // asked (off/no-links) — the wording says exactly that and
@@ -2477,35 +2552,12 @@ async function executeChatLight(
       on: args.on,
     });
   // Stamp the route and the real-light job on the talk row
-  // before saving the reply: the reply (and its voice) can
-  // complete while the HomeKit job is still running, and
-  // the timings readout must keep that job's span open —
-  // started, not yet done — until its result save stamps
-  // the completion back (see stampTalkLightJobDone). A job
-  // that somehow already finished in the meantime (an
-  // instant failure) is stamped from its own row instead.
-  const jobStartedAt = lightJobRequestId !== null ? new Date() : null;
-  let jobDoneAt: Date | null = null;
-  let jobOk: boolean | null = null;
-  if (lightJobRequestId !== null) {
-    const jobRows = await db
-      .select()
-      .from(schema.lightRequests)
-      .where(eq(schema.lightRequests.id, lightJobRequestId));
-    const job = jobRows[0];
-    if (job && job.state !== "pending") {
-      jobDoneAt = job.finishedAt ?? job.updatedAt ?? new Date();
-      jobOk = job.ok;
-    }
-  }
+  // before saving the reply (lightJobStamps below).
   await db
     .update(schema.talkRequests)
     .set({
       route: args.route,
-      lightJobId: lightJobRequestId,
-      lightJobStartedAt: jobStartedAt,
-      lightJobDoneAt: jobDoneAt,
-      lightJobOk: jobOk,
+      ...(await lightJobStamps(ctx, lightJobRequestId)),
     })
     .where(eq(schema.talkRequests.id, args.requestId));
   await saveTalkReplyOnce(ctx, {
@@ -2522,6 +2574,153 @@ async function executeChatLight(
     lightJobRequestId,
     lightJobCircuit: args.target === "all" ? null : args.target,
   };
+}
+
+// The real-light job stamps for a talk row, taken before
+// the reply save: the reply (and its voice) can complete
+// while the HomeKit job is still running, and the timings
+// readout must keep that job's span open — started, not
+// yet done — until its result save stamps the completion
+// back (see stampTalkLightJobDone). A job that somehow
+// already finished in the meantime (an instant failure) is
+// stamped from its own row instead. Shared by the chat
+// fast/choice route and the button-light on/off lines.
+async function lightJobStamps(
+  ctx: Ctx,
+  lightJobRequestId: number | null,
+): Promise<{
+  lightJobId: number | null;
+  lightJobStartedAt: Date | null;
+  lightJobDoneAt: Date | null;
+  lightJobOk: boolean | null;
+}> {
+  if (lightJobRequestId === null) {
+    return {
+      lightJobId: null,
+      lightJobStartedAt: null,
+      lightJobDoneAt: null,
+      lightJobOk: null,
+    };
+  }
+  const db = ctx.db<typeof schema>();
+  const jobRows = await db
+    .select()
+    .from(schema.lightRequests)
+    .where(eq(schema.lightRequests.id, lightJobRequestId));
+  const job = jobRows[0];
+  const finished = job && job.state !== "pending" ? job : null;
+  return {
+    lightJobId: lightJobRequestId,
+    lightJobStartedAt: new Date(),
+    lightJobDoneAt: finished
+      ? (finished.finishedAt ?? finished.updatedAt ?? new Date())
+      : null,
+    lightJobOk: finished ? finished.ok : null,
+  };
+}
+
+// The light button (electric window toggles, the "all"
+// toggle, and the room lamp tap on the same toggle path)
+// switched a circuit — or all — on or off with the voice
+// on: speak the same deterministic fixed line the chat
+// fast route saves, worded by the same chatLightReply
+// from the realStatus the already-started real-light job
+// returned (pending = real lights switching now, never
+// claimed done; off = plain switch with real link off;
+// no-links / busy / failed each say exactly that),
+// through the same voice pipeline: a history-less talk
+// row (route "button-light-on" / "button-light-off",
+// user_message_id sentinel 0, the line in reply_text — no
+// chat history rows either way) saved by saveTalkReplyOnce,
+// so daemon generation at save with the pinned cache class,
+// the insurance queue on failure, the device-voice
+// fallback, the "…" bubble until playback starts, unheard
+// resume, and the timings are all the chat handling
+// unchanged. The caller has already saved the room flip
+// and started the real-light job before calling this, so
+// voice generation never delays either; the warmup the
+// caller started at tap time overlaps them. Returns the
+// talk row id for the page's talkReply wait, or null when
+// the line could not be saved (the toggle itself already
+// happened and is reported by the caller's own result).
+async function saveButtonLightVoice(
+  ctx: Ctx,
+  args: {
+    target: ChatLightTarget;
+    on: boolean;
+    lang: Lang;
+    realStatus: RealLightStatus;
+    lightJobRequestId: number | null;
+    beforeVoice?: Promise<unknown> | null;
+    startedAt: Date;
+  },
+): Promise<number | null> {
+  const db = ctx.db<typeof schema>();
+  const route: TalkRoute = args.on
+    ? "button-light-on"
+    : "button-light-off";
+  let requestId: number | null = null;
+  try {
+    const rows = await db
+      .insert(schema.talkRequests)
+      .values({
+        nonce: crypto.randomUUID(),
+        state: "pending",
+        // history-less: no user message exists for a button
+        // toggle (sentinel, see schema.ts)
+        userMessageId: 0,
+        route,
+        lang: args.lang,
+        voiceRequested: true,
+        voiceState: "pending",
+        createdAt: args.startedAt,
+        ...(await lightJobStamps(ctx, args.lightJobRequestId)),
+      })
+      .returning({ id: schema.talkRequests.id });
+    requestId = rows[0]?.id ?? null;
+    if (requestId === null) return null;
+    // the newest fixed line supersedes any earlier reply's
+    // audio, exactly as a new chat send does
+    await pruneOldVoiceChunks(ctx, requestId);
+    await saveTalkReplyOnce(ctx, {
+      requestId,
+      replyText: chatLightReply(
+        args.lang,
+        args.target,
+        args.on,
+        args.realStatus,
+      ),
+      route,
+      beforeVoice: args.beforeVoice ?? null,
+      // foreground toggle: notify talkReply (history-less,
+      // so no chatHistory invalidation rides along)
+      notify: true,
+    });
+    return requestId;
+  } catch {
+    // The room flip and any real-light job already happened;
+    // a voice-save failure must not fail the toggle result.
+    // Mark the row failed so no pending row lingers, and
+    // let the page drop its "…" instead of waiting.
+    if (requestId !== null) {
+      await db
+        .update(schema.talkRequests)
+        .set({
+          state: "failed",
+          voiceState: "failed",
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.talkRequests.id, requestId),
+            eq(schema.talkRequests.state, "pending"),
+          ),
+        )
+        .catch(() => undefined);
+      invalidateTalkReply(ctx, requestId);
+    }
+    return null;
+  }
 }
 
 // Response fields the chat light routes add to
@@ -2606,6 +2805,26 @@ async function applyAgentLightResults(
     .where(eq(schema.lightSettings.id, 1));
 }
 
+
+// The reply text for a talk row: the history-less button
+// line keeps it on the row (reply_text), every chat reply
+// in its character message. One helper so the talk-reply
+// read, the pending-talk resume, and the insurance
+// claim/complete can never disagree about where the words
+// live.
+async function replyTextOfRow(
+  ctx: Ctx,
+  row: TalkRequestRow,
+): Promise<string | null> {
+  if (row.replyText) return row.replyText;
+  if (row.replyMessageId === null) return null;
+  const db = ctx.db<typeof schema>();
+  const messages = await db
+    .select()
+    .from(schema.chatMessages)
+    .where(eq(schema.chatMessages.id, row.replyMessageId));
+  return messages[0]?.text ?? null;
+}
 
 // One talk-reply snapshot read (the getTalkReply body):
 // owner check, timeout / voice-expiry sweeps, voice
@@ -2720,14 +2939,13 @@ async function loadTalkReply(
         ? { state: "pending" as const, total: null, chunks: [] }
         : NO_VOICE
       : await loadVoiceSnapshot(ctx, effectiveRow, voiceState);
-  if (row.state === "done" && row.replyMessageId !== null) {
-    const messages = await db
-      .select()
-      .from(schema.chatMessages)
-      .where(eq(schema.chatMessages.id, row.replyMessageId));
+  if (
+    row.state === "done" &&
+    (row.replyMessageId !== null || row.replyText !== null)
+  ) {
     return {
       state: "done" as const,
-      reply: messages[0]?.text ?? null,
+      reply: await replyTextOfRow(ctx, row),
       awaitingApproval: false,
       ...approvalTiming(row),
       voice,
@@ -2788,7 +3006,7 @@ function talkReplySignature(
 export const Actions = {
   talkToCharacter: defineAction({
     description:
-      `${CHARACTER_NAME}（部屋に住むふわふわのキャラクター）への話しかけを受け取る。通常のおしゃべりは背景エージェントを起動せず、サーバー内の推論で直接返答を決める。音声オン時は送信時に特権TTSのウォームアップを開始し、返答保存の場でまず特権TTS（VM側常駐デーモンへのUnix socket依頼が本線）で返答全文を一括生成して返答文＋音声を1回で保存する。VM側音声キャッシュは2系統で、電気高速／選択経由の定型返答はpinned（無制限・追い出しなし）、通常の推論／エージェント返答はtransient（既定で最新200件まで）として区別して生成・記録する。特権TTSが失敗・到達不可の場合だけ、認証付き音声依頼キュー（保険）へ入れて監督経由のエージェントが claim→生成→complete/fail で拾えるようにする（ワーカー未設定なら端末音声フォールバック）。電気のオン／オフ依頼は2ルートに分かれる：対象回路（ベッドライト／ソファーライト／フロアランプ／照明／全部）とオン／オフが文から一意に決まる場合は、推論も背景エージェントの会話判断も挟まず即時に部屋側を切り替え、リアル連動オンで紐づけがあれば電気ボタン経路と同じ保存済みaccessory_idで home.accessory.set のsteps一括ジョブを起動して短い返答を保存する（リアル完了前に完了とは言わない）。オン／オフは分かるが対象が特定できない・競合する場合は推測で操作せず、選択待ちをDBに残して画面に選択ウィンドウ（全部／各回路／やめる）を出させ、選択は chooseTalkLight が同じ高速処理で実行する。電気以外のツール依頼（記憶・Web・接続済みサービス・端末コマンド・状態確認・シーン等）は従来どおり所有者の背景エージェントへ回し、返答は saveAgentReply で書き戻される。背景エージェント経由で電気をオン／オフした場合も、確定した回路結果（saveAgentReply の lightResults、成功分だけ）が部屋側の電気に即時反映され、高速・選択・背景エージェントのどの経路でもチャット操作と部屋表示が食い違わない（リアル連動オフ／紐づけなしでも部屋回路名の依頼は部屋側を切り替え、失敗時は成功したように見せない）。発言はチャット履歴に保存される。所有者専用（非所有者・共有コピーでは推論も音声依頼も特権TTSも実行しない）。`,
+      `${CHARACTER_NAME}（部屋に住むふわふわのキャラクター）への話しかけを受け取る。通常のおしゃべりは背景エージェントを起動せず、サーバー内の推論で直接返答を決める。音声オン時は送信時に特権TTSのウォームアップを開始し、返答保存の場でまず特権TTS（VM側常駐デーモンへのUnix socket依頼が本線）で返答全文を一括生成して返答文＋音声を1回で保存する。VM側音声キャッシュは2系統で、電気高速／選択経由の定型返答と照明ボタン点灯／消灯の定型文はpinned（無制限・追い出しなし）、通常の推論／エージェント返答はtransient（既定で最新200件まで）として区別して生成・記録する。特権TTSが失敗・到達不可の場合だけ、認証付き音声依頼キュー（保険）へ入れて監督経由のエージェントが claim→生成→complete/fail で拾えるようにする（ワーカー未設定なら端末音声フォールバック）。電気のオン／オフ依頼は2ルートに分かれる：対象回路（ベッドライト／ソファーライト／フロアランプ／照明／全部）とオン／オフが文から一意に決まる場合は、推論も背景エージェントの会話判断も挟まず即時に部屋側を切り替え、リアル連動オンで紐づけがあれば電気ボタン経路と同じ保存済みaccessory_idで home.accessory.set のsteps一括ジョブを起動して短い返答を保存する（リアル完了前に完了とは言わない）。オン／オフは分かるが対象が特定できない・競合する場合は推測で操作せず、選択待ちをDBに残して画面に選択ウィンドウ（全部／各回路／やめる）を出させ、選択は chooseTalkLight が同じ高速処理で実行する。電気以外のツール依頼（記憶・Web・接続済みサービス・端末コマンド・状態確認・シーン等）は従来どおり所有者の背景エージェントへ回し、返答は saveAgentReply で書き戻される。背景エージェント経由で電気をオン／オフした場合も、確定した回路結果（saveAgentReply の lightResults、成功分だけ）が部屋側の電気に即時反映され、高速・選択・背景エージェントのどの経路でもチャット操作と部屋表示が食い違わない（リアル連動オフ／紐づけなしでも部屋回路名の依頼は部屋側を切り替え、失敗時は成功したように見せない）。発言はチャット履歴に保存される。所有者専用（非所有者・共有コピーでは推論も音声依頼も特権TTSも実行しない）。`,
     // privileged TTS (synthesize + warmup, the daemon main
     // route) is declared here and reached only after the
     // owner check below
@@ -2833,7 +3051,9 @@ export const Actions = {
           ...NO_CHAT_LIGHT_OUTCOME,
         };
       }
-      const pendingTalk = await loadPendingTalk(ctx);
+      const pendingTalk = await loadPendingTalk(ctx, {
+        excludeButtonLight: true,
+      });
       if (pendingTalk && pendingTalk.lightChoiceTargetOn === null) {
         return {
           status: "busy" as const,
@@ -3194,7 +3414,7 @@ export const Actions = {
 
   getTalkReply: defineAction({
     description:
-      "話しかけへの返答の状態（pending/done/failed）、許可カードが出る可能性のある操作の直前報告が立っているかどうか（awaitingApproval）、完了していれば返答文と一括生成音声（voice.chunks、全体で1件。本線は返答保存時の特権TTS＝常駐デーモン生成で同時保存され、失敗時だけ保険キューの生成待ち voice.state=pending になり、期限を過ぎれば worker-timeout として failed になる）、往復の計測内訳（timings：ルート名（推論直行／高速照明／選択経由／エージェント）と、送信・推論開始／完了またはエージェント起動／返答決定・選択表示／選択待ち／選択→保存・リアルジョブ開始／完了（未完了は未計測）・TTS開始／完了（デーモン経路。ワーカー待ちは0）・保険時の音声依頼保存／ワーカーclaim／音声書き戻し（ワーカー待ち・ワーカー生成の区間含む）・保存完了・音声確定→再生開始・再生開始の各実測、送信→保存・保存→再生開始・合計（音声オフ時は送信→保存）の各区間。音声経路 voicePath は保存状態から決定的に導出し、保険キューは音声依頼保存→claim→書き戻しが全て記録された行だけ、デーモンはTTS記録があり保険キューへ入っていない行だけとする（音声確定時刻はデーモン成功時にも保存されるため、それだけでは保険キューと判定しない。既存行も同じ判定で正しく読める）。音声キャッシュは voiceCacheClass（pinned=定型返答で無制限、transient=通常返答で既定200件上限）と voiceCacheStatus（pinned-hit／pinned-miss／transient-hit／transient-miss／bypass。未報告はnullでTTS時間から推測しない）で区別する。未計測はnullで推測しない）を返す。画面は [\"talkReply\", requestId] クエリを購読する。前景経路（送信・推論直行・高速／選択経由の保存・選択待ち保存・再生開始マーク）の状態変化はそのキー（と履歴）の無効化で即再取得し、背景エージェント／音声保険ワーカーの書き戻し（返答保存・音声ready／failed・許可報告開始／取り下げ）は無効化を送らないため、waitMs（最大15000）を付けたロングポーリングで拾う：返答pendingまたは音声pendingの待機状態の時だけ最大15秒保持し、状態・許可報告・音声状態・選択待ち・照明ジョブ完了等の関連変化があれば即返し、serverNowだけの変化では返さない。確定済み・none・非所有者は保持せず即返す。許可待ち報告（awaitingApprovalAt／serverNow でサーバー時刻基準）が猶予（通常の操作は5秒、awaitingApprovalLight=true の照明操作は15秒）を超えて続いたらメインチャット確認の案内ウィンドウを出す（許可不要で猶予内に終わった操作では出ず、開き直しで猶予はやり直さない）。音声オンの場合は音声が再生開始するまで「…」のみを表示する（音声生成中の案内は出さない）。音声が使えない・失敗した場合は voice.state=failed になり、クライアントが端末の声で読み上げる。所有者専用。",
+      "話しかけへの返答の状態（pending/done/failed）、許可カードが出る可能性のある操作の直前報告が立っているかどうか（awaitingApproval）、完了していれば返答文と一括生成音声（voice.chunks、全体で1件。本線は返答保存時の特権TTS＝常駐デーモン生成で同時保存され、失敗時だけ保険キューの生成待ち voice.state=pending になり、期限を過ぎれば worker-timeout として failed になる）、往復の計測内訳（timings：ルート名（推論直行／高速照明／選択経由／エージェント／ボタン点灯／ボタン消灯。ボタン点灯／消灯は照明ボタンでつけた／消した時の履歴なし定型文で、返答文・音声・計測はチャット返答と同じ形で返る）と、送信・推論開始／完了またはエージェント起動／返答決定・選択表示／選択待ち／選択→保存・リアルジョブ開始／完了（未完了は未計測）・TTS開始／完了（デーモン経路。ワーカー待ちは0）・保険時の音声依頼保存／ワーカーclaim／音声書き戻し（ワーカー待ち・ワーカー生成の区間含む）・保存完了・音声確定→再生開始・再生開始の各実測、送信→保存・保存→再生開始・合計（音声オフ時は送信→保存）の各区間。音声経路 voicePath は保存状態から決定的に導出し、保険キューは音声依頼保存→claim→書き戻しが全て記録された行だけ、デーモンはTTS記録があり保険キューへ入っていない行だけとする（音声確定時刻はデーモン成功時にも保存されるため、それだけでは保険キューと判定しない。既存行も同じ判定で正しく読める）。音声キャッシュは voiceCacheClass（pinned=定型返答で無制限、transient=通常返答で既定200件上限）と voiceCacheStatus（pinned-hit／pinned-miss／transient-hit／transient-miss／bypass。未報告はnullでTTS時間から推測しない）で区別する。未計測はnullで推測しない）を返す。画面は [\"talkReply\", requestId] クエリを購読する。前景経路（送信・推論直行・高速／選択経由の保存・ボタン点灯／消灯定型文の保存・選択待ち保存・再生開始マーク）の状態変化はそのキー（履歴がある返答は履歴も。ボタン点灯／消灯は履歴なしのためそのキーだけ）の無効化で即再取得し、背景エージェント／音声保険ワーカーの書き戻し（返答保存・音声ready／failed・許可報告開始／取り下げ）は無効化を送らないため、waitMs（最大15000）を付けたロングポーリングで拾う：返答pendingまたは音声pendingの待機状態の時だけ最大15秒保持し、状態・許可報告・音声状態・選択待ち・照明ジョブ完了等の関連変化があれば即返し、serverNowだけの変化では返さない。確定済み・none・非所有者は保持せず即返す。許可待ち報告（awaitingApprovalAt／serverNow でサーバー時刻基準）が猶予（通常の操作は5秒、awaitingApprovalLight=true の照明操作は15秒）を超えて続いたらメインチャット確認の案内ウィンドウを出す（許可不要で猶予内に終わった操作では出ず、開き直しで猶予はやり直さない）。音声オンの場合は音声が再生開始するまで「…」のみを表示する（音声生成中の案内は出さない）。音声が使えない・失敗した場合は voice.state=failed になり、クライアントが端末の声で読み上げる。所有者専用。",
     request: z.object({
       requestId: z.number().int().positive(),
       // long-poll hold while waiting (write-back pickup);
@@ -3310,7 +3530,7 @@ export const Actions = {
         row.state !== "done" ||
         !row.voiceRequested ||
         row.voiceState === "none" ||
-        row.replyMessageId === null ||
+        (row.replyMessageId === null && row.replyText === null) ||
         Date.now() - freshAt > 15 * 60 * 1000
       ) {
         return {
@@ -3324,11 +3544,7 @@ export const Actions = {
           resume: null,
         };
       }
-      const messages = await db
-        .select()
-        .from(schema.chatMessages)
-        .where(eq(schema.chatMessages.id, row.replyMessageId));
-      const reply = messages[0]?.text;
+      const reply = await replyTextOfRow(ctx, row);
       if (!reply) {
         return {
           requestId: null,
@@ -3758,12 +3974,7 @@ export const Actions = {
         ) {
           continue;
         }
-        if (candidate.replyMessageId === null) continue;
-        const messages = await db
-          .select()
-          .from(schema.chatMessages)
-          .where(eq(schema.chatMessages.id, candidate.replyMessageId));
-        const replyText = messages[0]?.text;
+        const replyText = await replyTextOfRow(ctx, candidate);
         if (!replyText) {
           // a queued request whose reply row is gone can never be
           // generated; fail it so it does not block the queue
@@ -3919,12 +4130,7 @@ export const Actions = {
       ) {
         return refuse;
       }
-      if (row.replyMessageId === null) return refuse;
-      const messages = await db
-        .select()
-        .from(schema.chatMessages)
-        .where(eq(schema.chatMessages.id, row.replyMessageId));
-      const replyText = messages[0]?.text;
+      const replyText = await replyTextOfRow(ctx, row);
       if (!replyText) return refuse;
       const existing = await db
         .select()
@@ -4066,7 +4272,7 @@ export const Actions = {
 
   markTalkVoiceStarted: defineAction({
     description:
-      "画面が、返答の音声（生成音声、または端末音声フォールバック）が実際に再生開始したことを知らせる。それまでは吹き出しもチャット履歴も「…」のみで返答文は出さないため、再生開始の記録で履歴のマスクが外れる。往復計測の内訳（timings、保存→再生開始・合計を含む）を返す。所有者専用。",
+      "画面が、返答の音声（生成音声、または端末音声フォールバック）が実際に再生開始したことを知らせる。それまでは吹き出しもチャット履歴も「…」のみで返答文は出さないため、再生開始の記録で履歴のマスクが外れる（照明ボタン点灯／消灯の定型文は履歴なしのため吹き出しだけが対象）。往復計測の内訳（timings、保存→再生開始・合計を含む）を返す。所有者専用。",
     request: z.object({
       requestId: z.number().int().positive(),
     }),
@@ -4093,8 +4299,12 @@ export const Actions = {
       // Foreground playback-start mark: the history mask
       // lifts now, so talkReply + chatHistory invalidate as
       // one event (the client sends no duplicate local
-      // history refetch for this — policy note).
-      invalidateTalkReplyAndHistory(ctx, row.id);
+      // history refetch for this — policy note). The
+      // history-less button line has no mask to lift, so
+      // only its talkReply key invalidates.
+      if (isButtonLightRoute(row.route))
+        invalidateTalkReply(ctx, row.id);
+      else invalidateTalkReplyAndHistory(ctx, row.id);
       return {
         ok: true,
         timings: talkTimings({ ...row, voiceStartedAt: startedAt }),
@@ -4202,10 +4412,19 @@ export const Actions = {
 
   setRoomLight: defineAction({
     description:
-      "部屋の電気（ベッドライト／ソファーライト／フロアランプ／照明のいずれか）をオン／オフして保存する。リアル連動がオンでHomeKit照明が紐づいている場合は、背景エージェントを起動して紐づけた照明すべて（1回路に複数可）を同時に切り替えさせる。所有者専用。",
+      "部屋の電気（ベッドライト／ソファーライト／フロアランプ／照明のいずれか）をオン／オフして保存する。リアル連動がオンでHomeKit照明が紐づいている場合は、背景エージェントを起動して紐づけた照明すべて（1回路に複数可）を同時に切り替えさせる。オン／オフどちらでも、音声トグルがオン（voiceOn=true）ならチャット高速経路と同じ定型文（リアル連動の有無・紐づけなし・busy・failedで文面が分かれ、リアル完了前に完了とは言わない）をチャットと同じ定型ボイス扱い（pinnedキャッシュ、特権TTS常駐デーモン生成、失敗時は認証付き保険キュー、最終的には端末音声フォールバック、再生開始まで吹き出しは「…」のみ）で流す。定型文はチャット履歴に残さない（履歴なしのtalk行に保持し、talkRequestIdで画面がtalkReplyを待つ）。音声オフ時は定型ボイスを生成しない。所有者専用。",
+    // privileged TTS for the on/off fixed line only,
+    // reached only after the owner check and only when
+    // switching with the voice on
+    privileged: [contracts.synthesizeHomeVoice, contracts.warmupHomeVoice],
     request: z.object({
       circuit: circuitSchema,
       on: z.boolean(),
+      // display language for the on/off fixed line
+      lang: langSchema,
+      // voice toggle state at tap time; the fixed line is
+      // generated only for a switch with the voice on
+      voiceOn: z.boolean().default(false),
     }),
     response: z.object({
       // off: real link off / no-links: on but nothing linked /
@@ -4220,12 +4439,32 @@ export const Actions = {
         "failed",
         "unavailable",
       ]),
+      // the real-light job id, when one started
       requestId: z.number().nullable(),
+      // the history-less talk row carrying the on/off
+      // fixed line + voice, when one was saved (a switch
+      // with the voice on); null otherwise
+      talkRequestId: z.number().nullable(),
     }),
     async handler(ctx, args) {
       if (!isOwnerViewer(ctx)) {
-        return { realStatus: "unavailable" as const, requestId: null };
+        return {
+          realStatus: "unavailable" as const,
+          requestId: null,
+          talkRequestId: null,
+        };
       }
+      const startedAt = new Date();
+      const speak = args.voiceOn;
+      // Warmup overlaps the room save + real-light job start
+      // below; generation itself runs only after both, from
+      // the job's realStatus, so the voice never delays the
+      // room flip or the real lights.
+      const warmup = speak
+        ? ctx
+            .executePrivileged(contracts.warmupHomeVoice, {})
+            .catch(() => null)
+        : null;
       const db = ctx.db<typeof schema>();
       const settings = await loadLightSettings(ctx);
       await db
@@ -4239,21 +4478,42 @@ export const Actions = {
       // (policy note). The real-side job is the shared
       // spawnRealLightJob (saved accessory ids, one steps
       // call), the same one the chat fast route starts; its
-      // completion is a silent write-back, long-polled.
-      return spawnRealLightJob(ctx, {
+      // completion is a silent write-back, long-polled. The
+      // on/off fixed line's save is foreground and
+      // invalidates its talkReply key only (history-less).
+      const job = await spawnRealLightJob(ctx, {
         settings,
         target: args.circuit,
         on: args.on,
       });
+      const talkRequestId = speak
+        ? await saveButtonLightVoice(ctx, {
+            target: args.circuit,
+            on: args.on,
+            lang: args.lang,
+            realStatus: job.realStatus,
+            lightJobRequestId: job.requestId,
+            beforeVoice: warmup,
+            startedAt,
+          })
+        : null;
+      return { ...job, talkRequestId };
     },
   }),
 
   setAllRoomLights: defineAction({
     description:
-      "部屋の電気（ベッドライト／ソファーライト／フロアランプ／照明）を全部まとめてオン／オフして保存する。リアル連動がオンでHomeKit照明が紐づいている場合は、背景エージェントを起動して紐づけた照明すべてを同時に切り替えさせる。所有者専用。",
-    request: z.object({ on: z.boolean() }),
+      "部屋の電気（ベッドライト／ソファーライト／フロアランプ／照明）を全部まとめてオン／オフして保存する。リアル連動がオンでHomeKit照明が紐づいている場合は、背景エージェントを起動して紐づけた照明すべてを同時に切り替えさせる。全部オン／全部オフどちらでも、音声トグルがオン（voiceOn=true）ならsetRoomLightと同じ定型ボイス（「全部の電気」の定型文、リアル連動の有無等で文面が分かれる）を流し、チャット履歴には残さない。音声オフ時は定型ボイスを生成しない。所有者専用。",
+    // privileged TTS for the on/off fixed line only;
+    // see setRoomLight
+    privileged: [contracts.synthesizeHomeVoice, contracts.warmupHomeVoice],
+    request: z.object({
+      on: z.boolean(),
+      lang: langSchema,
+      voiceOn: z.boolean().default(false),
+    }),
     response: z.object({
-      // same real-link status shape as setRoomLight
+      // same shape as setRoomLight
       realStatus: z.enum([
         "off",
         "no-links",
@@ -4263,11 +4523,23 @@ export const Actions = {
         "unavailable",
       ]),
       requestId: z.number().nullable(),
+      talkRequestId: z.number().nullable(),
     }),
     async handler(ctx, args) {
       if (!isOwnerViewer(ctx)) {
-        return { realStatus: "unavailable" as const, requestId: null };
+        return {
+          realStatus: "unavailable" as const,
+          requestId: null,
+          talkRequestId: null,
+        };
       }
+      const startedAt = new Date();
+      const speak = args.voiceOn;
+      const warmup = speak
+        ? ctx
+            .executePrivileged(contracts.warmupHomeVoice, {})
+            .catch(() => null)
+        : null;
       const db = ctx.db<typeof schema>();
       const settings = await loadLightSettings(ctx);
       await db
@@ -4280,19 +4552,33 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.lightSettings.id, 1));
-      // no server invalidation: see setRoomLight; shared
-      // real-side job (de-duplicated targets, one steps call)
-      return spawnRealLightJob(ctx, {
+      // no server invalidation for the toggle itself: see
+      // setRoomLight; shared real-side job (de-duplicated
+      // targets, one steps call), then the on/off fixed
+      // line from its realStatus when the voice is on
+      const job = await spawnRealLightJob(ctx, {
         settings,
         target: "all",
         on: args.on,
       });
+      const talkRequestId = speak
+        ? await saveButtonLightVoice(ctx, {
+            target: "all",
+            on: args.on,
+            lang: args.lang,
+            realStatus: job.realStatus,
+            lightJobRequestId: job.requestId,
+            beforeVoice: warmup,
+            startedAt,
+          })
+        : null;
+      return { ...job, talkRequestId };
     },
   }),
 
   setRealLink: defineAction({
     description:
-      "リアル連動トグルを保存する。オンの間、部屋の電気のオン／オフに合わせて紐づけたHomeKit照明も切り替わり、設定間隔の双方向同期でリアルの状態が部屋にも反映される。所有者専用。",
+      "リアル連動トグルを保存する。オンの間、部屋の電気のオン／オフに合わせて紐づけたHomeKit照明も切り替わり、双方向同期トグルもオンなら設定間隔の同期でリアルの状態が部屋にも反映される。所有者専用。",
     request: z.object({ enabled: z.boolean() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -4310,11 +4596,29 @@ export const Actions = {
     },
   }),
 
+  setSyncEnabled: defineAction({
+    description:
+      "双方向同期のオン／オフ切り替えトグルを保存する。オンの間だけ、ホームを開いている間に設定間隔でHomeKit照明の状態を確認して部屋の電気をリアルの状態に合わせ、「今すぐ同期」も実行できる。オフにしても間隔の設定は保持される。所有者専用。",
+    request: z.object({ enabled: z.boolean() }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (!isOwnerViewer(ctx)) return { ok: false };
+      const db = ctx.db<typeof schema>();
+      await loadLightSettings(ctx);
+      await db
+        .update(schema.lightSettings)
+        .set({ syncEnabled: args.enabled, updatedAt: new Date() })
+        .where(eq(schema.lightSettings.id, 1));
+      // no server invalidation: see setRealLink
+      return { ok: true };
+    },
+  }),
+
   setSyncInterval: defineAction({
     description:
-      "双方向同期の間隔（分、0で自動同期オフ）を保存する。ホームを開いている間、リアル連動がオンならこの間隔でHomeKit照明の状態を確認し、部屋の電気をリアルの状態に合わせる。所有者専用。",
+      "双方向同期の間隔（分）を保存する。ホームを開いている間、リアル連動と双方向同期の両方がオンならこの間隔でHomeKit照明の状態を確認し、部屋の電気をリアルの状態に合わせる。オン／オフ自体は setSyncEnabled のトグルで切り替える。所有者専用。",
     request: z.object({
-      minutes: z.number().int().min(0).max(120),
+      minutes: z.number().int().min(1).max(120),
     }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
@@ -4474,7 +4778,7 @@ export const Actions = {
 
   requestLightSync: defineAction({
     description:
-      "双方向同期を1回実行する：背景エージェントが紐づけたHomeKit照明の現在のオン／オフを確認し、部屋の電気をリアルの状態に合わせる（結果は saveLightSync で書き戻される）。リアル連動がオフ、または紐づけがない場合は何もしない。最短1分間隔。所有者専用。",
+      "双方向同期を1回実行する：背景エージェントが紐づけたHomeKit照明の現在のオン／オフを確認し、部屋の電気をリアルの状態に合わせる（結果は saveLightSync で書き戻される）。リアル連動または双方向同期トグルがオフ、または紐づけがない場合は何もしない。最短1分間隔。所有者専用。",
     request: z.object({
       // automatic (interval / on-open) vs the settings button;
       // automatic checks also respect the configured interval
@@ -4496,13 +4800,10 @@ export const Actions = {
       }
       const db = ctx.db<typeof schema>();
       const settings = await loadLightSettings(ctx);
-      if (!settings.realLink) {
+      if (!settings.realLink || !settings.syncEnabled) {
         return { status: "skipped" as const, requestId: null };
       }
       if (args.auto) {
-        if (settings.syncIntervalMin <= 0) {
-          return { status: "skipped" as const, requestId: null };
-        }
         const last = settings.lastSyncAt?.getTime() ?? 0;
         if (Date.now() - last < settings.syncIntervalMin * 60 * 1000) {
           return { status: "skipped" as const, requestId: null };

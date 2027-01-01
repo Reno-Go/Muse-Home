@@ -49,6 +49,18 @@
 //   step reallocates the drawing buffer (whole-room flicker),
 //   and a lost context blanks the canvas; both are stamped so
 //   they can be matched against the operation times.
+// - performance governor (perfGovernor.ts): the fixed reason
+//   code for the initial tier (normal / software-gl /
+//   low-memory / low-cpu / low-memory-cpu; slow-frames after a
+//   measured step-down), initial and current tier, target fps,
+//   recent frame-interval average/p95, room init duration, and
+//   time from navigation start to the first rendered frame.
+//   Only fixed codes and rounded numbers are recorded — never
+//   the raw renderer string, a URL, or any identifier — so an
+//   audit timeout can be split into init cost vs sustained
+//   frame cost vs environment class on the next run. Frame
+//   summaries are written at most once a second into this sink;
+//   they touch no React state and cause no refetch.
 // - event journal: the last 48 events before/after this boot
 //   (fixed event codes, allow-listed bridge-inv query heads,
 //   and clock times only, kept in sessionStorage as a ring
@@ -686,6 +698,21 @@ interface ReloadDiagState {
   renders: Record<ReloadDiagRenderName, number>;
   qualityTier: number | null;
   qualityChangedAt: number | null;
+  // performance governor (perfGovernor.ts): fixed reason code
+  // only, tiers, target fps, frame-interval summary, room init
+  // duration, and navigation-start → first rendered frame.
+  // Null until the room reports; never a raw renderer string.
+  perfReason: string | null;
+  perfInitialTier: number | null;
+  perfTargetFps: number | null;
+  // lightweight tier (perfGovernor tier 4) currently active:
+  // pixel ratio 0.5, no shadows/antialias/fur, decor frozen,
+  // idle ~5fps. Derived from the quality tier the room reports.
+  perfLightweight: boolean;
+  perfFrameAvgMs: number | null;
+  perfFrameP95Ms: number | null;
+  perfInitMs: number | null;
+  perfFirstFrameMs: number | null;
   contextLostCount: number;
   contextLostAt: number | null;
   contextRestoredAt: number | null;
@@ -1153,6 +1180,14 @@ export const reloadDiag: ReloadDiagState = {
   },
   qualityTier: null,
   qualityChangedAt: null,
+  perfReason: null,
+  perfInitialTier: null,
+  perfTargetFps: null,
+  perfLightweight: false,
+  perfFrameAvgMs: null,
+  perfFrameP95Ms: null,
+  perfInitMs: null,
+  perfFirstFrameMs: null,
   contextLostCount: 0,
   contextLostAt: null,
   contextRestoredAt: null,
@@ -2144,10 +2179,66 @@ export function diagNoteLightLastResult(args: {
 
 /** WebGL quality tier (initial tier included; changes stamped). */
 export function diagNoteQuality(tier: number): void {
+  // lightweight state follows every report, even a repeat tier
+  // after a room recreate in the same page
+  reloadDiag.perfLightweight = tier >= 4;
   if (reloadDiag.qualityTier === tier) return;
   const initial = reloadDiag.qualityTier === null;
   reloadDiag.qualityTier = tier;
   if (!initial) reloadDiag.qualityChangedAt = Date.now();
+}
+
+/**
+ * Performance-governor initial classification (perfGovernor.ts).
+ * `reason` is a fixed code from the governor's allow-list; the
+ * caller never passes a raw renderer string. Re-initialisation
+ * (destroy + recreate in the same page) replaces the record, but
+ * the first-frame stamp below is kept from the first room.
+ */
+const PERF_REASON_CODES = new Set([
+  "normal",
+  "software-gl",
+  "low-memory",
+  "low-cpu",
+  "low-memory-cpu",
+  "slow-frames",
+]);
+
+export function diagNotePerfInit(args: {
+  reason: string;
+  initialTier: number;
+  targetFps: number;
+  initMs: number;
+}): void {
+  reloadDiag.perfReason = PERF_REASON_CODES.has(args.reason)
+    ? args.reason
+    : "normal";
+  reloadDiag.perfInitialTier = args.initialTier;
+  reloadDiag.perfTargetFps = args.targetFps;
+  reloadDiag.perfInitMs = Math.round(args.initMs);
+}
+
+/** A measured step-down: reason becomes slow-frames, fps follows. */
+export function diagNotePerfStep(targetFps: number): void {
+  reloadDiag.perfReason = "slow-frames";
+  reloadDiag.perfTargetFps = targetFps;
+}
+
+/** Frame-interval summary, written by the room at most 1/second. */
+export function diagNotePerfFrame(args: {
+  avgMs: number;
+  p95Ms: number;
+  targetFps: number;
+}): void {
+  reloadDiag.perfFrameAvgMs = Math.round(args.avgMs);
+  reloadDiag.perfFrameP95Ms = Math.round(args.p95Ms);
+  reloadDiag.perfTargetFps = args.targetFps;
+}
+
+/** Navigation start → first rendered room frame; first room only. */
+export function diagNotePerfFirstFrame(msSinceNavStart: number): void {
+  if (reloadDiag.perfFirstFrameMs !== null) return;
+  reloadDiag.perfFirstFrameMs = Math.round(msSinceNavStart);
 }
 
 export function diagNoteContextLost(): void {
@@ -2409,6 +2500,19 @@ function formatBootDetail(s: ReloadDiagState): string {
   return `${UI.reloadDiagBootDetail}: discarded=${flag(s.wasDiscarded)} transfer=${transfer} longtask=${longTask} heap=${heap}`;
 }
 
+// Performance governor line: fixed reason code, initial → current
+// tier, target fps, frame avg/p95, init and first-frame times.
+// Longtask/heap are on the boot-detail line and context loss on
+// the quality line, so this line stays the governor's own record.
+function formatPerf(s: ReloadDiagState): string {
+  const ms = (v: number | null) => (v === null ? "-" : `${v}ms`);
+  const frame =
+    s.perfFrameAvgMs === null
+      ? "-"
+      : `avg=${s.perfFrameAvgMs}ms p95=${s.perfFrameP95Ms ?? "-"}ms`;
+  return `${UI.reloadDiagPerf}: ${UI.reloadDiagPerfReason}=${s.perfReason ?? "-"} ${UI.reloadDiagPerfInitTier}=${s.perfInitialTier ?? "-"}->${s.qualityTier ?? "-"} ${UI.reloadDiagPerfLight}=${s.perfLightweight ? "on" : "off"} ${UI.reloadDiagPerfTargetFps}=${s.perfTargetFps ?? "-"} ${UI.reloadDiagPerfFrame} ${frame} ${UI.reloadDiagPerfInit}=${ms(s.perfInitMs)} ${UI.reloadDiagPerfFirstFrame}=${ms(s.perfFirstFrameMs)}`;
+}
+
 export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
   const f = s.fetches;
   const r = s.renders;
@@ -2423,5 +2527,6 @@ export function formatReloadDiag(s: ReloadDiagState = reloadDiag): string {
     `${UI.reloadDiagRefetch}: config=${f.config} room=${f.room} job=${f.job} history=${f.history} task=${f.task} talk=${f.talk}`,
     `${UI.reloadDiagRenders}: app=${r.app} diagText=${s.diagTextUpdates} hero=${r.hero} clock=${r.heroClock} bubble=${r.heroBubble} hint=${r.heroHint} side=${r.sideButtons} task=${r.taskCard} hist=${r.historyWindow} appr=${r.approvalWindow} choice=${r.choiceWindow} jobW=${r.jobWatcher} talkW=${r.talkWatcher} light=${r.lightWindow} hdr=${r.lightHeader} all=${r.lightAll} lamp=${r.lightLamp} link=${r.lightLinkRow} real=${r.lightRealLink} sync=${r.lightSync} note=${r.lightNote} diagWin=${r.diagWindow}`,
     `${UI.reloadDiagQuality}=${s.qualityTier ?? "-"} ${UI.reloadDiagQualityChanged} ${clock(s.qualityChangedAt)} / ${UI.reloadDiagContextLost}=${s.contextLostCount} ${clock(s.contextLostAt)}`,
+    formatPerf(s),
   ].join("\n");
 }
