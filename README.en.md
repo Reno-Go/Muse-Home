@@ -2,93 +2,140 @@
 
 > Japanese version: [README.md](README.md)
 
-A Muse home screen (TypeScript space). This README covers installation steps and installation notes only.
+A Muse home screen (TypeScript space). Installation is done by Muse or an engineer.
 
-## Prerequisites
+## Installation order
 
-- Install into your own Muse environment. Do not overwrite an existing space.
-- Place it at `~/workspace/ts-spaces/<slug>/`. Keep `space.json`'s `slug`, the directory name, the real config's `SPACE_SLUG`, and `vm/install.sh --slug` identical.
-- Changing the slug makes it a different space (the database, blobs, and VM-side paths are tied to the slug). Do not change the slug just to rename the display. Leave `runtime`/`entry` as they are; match `platformVersion` to your environment.
-- Do not bring in: the real config, the real model (`character.glb`) or icon, tokens, the database (`app.db*`), `blobs/`, audit material (`audits/`, `.harness/`), `DATA-PLAN.md`, `AGENTS.md`, `.env*`, or build output (`node_modules/`, `dist/`, …).
+1. [Clone and placement](#1-clone-and-placement)
+2. [Real config](#2-real-config)
+3. [Model and icon (optional)](#3-model-and-icon-optional)
+4. [Dependencies and database](#4-dependencies-and-database)
+5. [Build and verify](#5-build-and-verify)
+6. [Voice (optional)](#6-voice-optional)
 
-## Installing
+Other sections: [Publishing and redistribution](#publishing-and-redistribution) / [License](#license)
 
-Copy-paste prompt:
+Prompt for Muse:
 
 ```text
-Clone https://github.com/Reno-Go/Muse-Home.git and install it as a home space in my Muse environment following the README installation steps. Do not overwrite an existing space. Create the real config files from the samples (client/src/config.ts, server/src/config.ts) and set USER_NAME / CHARACTER_NAME / SPACE_SLUG for my environment (real names only in the real config). Place a model meeting the requirements at client/src/assets/character.glb, or install with the guidance display and report that. Point @hatch/space-sdk at my environment's local path and turn any other local-tarball dependency pins into npm version pins. Build and audit through Muse's normal flow, and report what was verified and what was not, separately. Voice is optional: only if I want it, install with vm/install.sh (dry-run first) without overwriting an existing wrapper or token. Do not bring in real data, the real config, the original model/icon, or build output.
+Clone https://github.com/Reno-Go/Muse-Home.git and install it following steps 1–5 of the README "Installation order" (step 6 only if I ask for it). Do not overwrite an existing space. Report what was verified and what was not, separately.
 ```
 
-1. Clone into `~/workspace/ts-spaces/<slug>/`.
-2. Create the real config files (next section).
-3. Prepare the 3D model and icon (below; without a model it still builds and shows placement guidance).
-4. Fix up dependencies (see "Dependencies and database").
-5. Publish through Muse's normal flow (builder build and audit). The database is created fresh from `drizzle/` migrations.
-6. Verify: the page displays, display names are not left as placeholders, and the phone-width layout is intact. Record what was verified and what was not, separately.
+## 1. Clone and placement
 
-## Real config (slug and display names)
+```sh
+git clone https://github.com/Reno-Go/Muse-Home.git ~/workspace/ts-spaces/<slug>
+```
 
-The real config is gitignored; only the placeholder samples are tracked. Create the real config from the samples, and never write real names or the real hash into a sample.
+- Do not overwrite an existing space.
+- Keep `space.json`'s `slug` identical to the directory name. Changing the slug makes it a different space (database, blobs, and VM-side paths are tied to the slug).
+- Match `platformVersion` to your environment. Leave `runtime`/`entry` unchanged.
+
+## 2. Real config
 
 ```sh
 cp client/src/config.sample.ts client/src/config.ts
 cp server/src/config.sample.ts server/src/config.ts
 ```
 
-- Set `USER_NAME`/`CHARACTER_NAME` in both to your display name and the character's name (same values in both), and the server side's `SPACE_SLUG` to the install slug.
-- Only when using VM-side TTS, also set the server side's `TTS_VOICE`/`TTS_INSTRUCTIONS`/`TTS_MODEL`/`TTS_DAEMON_LANGS` and `VOICE_WORKER_TOKEN_SHA256` (the token's SHA-256 hash only — never the token itself) in the real config. A real config still carrying the legacy `TTS_HTTP_LANGS` name is read as the same setting, so no rewrite is needed.
-- If a real config was ever committed, untrack it with `git rm --cached client/src/config.ts server/src/config.ts`.
+- Set `USER_NAME`/`CHARACTER_NAME` to the same values in both files.
+- Set the server side's `SPACE_SLUG` to the slug from step 1.
+- Never write real names or the real hash into a sample. Voice settings are done in [step 6](#6-voice-optional).
 
-## 3D model and icon
+## 3. Model and icon (optional)
 
-The model is not in the repository. Place your own at `client/src/assets/character.glb` (GLB, fixed filename), and prepare `icon.webp` in your own environment too. Missing/unreadable shows the room with placement guidance.
+- Model: place it at `client/src/assets/character.glb`. Without one it still builds and shows placement guidance.
+- Icon: place `icon.webp`.
 
-Model requirements (assumed by `client/src/room3d.ts`):
+Model requirements:
 
-- Single mesh assumed. Textures, materials, and animation are unused; colour comes from vertex colours (`POSITION`/`COLOR_0`/`NORMAL` required).
-- Axes in model space: `+x` = front (face), `+y` = right seen from the front, `+z` = up.
+- Single mesh. `POSITION`/`COLOR_0`/`NORMAL` required. Textures, materials, and animation are unused.
+- Axes: `+x` = front, `+y` = right seen from the front, `+z` = up.
 - Size and origin are auto-adjusted (height 1.16, feet at `y=0`).
 - The cheek glow assumes pink vertex colour at the lower left/right of the front.
 
-Checking the rights of the 3D model, icon, and TTS engine/model/voice file you supply is your own responsibility.
+## 4. Dependencies and database
 
-## Dependencies and database
+- Point `@hatch/space-sdk`'s `file:` path at your environment.
+- Other dependencies are npm version pins. Turn any leftover local-tarball pins back into npm pins and regenerate `bun.lock`.
+- Add dependencies through Muse's mechanism (`web_artifacts.add_dependencies`).
+- The database is created fresh from the `drizzle/` migrations. Back up `app.db` before importing into an environment that has one.
 
-- Dependencies are npm version pins (`three`, `lucide-react`, …) in their canonical form. Turn any leftover local-tarball pins (`file:/home/.../*.tgz`, etc.) back into npm version pins, and regenerate `bun.lock` if it holds old paths. The only exception is `@hatch/space-sdk` (a Muse-only SDK, not on npm): point its `file:/opt/hatch/...` path at your environment. Add dependencies through Muse's mechanism (`web_artifacts.add_dependencies`).
-- The `drizzle/` migrations (0001–0016) create all current tables. Back up `app.db` before importing into an environment that has one.
+## 5. Build and verify
 
-## VM-side install (optional: voice)
+- Publish through Muse's normal flow (builder build and audit).
+- Verify: the page displays, display names are not placeholders, and the phone-width layout is intact.
+- Record what was verified and what was not, separately.
 
-Install only if you want voice. No specific TTS product, model, or voice is assumed; supply your own engine, model, and reference audio. Synthesis requests from the space go only over a Unix socket to a resident VM daemon — there is no HTTP route or wrapper-command route to configure (the generic wrapper the daemon uses internally is the daemon's own generation means).
+## 6. Voice (optional)
 
-Bundled: `vm/home-voice-worker.py` (resident daemon), `vm/home-tts.example.sh` (generic wrapper template), `vm/hooks/` (supervisor/keepalive scripts and hook definition templates), `vm/install.sh` (installer).
+Only if you want VM-side TTS. Supply your own TTS engine, model, and reference audio (no specific product is assumed).
 
-```sh
-vm/install.sh --dry-run   # preview changes
-vm/install.sh             # slug from space.json; --slug <slug> if different
-```
+A hook is Muse's mechanism for running a script periodically and waking an agent only when a condition is met. The script itself runs at its interval even when no agent is woken, and simply exits. Two are used here:
 
-- Everything installed is a **symlink** (absolute) back into the repository's `vm/`, never a copy. Updating the repository (`git pull` or editing `vm/`) updates the installed pieces at once; no re-install is needed for content changes. The daemon watches its own source: once a changed version is stable, compilable, and it is idle, it exits and the supervisor hook restarts it on the new code. Register each hook's saved script as the exact content of `vm/hooks/*.launcher.sh` (a thin launcher that execs the repository script): the hook runtime executes the saved script content, so the launcher makes repository edits apply from the next poll. The supervisor and daemon restore any installed link replaced by a copy. Hook definitions (prompt/interval/timeout) are held by the registered hook, so when a template drifts from the registered definition the supervisor wakes an agent to re-register it. Edit the repository files, not installed copies. Absolute links break when the repository moves; re-run `install.sh` from the new location to repair them.
-- The slug is not substituted into code; it is written to a real `space-slug` file in the runtime directory, which the daemon and supervisor read (`HOME_SPACE_SLUG` wins).
-- Idempotent. Existing real files are replaced by links (a differing real file is first backed up to `<dst>.pre-symlink.bak`; edit on the repository side).
-- Real TTS settings (engine, model, reference voice, start command, …) go in the real file outside git, `~/workspace/scripts/private/home-tts.env` (mode 600; `HOME_TTS_CONFIG` overrides), and the wrapper `~/workspace/scripts/home-tts.sh` itself is a symlink into the repository. A legacy configured wrapper with no config file is kept until its settings are migrated into the config (then re-run install, or `--force` to back it up and link). The supervisor hook detects wrapper/config/`HOME_TTS_WATCH_FILES` (model/voice/executable, …) changes and, once stable and validated, restarts only the resident service the wrapper started and recorded in its pidfile (deferred while synthesis runs; unknown listeners are never stopped; no `--stop`-style contract is required from the engine). The keepalive hook is the backup health check.
+- `home-voice-worker` (5-second poll, supervisor): voice-daemon health checks and restarts, TTS wrapper/config/watch-file change detection and resident-service restarts, symlink self-healing, and hook-definition drift detection. It normally wakes no agent; it wakes one only on restart/TTS-recovery failure, a queued insurance request waiting 15s+, or definition drift.
+- `home-tts-keepalive` (300-second poll, backup): checks the TTS resident service's `/health`. If it does not respond, it tries starting it via the wrapper's `--warmup`, and wakes an agent after 3 consecutive failures.
+
+1. Install.
+
+   ```sh
+   vm/install.sh --dry-run
+   vm/install.sh            # slug from space.json; --slug <slug> if different
+   ```
+
+2. Set `HOME_TTS_*` in `~/workspace/scripts/private/home-tts.env` (mode 600; `HOME_TTS_CONFIG` overrides). See `vm/home-tts.example.sh` for the keys. If a legacy wrapper was kept, migrate its settings into this file and re-run `install.sh` (or use `--force`).
+3. Set `TTS_VOICE`/`TTS_INSTRUCTIONS`/`TTS_MODEL`/`TTS_DAEMON_LANGS` in `server/src/config.ts`, put the hash printed by `install.sh` in `VOICE_WORKER_TOKEN_SHA256`, and rebuild. Never write the token itself.
+4. Ask your Muse agent to "register the two hooks via `hooks.add`". Registration is an agent-side operation; it cannot be done from `install.sh` or a terminal.
+
+   - `home-voice-worker`: definition `vm/hooks/home-voice-worker.json`, `script` = the full content of `vm/hooks/home-voice-worker.launcher.sh`
+   - `home-tts-keepalive`: definition `vm/hooks/home-tts-keepalive.json`, `script` = the full content of `vm/hooks/home-tts-keepalive.launcher.sh`
+   - When asked, the agent internally makes these calls (`prompt`/`script` abbreviated here; in reality each file's full content. The JSON's `script_path`/`enabled`/`version`/`presentation_locale` are not passed):
+
+     ```text
+     hooks.add({
+       id: "home-voice-worker",
+       prompt: "<full prompt from vm/hooks/home-voice-worker.json>",
+       poll_interval_secs: 5,
+       script_timeout_secs: 180,
+       delivery: [{ surface: "main" }],
+       script: "<full content of vm/hooks/home-voice-worker.launcher.sh>",
+     })
+     hooks.add({
+       id: "home-tts-keepalive",
+       prompt: "<full prompt from vm/hooks/home-tts-keepalive.json>",
+       poll_interval_secs: 300,
+       script_timeout_secs: 120,
+       delivery: [{ surface: "main" }],
+       script: "<full content of vm/hooks/home-tts-keepalive.launcher.sh>",
+     })
+     hooks.dry_run({ id: "home-voice-worker" })
+     hooks.enable({ id: "home-voice-worker" })
+     hooks.dry_run({ id: "home-tts-keepalive" })
+     hooks.enable({ id: "home-tts-keepalive" })
+     ```
+
+     If a hook already exists, the agent calls `hooks.update` with the same arguments instead of `hooks.add`.
+   - The registered `script` is the launcher, which reads the repository's `vm/hooks/<id>.sh` on every run, so updates to that file apply automatically from the next poll (no re-registration). Changes to the JSON definition (`prompt`/interval/timeout) are detected by the supervisor hook (`home-voice-worker`), which wakes an agent to re-register via `hooks.update` (no manual work). Changing the launcher itself requires re-registration
+5. Verify.
+
+   ```sh
+   ~/workspace/scripts/home-voice-worker.py health
+   ~/workspace/scripts/home-tts.sh --warmup
+   ```
+
+Notes:
+
+- Installed files are symlinks into the repository's `vm/`. Edit the repository files; re-run `install.sh` after moving the repository.
 - Socket candidates: `HOME_TTS_SOCKET` (`off` disables) → `home-tts.sock` beside the privileged module → `home-tts.sock` at the space root → `/tmp/home-tts.sock`.
-- If no insurance-queue token exists, one is generated with mode 600; the value is never shown, only its SHA-256 hash. Put that hash in the real config's `VOICE_WORKER_TOKEN_SHA256` and rebuild. Never put the token or reply text in code, README, logs, the screen, or chat.
-- Token, hash, heartbeat, runtime state, cache, and model/reference/generated audio are real files outside git, not links. Registering the hooks themselves is a Muse-side operation.
+- Keep the token, real config, model, reference audio, and generated audio out of git, logs, the screen, and chat.
 
-What remains to set up: your TTS resident service and its real config file, the token hash entry, and hook registration.
+## Publishing and redistribution
 
-## Notes on publishing and redistribution
-
-- `client/src/assets/character.glb` and `icon.webp` have unconfirmed redistribution rights: exclude them when publishing and substitute your own. The wave BGM is CC0 and may be bundled.
-- Keep real data (`app.db*`, `blobs/`), `DATA-PLAN.md`, `audits/`, the real config, and voice assets (model, reference/generated audio, token, socket, cache) out of anything published (separated via `.gitignore`).
+- `character.glb` and `icon.webp` are not in the repository. Checking the rights of assets you supply is your own responsibility.
+- Keep the real config, real data (`app.db*`, `blobs/`), audit material, and voice assets (model, reference/generated audio, token, socket, cache) out of anything published.
 
 ## License
 
-The code is MIT License (`LICENSE`, copyright RenoGo).
+Code: MIT License (`LICENSE`, copyright RenoGo).
 
-The wave BGM (`client/src/assets/waves.mp3`) is CC0, separate from the code's MIT license, and may be bundled and redistributed.
-
-- "Gentle ocean waves fizzing bubbles 2.WAV" by jackmichaelking
-- Source: https://freesound.org/people/jackmichaelking/sounds/610325/
-- License: CC0 (public domain). Bundled as a ~26-second loop crossfaded from a 30-second preview excerpt
+Wave BGM (`client/src/assets/waves.mp3`): CC0. "Gentle ocean waves fizzing bubbles 2.WAV" by jackmichaelking, source https://freesound.org/people/jackmichaelking/sounds/610325/
