@@ -104,15 +104,15 @@ elif pending_id is not None and pending_age_secs is not None and pending_age_sec
 state["fails"] = fails
 json.dump(state, open(state_file, "w"))
 iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-json.dump({"id": "home-voice-worker-supervisor", "last_run": iso,
-           "last_success": iso if daemon_ok else state.get("last_success"),
+json.dump({"id": "home-voice-worker-supervisor", "last_run_at": iso,
+           "last_success_at": iso if daemon_ok else state.get("last_success_at", state.get("last_success")),
            "consecutive_failures": fails,
            "daemon_ok": daemon_ok, "restarted": restarted,
            "pending_id": pending_id, "pending_age_secs": pending_age_secs,
            "result": "condition_met" if wake else "no_condition"},
           open(heartbeat, "w"), ensure_ascii=False)
 if daemon_ok:
-    state["last_success"] = iso
+    state["last_success_at"] = iso
     json.dump(state, open(state_file, "w"))
 print(json.dumps({"wake": wake, "reason": reason, "daemon_ok": daemon_ok,
                   "restarted": restarted, "pending_id": pending_id,

@@ -141,7 +141,7 @@ _state = {
     "jobs_ok": 0,
     "jobs_failed": 0,
     "consecutive_failures": 0,
-    "last_success": None,
+    "last_success_at": None,
     "last_generate_ms": None,
     "last_total_ms": None,
     "last_error": None,
@@ -171,8 +171,8 @@ def write_heartbeat(result: str = "ok") -> None:
             "id": "home-voice-worker",
             "pid": os.getpid(),
             "started_at": _state["started_at"],
-            "last_run": _now_iso(),
-            "last_success": _state["last_success"],
+            "last_run_at": _now_iso(),
+            "last_success_at": _state["last_success_at"],
             "consecutive_failures": _state["consecutive_failures"],
             "jobs_ok": _state["jobs_ok"],
             "jobs_failed": _state["jobs_failed"],
@@ -185,6 +185,7 @@ def write_heartbeat(result: str = "ok") -> None:
             "cache_transient_miss": _state["cache_transient_miss"],
             "cache_bypass": _state["cache_bypass"],
             "last_cache_status": _state["last_cache_status"],
+            "last_result": "no_condition" if result == "ok" else "error",
             "result": result,
         }
     os.makedirs(os.path.dirname(HEARTBEAT), exist_ok=True)
@@ -354,7 +355,7 @@ def handle(client: socket.socket) -> None:
         with _state_lock:
             _state["jobs_ok"] += 1
             _state["consecutive_failures"] = 0
-            _state["last_success"] = _now_iso()
+            _state["last_success_at"] = _now_iso()
             _state["last_generate_ms"] = generate_ms
             _state["last_total_ms"] = total_ms
             _state["last_error"] = None
@@ -401,7 +402,7 @@ def run_daemon() -> int:
         return 0
     with _state_lock:
         _state["started_at"] = _now_iso()
-        _state["last_success"] = _state["started_at"]
+        _state["last_success_at"] = _state["started_at"]
     with open(PID_FILE, "w", encoding="utf-8") as fh:
         fh.write(str(os.getpid()))
     stop = threading.Event()

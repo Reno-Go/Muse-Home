@@ -33,8 +33,8 @@ python3 - "$STATE_FILE" "$HEARTBEAT" "$fails" "$ok" "$restarted" <<'PY'
 import json,sys,datetime
 state,heartbeat,fails,ok,restarted=sys.argv[1],sys.argv[2],int(sys.argv[3]),sys.argv[4]=="1",sys.argv[5]=="1"
 now=datetime.datetime.now(datetime.timezone.utc).isoformat()
-json.dump({"fails":fails,"last_run":now},open(state,"w"))
-json.dump({"id":"home-tts-keepalive","last_run":now,"last_success":now if ok else None,"consecutive_failures":fails,"restarted":restarted,"result":"ok" if ok else "failed"},open(heartbeat,"w"),ensure_ascii=False)
+json.dump({"fails":fails,"last_run_at":now},open(state,"w"))
+json.dump({"id":"home-tts-keepalive","last_run_at":now,"last_success_at":now if ok else None,"consecutive_failures":fails,"restarted":restarted,"last_result":"no_condition" if ok else "error","result":"ok" if ok else "failed"},open(heartbeat,"w"),ensure_ascii=False)
 PY
 log "home-tts keepalive" "{\"ok\":$ok,\"restarted\":$restarted,\"fails\":$fails}"
 if [ "$fails" -ge 3 ]; then
