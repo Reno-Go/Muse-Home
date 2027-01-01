@@ -3,8 +3,12 @@
 
 Bundled with the home space repository under vm/ and installed
 onto the VM by vm/install.sh as a symlink back to this file, so
-updating the repository updates the installed daemon code (the
-running process picks it up on its next restart). The space slug
+updating the repository updates the installed daemon code. The
+running daemon watches its own source (and the space-slug file)
+and, once a changed version is stable, compilable, and no
+request is in flight, exits so the supervisor hook restarts it
+on the new code within one poll — no manual restart after a
+repository update. The space slug
 comes from HOME_SPACE_SLUG, else the space-slug file install.sh
 writes into the runtime directory, else the repository layout
 (.../ts-spaces/<slug>/vm/this file).
@@ -47,7 +51,8 @@ reported as bypass, so updating the daemon before the wrapper
 cannot break synthesis.
 
 Supervision: `supervise` checks the heartbeat freshness and socket
-health and restarts the daemon when it is dead or stale; the
+health and restarts the daemon when it is dead, stale, or has
+exited itself after a source update (see above); the
 home-voice-worker hook (vm/hooks/) runs it every 5s and only wakes
 an agent when restart keeps failing, or when a queued voice
 request (the space's fallback queue, used only if this daemon
@@ -62,6 +67,8 @@ contents are ids, timestamps, counts and measured durations
 only — no text.
 """
 import fcntl
+import hashlib
+import shutil
 import json
 import os
 import signal
@@ -160,6 +167,106 @@ _state = {
 # and parallel calls measured slower; extra requests queue here.
 _generate_lock = threading.Lock()
 
+# --- self-restart on source update ---------------------------------
+# The installed daemon is a symlink into the repository, so a
+# repository update changes the file under the running process.
+# The heartbeat loop fingerprints this file (plus the space-slug
+# config, which decides the socket paths) and, when a changed
+# fingerprint is stable across two checks, the new source
+# compiles, and no connection is being handled, exits the
+# process; the supervisor hook (5s poll) then starts the new
+# code. A half-written or broken edit never kills the working
+# daemon: it keeps serving on the old code and reports
+# source_update_error in the heartbeat until the file compiles.
+_SOURCE_PATH = os.path.realpath(__file__)
+_SLUG_FILE = os.path.join(RUNTIME_DIR, "space-slug")
+_active_lock = threading.Lock()
+_active_connections = 0
+
+
+def _source_fingerprint() -> str | None:
+    try:
+        with open(_SOURCE_PATH, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    digest = hashlib.sha256(data)
+    try:
+        with open(_SLUG_FILE, "rb") as fh:
+            digest.update(b"\0slug\0" + fh.read())
+    except OSError:
+        pass
+    return digest.hexdigest()
+
+
+def _source_compiles() -> bool:
+    try:
+        with open(_SOURCE_PATH, "rb") as fh:
+            compile(fh.read(), _SOURCE_PATH, "exec")
+        return True
+    except Exception:
+        return False
+
+
+_START_FINGERPRINT = _source_fingerprint()
+
+# Link self-heal, mirrored in the supervisor hook: updating a
+# hook through the Muse side writes its script back as a real
+# copy, replacing the install symlink. The supervisor restores
+# links on its 5s poll, but if the supervisor's own link was
+# the one replaced, its running copy is the old code with no
+# heal in it — so the resident daemon also checks the links
+# (every ~30s) and restores any that became copies, backing a
+# differing copy up first. Keep the target list in sync with
+# vm/hooks/home-voice-worker.sh.
+_VM_DIR = os.path.dirname(_SOURCE_PATH)
+_HOOKS_DIR = os.environ.get("HOME_HOOKS_DIR") or os.path.join(HOME, "hooks")
+_LINK_TARGETS = [
+    (os.path.join(_HOOKS_DIR, "scripts/home-voice-worker.sh"),
+     os.path.join(_VM_DIR, "hooks/home-voice-worker.sh")),
+    (os.path.join(_HOOKS_DIR, "scripts/home-tts-keepalive.sh"),
+     os.path.join(_VM_DIR, "hooks/home-tts-keepalive.sh")),
+    (os.path.join(WORKSPACE, "scripts/home-voice-worker.py"),
+     os.path.join(_VM_DIR, "home-voice-worker.py")),
+    (os.path.join(RUNTIME_DIR, "hook-templates/home-voice-worker.json"),
+     os.path.join(_VM_DIR, "hooks/home-voice-worker.json")),
+    (os.path.join(RUNTIME_DIR, "hook-templates/home-tts-keepalive.json"),
+     os.path.join(_VM_DIR, "hooks/home-tts-keepalive.json")),
+]
+
+
+def _heal_links() -> None:
+    for dst, src in _LINK_TARGETS:
+        try:
+            if not os.path.isfile(src):
+                continue
+            if os.path.islink(dst) and os.readlink(dst) == src:
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.isfile(dst) and not os.path.islink(dst):
+                with open(dst, "rb") as fh:
+                    dst_bytes = fh.read()
+                with open(src, "rb") as fh:
+                    src_bytes = fh.read()
+                launcher = src[:-3] + ".launcher.sh" \
+                    if src.endswith(".sh") else None
+                launcher_bytes = None
+                if launcher and os.path.isfile(launcher):
+                    with open(launcher, "rb") as fh:
+                        launcher_bytes = fh.read()
+                if dst_bytes != src_bytes and dst_bytes != launcher_bytes:
+                    backup = dst + ".pre-symlink.bak"
+                    if os.path.exists(backup):
+                        tag = hashlib.sha256(dst_bytes).hexdigest()[:8]
+                        backup = dst + f".pre-symlink.{tag}.bak"
+                    if not os.path.exists(backup):
+                        shutil.copyfile(dst, backup)
+            if os.path.lexists(dst):
+                os.unlink(dst)
+            os.symlink(src, dst)
+        except Exception:
+            pass
+
 
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -185,6 +292,8 @@ def write_heartbeat(result: str = "ok") -> None:
             "cache_transient_miss": _state["cache_transient_miss"],
             "cache_bypass": _state["cache_bypass"],
             "last_cache_status": _state["last_cache_status"],
+            "source_sha256": (_START_FINGERPRINT or "")[:16] or None,
+            "source_update_error": _state.get("source_update_error"),
             "last_result": "no_condition" if result == "ok" else "error",
             "result": result,
         }
@@ -196,9 +305,47 @@ def write_heartbeat(result: str = "ok") -> None:
 
 
 def _heartbeat_loop(stop: threading.Event) -> None:
+    candidate = None
+    beats = 0
     while not stop.wait(HEARTBEAT_INTERVAL_SECS):
+        beats += 1
+        if beats % 15 == 1:
+            _heal_links()
         try:
             write_heartbeat()
+        except Exception:
+            pass
+        # Self-restart check (see _source_fingerprint): require
+        # the same changed fingerprint on two consecutive checks
+        # so a mid-edit file cannot bounce the daemon, require
+        # the new source to compile, and never drop a connection
+        # that is being handled — defer to a later check instead.
+        try:
+            current = _source_fingerprint()
+            if current is None or current == _START_FINGERPRINT:
+                candidate = None
+                continue
+            if current != candidate:
+                candidate = current
+                continue
+            if not _source_compiles():
+                with _state_lock:
+                    _state["source_update_error"] = "source-not-compilable"
+                continue
+            with _active_lock:
+                busy = _active_connections > 0
+            if busy:
+                continue
+            with _state_lock:
+                _state["source_update_error"] = None
+            try:
+                write_heartbeat()
+            except Exception:
+                pass
+            # The supervisor hook restarts us on the new code;
+            # the listen sockets' files are unlinked on bind by
+            # the next daemon, and the instance lock frees on exit.
+            os._exit(0)
         except Exception:
             pass
 
@@ -377,6 +524,7 @@ def handle(client: socket.socket) -> None:
 
 
 def listen(path: str) -> None:
+    global _active_connections
     try:
         os.unlink(path)
     except FileNotFoundError:
@@ -389,7 +537,21 @@ def listen(path: str) -> None:
     server.listen(16)
     while True:
         client, _ = server.accept()
-        threading.Thread(target=handle, args=(client,), daemon=True).start()
+        # Count from accept, not from handler start, so the
+        # self-restart check can never exit between accept and
+        # the handler registering itself as busy.
+        with _active_lock:
+            _active_connections += 1
+
+        def _run(client=client):
+            global _active_connections
+            try:
+                handle(client)
+            finally:
+                with _active_lock:
+                    _active_connections -= 1
+
+        threading.Thread(target=_run, daemon=True).start()
 
 
 def run_daemon() -> int:

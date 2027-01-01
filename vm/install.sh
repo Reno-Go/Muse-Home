@@ -57,16 +57,19 @@
 #     the TTS model / voice / generated audio are real files
 #     outside git and are never symlinked.
 #   - starts / health-checks the daemon via its supervise
-#     command. A healthy running daemon is NOT restarted, and
-#     a symlink target change alone does not reload a running
-#     process: updated daemon code takes effect on its next
-#     restart (supervisor restart after a failure, or restart
-#     it yourself after a repository update). Hook scripts
-#     are read from the link on each hook run; the hook
-#     DEFINITIONS (prompt / interval) live in the registered
-#     hook, so changing a template's prompt still needs
-#     re-registration on the Muse side — the template link
-#     alone does not update a registered hook.
+#     command. A healthy running daemon is NOT restarted by
+#     install itself, but it watches its own source: after a
+#     repository update it exits once the changed source is
+#     stable, compilable, and it is idle, and the supervisor
+#     hook restarts it on the new code within one poll (5s).
+#     Hook scripts are read from the link on each hook run,
+#     and the supervisor restores any installed link that was
+#     replaced by a real copy. Hook DEFINITIONS (prompt /
+#     interval / timeout) live in the registered hook; when a
+#     template drifts from the registered definition the
+#     supervisor wakes an agent to re-register from the
+#     template. Upgrading from a daemon too old to watch its
+#     own source needs one manual restart.
 #   - links the hook definition templates and prints how to
 #     register them (registration itself is a Muse-side
 #     operation; this script cannot do it)
@@ -288,14 +291,25 @@ say "hook registration: this script cannot register hooks."
 say "  Register these two definitions on the Muse side"
 say "  (ask your Muse to create/update the hooks from them):"
 say "    $RUNTIME_DIR/hook-templates/home-voice-worker.json"
-say "      id=home-voice-worker, poll 5s, script ~/hooks/scripts/home-voice-worker.sh"
+say "      id=home-voice-worker, poll 5s, saved script ="
+say "      vm/hooks/home-voice-worker.launcher.sh (exact content)"
 say "    $RUNTIME_DIR/hook-templates/home-tts-keepalive.json"
-say "      id=home-tts-keepalive, poll 300s, script ~/hooks/scripts/home-tts-keepalive.sh"
+say "      id=home-tts-keepalive, poll 300s, saved script ="
+say "      vm/hooks/home-tts-keepalive.launcher.sh (exact content)"
+say "  The hook runtime executes the SAVED script content, not"
+say "  the ~/hooks/scripts/ file (a mirror). The launcher execs"
+say "  the repository script, so repository edits apply from"
+say "  the next poll without re-registration."
 say "  The templates are symlinks into the repository, but a"
 say "  registered hook keeps its own copy of the prompt/interval:"
-say "  re-register when a template's prompt or interval changes."
-say "  Script content changes need no re-registration — the hook"
-say "  runs the linked script file on each poll."
+say "  when a template drifts from the registered definition,"
+say "  the supervisor hook wakes an agent to re-register it."
+say "  Script content changes need no re-registration — the"
+say "  saved launcher execs the repository file on each poll,"
+say "  the supervisor"
+say "  restores links replaced by copies, and the daemon"
+say "  restarts itself (via the supervisor) after its source"
+say "  changes. Edit the repository files, not installed copies."
 
 # --- daemon supervise + health -------------------------------------
 DAEMON_FILE="$SCRIPTS_DIR/home-voice-worker.py"
@@ -310,14 +324,16 @@ elif [ -x "$DAEMON_FILE" ]; then
   HOME_SPACE_SLUG="$SLUG" HOME_WORKSPACE="$WORKSPACE" \
     HOME_VOICE_RUNTIME_DIR="$RUNTIME_DIR" \
     "$DAEMON_FILE" health || say "  health check failed — the supervisor hook will retry"
-  say "NOTE: a healthy running daemon was not restarted. After a"
-  say "      repository update, daemon code changes apply on the"
-  say "      daemon's next restart, not from the link change alone."
+  say "NOTE: a healthy running daemon was not restarted by"
+  say "      install itself. It watches its own source and, once"
+  say "      a changed version is stable and it is idle, exits so"
+  say "      the supervisor hook restarts it on the new code."
 else
   say "daemon not installed; skipping supervise/health"
 fi
 
 say "done. Installed files are symlinks into $VM_DIR — updating"
-say "the repository updates them (daemon on next restart)."
+say "the repository updates them (hook scripts from their next"
+say "poll, the daemon via its self-restart + supervisor)."
 say "Re-running this script repairs links after moving the"
 say "repository; your configured wrapper and token are kept."
